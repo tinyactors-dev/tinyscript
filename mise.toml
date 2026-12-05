@@ -1,0 +1,34 @@
+# Tinyscript's tasks are the file tasks in mise/tasks/ (Ruby). They run the
+# Makefile with the root toolchain's pinned clang and llvm-ar for this
+# machine (Toolchain::Target.host), never a compiler from PATH.
+#
+#   mise run tools        sxml and tinyparse on PATH (build runs it first)
+#   mise run build        the library and the CLI
+#   mise run test         spec checks, CLI tests, the embedding test
+#   mise run spec         the specification's checks and build/reference.md
+#   mise run scxml-test   the W3C SCXML suite through the SCXML adapter
+#   mise run bench        the workloads against QuickJS-ng
+#   mise run callgrind    the same, counted by Callgrind
+#   mise run images       every image the compiler makes, against the base commit's, byte for byte
+#   mise run plan         where the plan stands (status, next, show <packet>)
+#   mise run audit        architecture audits in docs/audits/ (list, check, findings, proposals, show, render)
+#   mise run workspace    an agent's private workspace: an export of origin/main
+#   mise run spec:update  an XQuery Update file applied to the workspace's specification
+#   mise run land         a workspace's change merged, checked on a clean export, pushed
+#   mise run release      the release: the CLI per target and the source tarball; --dev a snapshot
+#                         in tinyactors-dev/tinyscript (from main only)
+#
+# Each task takes --build DIR (default build), so builds of one checkout run
+# side by side, and reads SXML for the sxml binary (default: sxml on PATH).
+
+# sxml and tinyparse are always on PATH in this directory, for the tasks and
+# for anyone working here by hand. sxml is the release from GitHub (mise
+# checks the archive against the release's digest); tinyparse is this
+# repository's own CLI, built by `mise run //tinyparse:cli` into
+# ../tinyparse/build/bin, which the `tools` task runs (and `build` runs
+# first). $SXML still wins over PATH, so a workspace can pin another build.
+[tools]
+"github:tinyactors-dev/sxml" = "0.5.0"
+
+[env]
+_.path = ["{{config_root}}/../tinyparse/build/bin"]

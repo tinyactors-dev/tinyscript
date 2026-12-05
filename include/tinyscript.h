@@ -1,0 +1,411 @@
+#ifndef TA_TINYSCRIPT_H
+#define TA_TINYSCRIPT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct { const uint8_t *data; size_t length; } ta_tinyscript_bytes;
+typedef struct { uint8_t *data; size_t capacity; size_t length; } ta_tinyscript_buffer;
+
+typedef enum {
+    TA_TINYSCRIPT_OK,
+    TA_TINYSCRIPT_INVALID,
+    TA_TINYSCRIPT_UNSUPPORTED,
+    TA_TINYSCRIPT_LIMIT,
+    TA_TINYSCRIPT_TRAP,
+    TA_TINYSCRIPT_YIELD,
+    TA_TINYSCRIPT_EFFECT,
+    TA_TINYSCRIPT_DONE,
+    TA_TINYSCRIPT_SUSPENDED,
+    TA_TINYSCRIPT_THROWN,
+} ta_tinyscript_status;
+
+typedef struct {
+    const char *message;
+    uint32_t source;
+    uint32_t offset;
+} ta_tinyscript_diagnostic;
+
+typedef struct { ta_tinyscript_bytes name; ta_tinyscript_bytes text; } ta_tinyscript_source;
+
+/* Name is a canonical relative path, borrowed for this call. On success,
+ * the returned source bytes must stay valid until compilation returns. */
+typedef ta_tinyscript_status (*ta_tinyscript_resolve_source)(void *context,
+    ta_tinyscript_bytes name, ta_tinyscript_bytes *source);
+
+/* Compile a script source as a named () -> void entry point. Evaluating the
+ * export instantiates its declarations in the receiving realm. The export
+ * name is private to the embedder and introduces no guest binding. A
+ * non-empty declare_name exports a second () -> void entry that only
+ * instantiates the script's declarations (its functions made, its lexicals
+ * uninitialized, its vars declared) and runs none of its statements: what a
+ * realm needs again before ta_tinyscript_write_globals gives back its values. */
+typedef struct {
+    uint32_t source;
+    ta_tinyscript_bytes export_name;
+    ta_tinyscript_bytes declare_name; /* Empty: none. */
+} ta_tinyscript_script;
+
+/* A compile-time prediction of own named field positions. An empty function
+ * name denotes a realm binding, otherwise binding names a parameter of the
+ * source's top-level function. All strings are UTF-8 and borrowed for compile.
+ * The generated code checks every prediction on the actual receiver. */
+typedef struct {
+    uint32_t source;
+    ta_tinyscript_bytes function_name;
+    ta_tinyscript_bytes binding;
+    const ta_tinyscript_bytes *fields;
+    uint32_t field_count;
+} ta_tinyscript_record_layout;
+
+/* A variable of the embedder's session, such as an SCXML chart's data: every source, module or
+ * script entry, reads and writes a free identifier of this name in realm slot `slot`, before the
+ * global environment, so it costs the slot alone. A script's var of the name declares nothing; any
+ * other declaration of it is a compile error. A write to a read-only one throws TypeError. It is
+ * not a property of globalThis. Realms of the image need slot_count above every slot named. The image
+ * records them, so code the session compiles at run time binds them too. */
+typedef struct {
+    ta_tinyscript_bytes name; /* UTF-8, borrowed for compile. */
+    uint32_t slot;
+    uint32_t read_only; /* Nonzero: a write throws TypeError. */
+} ta_tinyscript_session_variable;
+
+typedef struct {
+    const ta_tinyscript_source *sources;
+    uint32_t source_count;
+    uint32_t entry_source;
+    uint32_t debug;
+    ta_tinyscript_buffer workspace; /* Scratch. Contents discarded on return. */
+    ta_tinyscript_resolve_source resolve; /* Optional. Called for missing named imports. */
+    void *resolve_context;
+    const ta_tinyscript_script *scripts;
+    uint32_t script_count;
+    const ta_tinyscript_record_layout *layouts;
+    uint32_t layout_count;
+    const ta_tinyscript_session_variable *session_variables; /* Distinct names. */
+    uint32_t session_variable_count;
+} ta_tinyscript_compile_request;
+
+typedef struct {
+    ta_tinyscript_buffer image;
+    ta_tinyscript_diagnostic diagnostic;
+} ta_tinyscript_compile_result;
+
+/* Convert UTF-8 to/from little-endian UTF-16 bytes. Lengths count bytes.
+ * Malformed UTF-8 is invalid. Encoding replaces each unpaired surrogate
+ * with U+FFFD. Input and output must use disjoint storage. On success
+ * output->length is the byte count; failure leaves the length intact. */
+ta_tinyscript_status ta_tinyscript_decode_utf8(ta_tinyscript_bytes text, ta_tinyscript_buffer *output);
+ta_tinyscript_status ta_tinyscript_encode_utf8(ta_tinyscript_bytes units, ta_tinyscript_buffer *output);
+
+typedef struct ta_tinyscript_module ta_tinyscript_module;
+typedef struct ta_tinyscript_invocation ta_tinyscript_invocation;
+typedef struct ta_tinyscript_executor ta_tinyscript_executor;
+
+/* An allocator the host lends an executor for its realms' heaps: tinyactors-core's ta_allocator,
+ * field for field. allocate returns size bytes aligned to align (a power of two, at most 8), or
+ * NULL to refuse; release takes a block back with the size it was allocated with. */
+typedef struct {
+    void *context;
+    void *(*allocate)(void *context, size_t size, size_t align);
+    void (*release)(void *context, void *pointer, size_t size);
+} ta_tinyscript_allocator;
+
+typedef struct {
+    ta_tinyscript_buffer workspace;    /* The executor's own storage; retained. */
+    ta_tinyscript_allocator allocator; /* Optional: the heaps of realms opened without a workspace. */
+    /* The most bytes of compiled code the executor keeps for the tinyscript:compiler import, from
+     * its allocator: entries no session can reach are evicted, least recently used first. Zero, or
+     * no allocator: compiling at run time is unsupported. */
+    size_t compile_cache_bytes;
+} ta_tinyscript_executor_request;
+
+/* The stacks and caches sessions run on: the value stack, the frames and the run loop's caches,
+ * about 170 KB. Open one per host thread and give it to every realm that thread runs; a realm
+ * borrows it while a call on it runs, and parks its live frames in its own heap when another
+ * realm takes it. The executor retains its workspace, which must outlive every realm on it. */
+ta_tinyscript_status ta_tinyscript_open_executor(const ta_tinyscript_executor_request *request,
+                                                 ta_tinyscript_executor **executor);
+
+/* Close an executor once its realms are closed: the code it compiled at run time goes back to its
+ * allocator. Its workspace is the caller's again; the executor is no longer usable. While a realm
+ * on it is open, parked or not, closing is INVALID and changes nothing. */
+ta_tinyscript_status ta_tinyscript_close_executor(ta_tinyscript_executor *executor);
+
+typedef struct {
+    ta_tinyscript_bytes image;     /* Borrowed by the prepared module. */
+    ta_tinyscript_buffer workspace; /* Retained by the prepared module. It also holds the intrinsics
+                                     * every realm of the module shares, built here: about 37 KB kept,
+                                     * about 80 KB while they are built. Too small for the
+                                     * image: TA_TINYSCRIPT_LIMIT with a diagnostic; retry with
+                                     * a larger one. */
+} ta_tinyscript_prepare_request;
+
+typedef struct {
+    ta_tinyscript_module *module;
+    ta_tinyscript_diagnostic diagnostic;
+} ta_tinyscript_prepare_result;
+
+typedef enum {
+    TA_TINYSCRIPT_UNDEFINED_VALUE, TA_TINYSCRIPT_NUMBER_VALUE, TA_TINYSCRIPT_BOOLEAN_VALUE,
+    TA_TINYSCRIPT_NULL_VALUE, TA_TINYSCRIPT_STRING_VALUE,
+    TA_TINYSCRIPT_BIGINT_POSITIVE_VALUE, TA_TINYSCRIPT_BIGINT_NEGATIVE_VALUE,
+    TA_TINYSCRIPT_I64_VALUE /* Raw WASM lane, eight little-endian bytes. */
+} ta_tinyscript_value_kind;
+
+typedef struct {
+    ta_tinyscript_value_kind kind;
+    double number; /* Number or boolean (0 or 1). */
+    ta_tinyscript_bytes bytes; /* UTF-16LE or minimal big-endian CBOR bignum magnitude. */
+} ta_tinyscript_value;
+
+typedef struct {
+    ta_tinyscript_bytes name;
+    const double *arguments;
+    uint32_t argument_count;
+    ta_tinyscript_buffer workspace; /* Exclusive to this invocation. */
+    ta_tinyscript_bytes input; /* UTF-8 bytes for args[0], borrowed until completion. */
+    const ta_tinyscript_bytes *cli_arguments; /* Borrowed array and bytes, until completion. */
+    uint32_t cli_argument_count;
+    const ta_tinyscript_value *values; /* invoke_values only: argument_count values. */
+    /* Optional: an executor from ta_tinyscript_open_executor the invocation runs on, with its
+     * allocator and compile cache; close it as a realm before the executor. NULL: an executor in
+     * the workspace, which compiles nothing at run time. */
+    ta_tinyscript_executor *executor;
+} ta_tinyscript_invoke_request;
+
+typedef struct {
+    uint32_t has_result;
+    double number; /* Scalar result or yield. Use read_result for a managed result. */
+    /* The CBOR effect message: borrowed until the session's reply or the next call into its
+     * executor, ta_tinyscript_collect included. After TA_TINYSCRIPT_UNSUPPORTED it is the
+     * reason, UTF-8 text borrowed the same way (the planned feature a program used), and
+     * empty when the runtime has none. */
+    ta_tinyscript_bytes message;
+    uint64_t instructions;
+    uint64_t request;
+} ta_tinyscript_outcome;
+
+typedef struct ta_tinyscript_compiler ta_tinyscript_compiler;
+
+/* The compiler retains its workspace. Use separate scratch for compile_with,
+ * and serialize calls to a compiler. Already emitted images are independent. */
+ta_tinyscript_status ta_tinyscript_compiler_init(ta_tinyscript_buffer workspace,
+                                                ta_tinyscript_compiler **compiler);
+typedef enum { TA_TINYSCRIPT_PROGRAM_SYNTAX, TA_TINYSCRIPT_EXPRESSION_SYNTAX } ta_tinyscript_syntax_goal;
+typedef struct {
+    const ta_tinyscript_source *source; /* Borrowed for the call. */
+    ta_tinyscript_syntax_goal goal;
+} ta_tinyscript_syntax_request;
+
+/* Check a whole program or one expression against the generated grammar.
+ * Uses the source extension to choose JS or TS. Reports an original byte
+ * offset. Binding rules and executable-profile checks belong to compilation. */
+ta_tinyscript_status ta_tinyscript_check_syntax(ta_tinyscript_compiler *compiler,
+                                                const ta_tinyscript_syntax_request *request,
+                                                ta_tinyscript_diagnostic *diagnostic);
+ta_tinyscript_status ta_tinyscript_compile_with(ta_tinyscript_compiler *compiler,
+                                                const ta_tinyscript_compile_request *request,
+                                                ta_tinyscript_compile_result *result);
+ta_tinyscript_status ta_tinyscript_compile(const ta_tinyscript_compile_request *request,
+                                          ta_tinyscript_compile_result *result);
+ta_tinyscript_status ta_tinyscript_prepare(const ta_tinyscript_prepare_request *request,
+                                          ta_tinyscript_prepare_result *result);
+/* Evaluate the entry module, then call request.name if it is exported.
+ * An empty name evaluates the module alone. The optional export must have
+ * zero parameters. Drive effects and fuel with the ordinary run/reply API. */
+ta_tinyscript_status ta_tinyscript_start_program(const ta_tinyscript_module *module,
+                                                const ta_tinyscript_invoke_request *request,
+                                                ta_tinyscript_invocation **invocation);
+ta_tinyscript_status ta_tinyscript_invoke(const ta_tinyscript_module *module,
+                                         const ta_tinyscript_invoke_request *request,
+                                         ta_tinyscript_invocation **invocation);
+/* Pass request.argument_count values in request.values and leave
+ * request.arguments NULL; invoke and start_program take no values. Values are
+ * copied before this call returns. Other borrowed request fields retain their
+ * documented lifetimes. */
+ta_tinyscript_status ta_tinyscript_invoke_values(const ta_tinyscript_module *module,
+                                                const ta_tinyscript_invoke_request *request,
+                                                ta_tinyscript_invocation **invocation);
+/* A realm runs one export at a time. Its prepared image and exclusive
+ * workspace outlive every call. A realm opened with no workspace data, on an executor with an
+ * allocator, takes its heap from the allocator instead: opened small, grown and shrunk as its live
+ * size changes, never past workspace.capacity bytes in all (TA_TINYSCRIPT_LIMIT beyond). Slots
+ * initially hold JavaScript undefined.
+ * Saved guest objects retain identity across calls and explicit collection. */
+/* A time zone's rules, made by the host from tzdata: from each transition's instant (milliseconds
+ * since the epoch, UTC) on, the offset (milliseconds local time is ahead of UTC) holds; before the
+ * first, initial_offset. Instants ascend. A local time in a gap or an overlap takes the offset
+ * before the transition. Tinyscript keeps no time-zone database or names. */
+typedef struct { int64_t instant; int32_t offset; } ta_tinyscript_zone_transition;
+typedef struct {
+    const ta_tinyscript_zone_transition *transitions;
+    uint32_t count;
+    int32_t initial_offset;
+} ta_tinyscript_time_zone;
+typedef struct {
+    const ta_tinyscript_module *module;
+    ta_tinyscript_buffer workspace; /* Exclusive to the realm; or no data and a ceiling. */
+    uint32_t slot_count;
+    ta_tinyscript_executor *executor; /* Borrowed; outlives the realm. */
+    /* Date's local time, borrowed with its transitions for the realm's life; NULL: UTC. */
+    const ta_tinyscript_time_zone *time_zone;
+} ta_tinyscript_realm_request;
+ta_tinyscript_status ta_tinyscript_open_realm(const ta_tinyscript_realm_request *request,
+                                              ta_tinyscript_invocation **realm);
+/* Release a realm from its executor, and its heap to the allocator, before its workspace is freed
+ * or reused. The realm is no longer usable; its executor's other realms are unaffected. */
+ta_tinyscript_status ta_tinyscript_close_realm(ta_tinyscript_invocation *realm);
+/* Between calls, copy a primitive into a slot. NULL releases the previous
+ * value and sets the slot to undefined. */
+ta_tinyscript_status ta_tinyscript_write_slot(ta_tinyscript_invocation *realm, uint32_t slot,
+                                              const ta_tinyscript_value *value);
+/* Install or update a host-owned, non-enumerable global between calls.
+ * The name slot holds a string. The value is copied by identity and stays
+ * rooted when its input slot is reused. Existing guest properties and
+ * standard global constants cannot be replaced by this operation. */
+ta_tinyscript_status ta_tinyscript_bind_global(ta_tinyscript_invocation *realm, uint32_t name_slot, uint32_t value_slot);
+/* Exchange one definite-length CBOR data value between calls. Records use
+ * text keys. Arrays, UTF-8 strings, Numbers, tagged BigInts, booleans, null
+ * and undefined retain their JavaScript types. A rejected import preserves
+ * both the slot and the preceding call result. Scratch and message/output
+ * are exclusive caller-owned buffers disjoint from the realm and each other.
+ * On a short output or scratch buffer, retry with more space. */
+typedef struct {
+    uint32_t slot;
+    ta_tinyscript_bytes message;
+    ta_tinyscript_buffer scratch;
+} ta_tinyscript_cbor_write;
+typedef struct {
+    uint32_t slot;
+    ta_tinyscript_buffer scratch;
+} ta_tinyscript_cbor_read;
+ta_tinyscript_status ta_tinyscript_write_cbor_slot(ta_tinyscript_invocation *realm,
+                                                  const ta_tinyscript_cbor_write *request);
+ta_tinyscript_status ta_tinyscript_read_cbor_slot(ta_tinyscript_invocation *realm,
+                                                 const ta_tinyscript_cbor_read *request,
+                                                 ta_tinyscript_buffer *output);
+ta_tinyscript_status ta_tinyscript_save_result(ta_tinyscript_invocation *realm, uint32_t slot);
+/* Between calls, a session's global state as values: a CBOR map {"g": {name: value} the global
+ * object's own data properties the image's global lacks, enumerable, writable and configurable (or
+ * declared by the script), "l": {name: [kind] or [kind, value]} the script environment's lexical
+ * bindings, kind "let" or "const", the value absent while uninitialized, "a": {name: [attributes,
+ * value]} every other own data property that differs from the image's global, a built-in the
+ * session overwrote or a property it defined, attributes 1 enumerable | 2 writable | 4
+ * configurable, "d": [name] the image global's properties the session deleted}, "a" and "d" only
+ * when not empty, each value written as ta_tinyscript_read_cbor_slot writes one; write_globals takes
+ * the same map. Built-ins as the image has them and host-owned globals are not state, nor a global
+ * a script's function declaration made while it holds a function: the
+ * script's declare entry makes it again (if the guest gave the name another function, the declared
+ * one comes back). Any other value outside the value table answers UNSUPPORTED, with the binding's
+ * UTF-8 name in refused when it fits (its length the name's either way). A short output or scratch
+ * answers LIMIT: retry with more space. */
+typedef struct {
+    ta_tinyscript_buffer scratch;
+    ta_tinyscript_buffer *refused; /* NULL: the name is not wanted. */
+} ta_tinyscript_globals_read;
+ta_tinyscript_status ta_tinyscript_read_globals(ta_tinyscript_invocation *realm,
+                                               const ta_tinyscript_globals_read *request,
+                                               ta_tinyscript_buffer *output);
+/* That map back, between calls, into a realm whose scripts' declare entries ran: each "g" pair a
+ * data property of the global object (refused over a built-in or a host-owned global), each "l"
+ * pair's value into the uninitialized lexical binding of that name and kind, which must exist.
+ * INVALID refuses a message that does not fit; the realm may then hold some of its bindings. */
+typedef struct {
+    ta_tinyscript_bytes message;
+    ta_tinyscript_buffer scratch;
+} ta_tinyscript_globals_write;
+ta_tinyscript_status ta_tinyscript_write_globals(ta_tinyscript_invocation *realm,
+                                                const ta_tinyscript_globals_write *request);
+typedef struct {
+    ta_tinyscript_bytes name;
+    const uint32_t *slots;
+    uint32_t argument_count;
+} ta_tinyscript_call_request;
+/* Call by slot index, then drive run/reply/resume normally. A rejected
+ * call preserves the preceding result, but a run its fuel stopped is
+ * abandoned first (ta_tinyscript_run). Job boundaries are explicit. */
+ta_tinyscript_status ta_tinyscript_call(ta_tinyscript_invocation *realm, const ta_tinyscript_call_request *request);
+/* Run the promise jobs a call left queued. Each call drains its jobs at its end, as HTML's microtask
+ * checkpoint after a script does, but a drain starts a job only while an eighth of the run's fuel is
+ * left, so a run that would run out ends between jobs and keeps the rest queued, in order. Call this
+ * between calls, at the embedder's next stable point and before the realm's next event: OK starts
+ * the jobs as a call of their own, which ta_tinyscript_run drives like any call (with its own fuel;
+ * DONE with no result once the jobs it started are done, maybe with more left: call again). DONE
+ * means no job is queued: nothing ran, and the preceding result stays. A run stopped on its fuel is
+ * abandoned first (ta_tinyscript_run); INVALID refuses it while a call is suspended or waits on an
+ * effect. LIMIT: the driver could not start, and the jobs stay queued. */
+ta_tinyscript_status ta_tinyscript_run_jobs(ta_tinyscript_invocation *realm);
+/* Read a DONE result or an uncaught THROWN payload. For byte-valued results, storage.length reports the
+ * required size on LIMIT. Retry with a larger buffer without rerunning. */
+ta_tinyscript_status ta_tinyscript_read_result(const ta_tinyscript_invocation *invocation,
+                                              ta_tinyscript_buffer *storage,
+                                              ta_tinyscript_value *value);
+/* An uncaught exception (TA_TINYSCRIPT_THROWN). name and message are the thrown object's, string
+ * values found on it or its prototypes, as UTF-16LE in storage; empty for a thrown primitive or a
+ * missing or non-string property. file, line and column say where it was first thrown: the source
+ * name borrowed from the image, the one-based line and byte column of the call or throw there,
+ * empty and 0 when unknown (an image without tinyscript.positions, another session ran since). */
+typedef struct {
+    ta_tinyscript_bytes name;
+    ta_tinyscript_bytes message;
+    ta_tinyscript_bytes file;
+    uint32_t line, column;
+} ta_tinyscript_exception;
+/* Read the uncaught exception of a THROWN invocation. storage.length reports the size name and
+ * message need on LIMIT; retry with a larger buffer without rerunning. */
+ta_tinyscript_status ta_tinyscript_read_exception(const ta_tinyscript_invocation *invocation,
+                                                 ta_tinyscript_buffer *storage,
+                                                 ta_tinyscript_exception *exception);
+typedef struct {
+    size_t before_bytes, after_bytes; /* Payload plus handle slots. */
+    uint32_t live_handles;
+} ta_tinyscript_collection;
+
+/* Collect between execution slices, including while parked on an effect or
+ * yield. Use separate exclusive scratch for this call. LIMIT leaves the
+ * invocation intact. Pending CBOR bytes stay valid until reply. */
+ta_tinyscript_status ta_tinyscript_collect(ta_tinyscript_invocation *invocation,
+                                          ta_tinyscript_buffer scratch,
+                                          ta_tinyscript_collection *result);
+/* End the current JavaScript job after a generator yields or the entry
+ * returns or throws. Releases WeakRef keep-alives. Collection is separate.
+ * A fuel pause or a pending synchronous host call is still inside the job. */
+ta_tinyscript_status ta_tinyscript_end_job(ta_tinyscript_invocation *invocation);
+/* Run the call for at most fuel instructions. YIELD means the fuel ran out: run again to continue
+ * where it stopped, or abandon the stopped run with a new call, or with any other call that needs
+ * the realm between calls (write_slot, bind_global, write_cbor_slot, read_cbor_slot, read_globals,
+ * write_globals). An abandoned run is unwound as an uncaught exception would be, but no guest code
+ * runs: no finally block, no iterator's return; a native it paused is dropped, and a generator whose
+ * body was running reads as completed. Writes the stopped run made to the heap stay, as with a
+ * script that threw. A stopped module start leaves the start failed (TRAP). */
+ta_tinyscript_status ta_tinyscript_run(ta_tinyscript_invocation *invocation, uint64_t fuel,
+                                      ta_tinyscript_outcome *outcome);
+typedef enum {
+    TA_TINYSCRIPT_NEXT,
+    TA_TINYSCRIPT_RETURN,
+    TA_TINYSCRIPT_THROW,
+} ta_tinyscript_resume_kind;
+
+typedef struct {
+    uint32_t kind;
+    uint64_t request;
+    double number;
+} ta_tinyscript_resume_request;
+
+ta_tinyscript_status ta_tinyscript_resume(ta_tinyscript_invocation *invocation,
+                                         const ta_tinyscript_resume_request *request);
+/* Configure storage for request(method, args) from "tinyscript:host".
+ * The host owns both buffers exclusively until replacement or realm teardown.
+ * Keep them disjoint from each other, the realm, and messages supplied to
+ * reply. A parked request borrows the packet buffer until accepted. */
+ta_tinyscript_status ta_tinyscript_set_host_buffers(ta_tinyscript_invocation *realm,
+                                                    ta_tinyscript_buffer packet, ta_tinyscript_buffer scratch);
+/* Accept a CBOR response to the pending effect. Malformed or stale replies
+ * return INVALID without consuming the request. */
+ta_tinyscript_status ta_tinyscript_reply(ta_tinyscript_invocation *invocation,
+                                        ta_tinyscript_bytes message);
+ta_tinyscript_status ta_tinyscript_disassemble(const ta_tinyscript_module *module,
+                                              ta_tinyscript_buffer *output);
+
+#endif

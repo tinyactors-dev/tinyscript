@@ -1,0 +1,19 @@
+<transcript xmlns="urn:tinyscript:transcript" name="xstate-fsm.actor">
+  <description>c-xstate: packages/core/test/fsm.actor.test.ts</description>
+  <program root="../programs/" entry="xstate-fsm.actor.js" runner="vitest">
+    <import specifier="../upstream/c-xstate/packages/core/src/createActor.ts" to="../vendor/xstate@6.0.0-beta.8/dist/xstate.development.esm.js"/>
+    <import specifier="../upstream/c-xstate/packages/core/src/fsm.ts" to="../vendor/xstate@6.0.0-beta.8/dist/xstate-fsm.development.esm.js"/>
+    <import specifier="../upstream/c-xstate/packages/core/src/persist/index.ts" to="../vendor/xstate@6.0.0-beta.8/dist/xstate-persist.development.esm.js"/>
+    <import specifier="../upstream/c-xstate/packages/core/src/transition.ts" to="../vendor/xstate@6.0.0-beta.8/dist/xstate.development.esm.js"/>
+  </program>
+  <stdout>✓ createFSM as actor logic &gt; runs in createActor
+✓ createFSM as actor logic &gt; works with transition()
+✓ createFSM as actor logic &gt; works with initialTransition()
+✓ createFSM as actor logic &gt; restores a persisted snapshot
+
+Tests  4 passed (4)
+</stdout>
+  <result>
+    <number>4</number>
+  </result>
+</transcript>

@@ -1,0 +1,915 @@
+/* Built-in functions and classes: closures and cells, bound functions, function objects'
+ * properties, constructors and receivers, class linking, fields and methods. */
+#include "builtin.h"
+
+uint32_t ta_function_target(const ta_tinyscript_executor *state, double ref)
+{
+    if (ref >= 0) return ta_guest_function_reference(state, ref) ? (uint32_t)ref : 0;
+    if (ta_bound_at(state, ta_pack_value(TA_FUNCTION, ref))) return 1; /* Native forwarding table slot. */
+    const ta_closure *closure = ta_closure_at(state, ref);
+    return closure && closure->count == closure->capacity ? closure->function : 0;
+}
+
+bool ta_guest_function_value(const ta_tinyscript_executor *state, double ref)
+{
+    return ta_function_target(state, ref) != 0 || ta_linked_function(state, ta_pack_value(TA_FUNCTION, ref), NULL);
+}
+
+bool ta_closure_operation(ta_tinyscript_executor *state, uint32_t intrinsic)
+{
+    if (intrinsic == TA_INTRINSIC_CELL_NEW)
+        return ta_store_object(state, (ta_object){.kind = TA_OBJECT_CELL,
+            .value.cell = ta_pop_slot(state).bits});
+    if (intrinsic == TA_INTRINSIC_CELL_READ || intrinsic == TA_INTRINSIC_CELL_WRITE || intrinsic == TA_INTRINSIC_CELL_INIT) {
+        uint64_t value = intrinsic != TA_INTRINSIC_CELL_READ ? ta_pop_slot(state).bits : 0;
+        ta_object *obj = ta_cell_at(state, ta_pop(state));
+        if (!obj) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+        if (obj->value.cell == ta_tag_prefix(0) && intrinsic != TA_INTRINSIC_CELL_INIT)
+            return ta_language_error(state, TA_ERROR_REFERENCEERROR, "Binding is uninitialized");
+        if (obj->value.cell != ta_tag_prefix(0) && intrinsic == TA_INTRINSIC_CELL_INIT)
+            return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+        if (intrinsic == TA_INTRINSIC_CELL_READ) return ta_push_slot(state, (ta_binary64){.bits = obj->value.cell});
+        obj->value.cell = value;
+        return true;
+    }
+    uint32_t index = (uint32_t)(int32_t)ta_pop(state);
+    if (intrinsic == TA_INTRINSIC_CLOSURE_NEW) {
+        double function = ta_pop(state);
+        if (!ta_guest_function_reference(state, function) || index > TA_MAX_LOCALS)
+            return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+        ta_closure *closure = ta_allocate(ta_heap_arena(state), sizeof *closure + index * sizeof(uint32_t), _Alignof(ta_closure));
+        if (!closure) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+        *closure = (ta_closure){.function = (uint32_t)function, .capacity = index};
+        return ta_store_object(state, (ta_object){.kind = TA_OBJECT_CLOSURE, .value.closure = closure});
+    }
+    ta_binary64 value = ta_pop_slot(state);
+    bool append = intrinsic == TA_INTRINSIC_CLOSURE_CAPTURE;
+    if (!append && ta_tag_kind(value.bits) != TA_FUNCTION) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    double ref = append ? value.number : ta_unpack_scalar(value);
+    ta_closure *closure = ta_closure_at(state, ref);
+    if (!closure) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    if (append) {
+        if (closure->count >= closure->capacity || !ta_cell_at(state, index)) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+        closure->cells[closure->count++] = index;
+        return ta_push(state, ref);
+    }
+    return index < closure->count ? ta_push(state, closure->cells[index]) : ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+}
+
+/* A function's length and name properties. */
+typedef struct { ta_binary64 length, name; } ta_function_label;
+
+static bool ta_function_header(ta_tinyscript_executor *state, ta_record *record, ta_function_label header)
+{
+    ta_binary64 length = header.length, name = header.name;
+    ta_key size = ta_fixed_key(TA_FIELD_LENGTH), label = ta_fixed_key(TA_FIELD_NAME);
+    size.read_only = label.read_only = true;
+    return ta_hidden_field(state, record, (ta_property_entry){.key = size, .value = length}) && ta_hidden_field(state, record, (ta_property_entry){.key = label, .value = name});
+}
+
+bool ta_make_bound(ta_tinyscript_executor *state, ta_binary64 target, ta_native_arguments args)
+{
+    if (!ta_callable(target)) return ta_language_error(state, TA_ERROR_TYPEERROR, "Bind requires a callable");
+    ta_binary64 backing = target;
+    if (!ta_function_properties(state, &backing)) return false;
+    const ta_record *source = ta_record_at(state, ta_unpack_scalar(backing));
+    ta_binary64 value;
+    uint32_t count = args.count ? args.count - 1 : 0;
+    ta_key size = ta_fixed_key(TA_FIELD_LENGTH), name = ta_fixed_key(TA_FIELD_NAME);
+    double length = 0;
+    if (ta_record_own(source, &size, &value.bits) && ta_tag_kind(value.bits) == TA_NUMBER && value.number > count)
+        length = ta_round_integral(TA_OP_F64_TRUNC, value.number) - count;
+    uint32_t first = ta_stack_depth(state);
+    if (!ta_ascii_value(state, ta_text("bound "))) return false;
+    ta_stack_at(state, first)->number = ta_unpack_scalar(*ta_stack_at(state, first));
+    if (ta_chain_lookup(state, (ta_key_query){target, &name}, &value.bits) && ta_tag_kind(value.bits) == TA_STRING &&
+        !ta_push(state, ta_unpack_scalar(value))) return false;
+    if (!ta_join_text_parts(state, first)) return false;
+    ta_binary64 label = ta_pop_slot(state);
+    if (!ta_new_record(state, NULL, NULL)) return false;
+    ta_record *record = ta_new_record_at(state, ta_pop(state));
+    record->prototype = ta_parent_ref(state, target);
+    if (!ta_function_header(state, record, (ta_function_label){.length = ta_pack_value(TA_NUMBER, length), .name = label})) return false;
+    ta_bound_function *f = ta_allocate(ta_heap_arena(state), sizeof *f + count * sizeof *f->arguments, _Alignof(ta_bound_function));
+    if (!f) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    *f = (ta_bound_function){target, args.count ? args.values[0] : ta_pack_value(TA_VOID, 0), record->identity, count};
+    for (uint32_t i = 0; i < count; ++i) f->arguments[i] = args.values[i + 1];
+    if (!ta_store_object(state, (ta_object){.kind = TA_OBJECT_BOUND_FUNCTION, .value.bound = f})) return false;
+    return ta_push_slot(state, ta_pack_value(TA_FUNCTION, ta_pop(state)));
+}
+
+static bool ta_ensure_function_prototype(ta_tinyscript_executor *state)
+{
+    if (ta_well_known_id(state, TA_WELL_KNOWN_FUNCTION_PROTOTYPE)) return true;
+    if (!ta_ensure_root(state) || !ta_new_record(state, ta_object_prototype(state), NULL)) return false;
+    ta_record *r = ta_new_record_at(state, ta_pop(state));
+    ta_key fixed = ta_protocol_key(TA_WELL_KNOWN_HASINSTANCE);
+    fixed.read_only = fixed.permanent = true;
+    if (!ta_function_header(state, r, (ta_function_label){.length = ta_pack_value(TA_NUMBER, 0), .name = ta_pack_value(TA_STRING, (double)INT32_MIN)}) ||
+        !ta_hidden_field(state, r, (ta_property_entry){.key = ta_fixed_key(TA_FIELD_CONSTRUCTOR), .value = ta_pack_value(TA_NATIVE, TA_NATIVE_GLOBAL_FUNCTION)}) ||
+        !ta_hidden_field(state, r, (ta_property_entry){.key = fixed, .value = ta_pack_value(TA_NATIVE, TA_NATIVE_PROTO_FUNCTION_HASINSTANCE)})) return false;
+    for (unsigned id = 1; id < TA_NATIVE_COUNT; ++id) {
+        if (ta_native_methods[id].owner != TA_FUNCTION || id == TA_NATIVE_PROTO_FUNCTION_PROTOTYPE ||
+            id == TA_NATIVE_PROTO_FUNCTION_HASINSTANCE) continue;
+        if (!ta_hidden_field(state, r, (ta_property_entry){.key = ta_native_key(id), .value = ta_pack_value(TA_NATIVE, id)})) return false;
+    }
+    ta_set_well_known(state, TA_WELL_KNOWN_FUNCTION_PROTOTYPE, r->identity);
+    return true;
+}
+
+const ta_record *ta_cached_function_record(const ta_tinyscript_executor *state, ta_binary64 function)
+{
+    double ref = ta_unpack_scalar(function);
+    if (ta_tag_kind(function.bits) == TA_NATIVE) {
+        uint32_t native = (uint32_t)function.bits;
+        if (native == TA_NATIVE_PROTO_FUNCTION_PROTOTYPE) return ta_record_at(state, ta_well_known_id(state, TA_WELL_KNOWN_FUNCTION_PROTOTYPE));
+        if (native >= TA_NATIVE_COUNT) return NULL;
+        unsigned slot = ta_constructor_slots[native];
+        if (slot) return ta_record_at(state, ta_well_known_id(state, TA_WELL_KNOWN_CONSTRUCTOR + slot));
+        ref = -ref; /* Native IDs and positive guest slots share a registry. */
+    } else if (ref < 0) {
+        const ta_bound_function *bound = ta_bound_at(state, function);
+        if (bound) return ta_record_at(state, bound->properties);
+        const ta_closure *closure = ta_closure_at(state, ref);
+        return closure ? ta_record_at(state, closure->properties) : NULL;
+    }
+    if (!ta_well_known_id(state, TA_WELL_KNOWN_FUNCTION_REGISTRY)) return NULL;
+    ta_key key = ta_index_key(ref);
+    uint64_t word;
+    if (!ta_record_own(ta_record_at(state, ta_well_known_id(state, TA_WELL_KNOWN_FUNCTION_REGISTRY)), &key, &word)) return NULL;
+    return ta_record_at(state, (uint32_t)word);
+}
+
+static ta_record *ta_get_function_registry(ta_tinyscript_executor *state)
+{
+    if (!ta_well_known_id(state, TA_WELL_KNOWN_FUNCTION_REGISTRY)) {
+        if (!ta_new_record(state, NULL, NULL)) return NULL;
+        ta_set_well_known(state, TA_WELL_KNOWN_FUNCTION_REGISTRY, (uint32_t)ta_pop(state));
+    }
+    ta_record *registry = ta_writable_record(state, ta_record_at(state, ta_well_known_id(state, TA_WELL_KNOWN_FUNCTION_REGISTRY)));
+    if (!registry) ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    return registry;
+}
+
+/* %GeneratorPrototype% (ECMA-262 27.5.1), made at its first use over %IteratorPrototype%. The
+ * function registry keeps it under index 0, which names no function: a session pays for it only
+ * once it has a generator. */
+static bool ta_generator_prototype_base(ta_tinyscript_executor *state, ta_binary64 *prototype)
+{
+    ta_record *registry = ta_get_function_registry(state);
+    if (!registry) return false;
+    ta_key slot = ta_index_key(0);
+    if (ta_record_lookup(state, (ta_record_key){registry, &slot}, &prototype->bits)) return true;
+    if (!ta_ensure_iterator_species(state, 0) ||
+        !ta_new_record(state, ta_record_at(state, ta_well_known_id(state, TA_WELL_KNOWN_ITERATOR_PROTOTYPE)), NULL)) return false;
+    ta_record *base = ta_new_record_at(state, ta_pop(state));
+    static const unsigned methods[] = {TA_NATIVE_GENERATOR_NEXT, TA_NATIVE_GENERATOR_RETURN, TA_NATIVE_GENERATOR_THROW};
+    for (size_t i = 0; i < sizeof methods / sizeof methods[0]; ++i)
+        if (!ta_hidden_field(state, base, (ta_property_entry){.key = ta_native_key(methods[i]), .value = ta_pack_value(TA_NATIVE, methods[i])})) return false;
+    if (!ta_ascii_value(state, ta_text("Generator"))) return false;
+    ta_key tag = ta_protocol_key(TA_WELL_KNOWN_TOSTRINGTAG);
+    tag.read_only = true;
+    if (!ta_hidden_field(state, base, (ta_property_entry){.key = tag, .value = ta_pop_slot(state)})) return false;
+    *prototype = ta_pack_value(TA_RECORD, base->identity);
+    registry = ta_get_function_registry(state);
+    if (!registry || !ta_record_put(registry, &(ta_map_pair){.key = slot, .value = prototype->bits}, ta_heap_arena(state)))
+        return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    return true;
+}
+
+/* %GeneratorFunction.prototype% (27.3.3), the [[Prototype]] of every generator function: over
+ * Function.prototype, its prototype %GeneratorPrototype% (whose constructor it is) and its
+ * @@toStringTag "GeneratorFunction". The function registry keeps it under index 1, which names
+ * no function either. */
+static bool ta_generator_function_prototype(ta_tinyscript_executor *state, ta_binary64 *prototype)
+{
+    ta_record *registry = ta_get_function_registry(state);
+    if (!registry) return false;
+    ta_key slot = ta_index_key(1);
+    if (ta_record_lookup(state, (ta_record_key){registry, &slot}, &prototype->bits)) return true;
+    ta_binary64 generator;
+    if (!ta_ensure_function_prototype(state) || !ta_generator_prototype_base(state, &generator) ||
+        !ta_new_record(state, ta_object_prototype(state), NULL)) return false;
+    ta_record *base = ta_new_record_at(state, ta_pop(state));
+    base->prototype = ta_function_proto_ref();
+    ta_key field = ta_fixed_key(TA_FIELD_PROTOTYPE);
+    field.read_only = true;
+    if (!ta_hidden_field(state, base, (ta_property_entry){.key = field, .value = generator}) || !ta_ascii_value(state, ta_text("GeneratorFunction"))) return false;
+    ta_key tag = ta_protocol_key(TA_WELL_KNOWN_TOSTRINGTAG);
+    tag.read_only = true;
+    if (!ta_hidden_field(state, base, (ta_property_entry){.key = tag, .value = ta_pop_slot(state)})) return false;
+    *prototype = ta_pack_value(TA_RECORD, base->identity);
+    ta_record *generator_record = ta_writable_record(state, ta_record_at(state, ta_unpack_scalar(generator)));
+    field = ta_fixed_key(TA_FIELD_CONSTRUCTOR);
+    field.read_only = true;
+    if (!generator_record) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    if (!ta_hidden_field(state, generator_record, (ta_property_entry){.key = field, .value = *prototype})) return false;
+    registry = ta_get_function_registry(state);
+    if (!registry || !ta_record_put(registry, &(ta_map_pair){.key = slot, .value = prototype->bits}, ta_heap_arena(state)))
+        return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    return true;
+}
+
+/* %AsyncFunction.prototype% (27.7.3), the [[Prototype]] of every async function: over
+ * Function.prototype, with its @@toStringTag "AsyncFunction". The function registry keeps it
+ * under index 2, which names no function. */
+static bool ta_async_function_prototype(ta_tinyscript_executor *state, ta_binary64 *prototype)
+{
+    ta_record *registry = ta_get_function_registry(state);
+    if (!registry) return false;
+    ta_key slot = ta_index_key(2);
+    if (ta_record_lookup(state, (ta_record_key){registry, &slot}, &prototype->bits)) return true;
+    if (!ta_ensure_function_prototype(state) || !ta_new_record(state, ta_object_prototype(state), NULL)) return false;
+    ta_record *base = ta_new_record_at(state, ta_pop(state));
+    base->prototype = ta_function_proto_ref();
+    if (!ta_ascii_value(state, ta_text("AsyncFunction"))) return false;
+    ta_key tag = ta_protocol_key(TA_WELL_KNOWN_TOSTRINGTAG);
+    tag.read_only = true;
+    if (!ta_hidden_field(state, base, (ta_property_entry){.key = tag, .value = ta_pop_slot(state)})) return false;
+    *prototype = ta_pack_value(TA_RECORD, base->identity);
+    registry = ta_get_function_registry(state);
+    if (!registry || !ta_record_put(registry, &(ta_map_pair){.key = slot, .value = prototype->bits}, ta_heap_arena(state)))
+        return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    return true;
+}
+
+/* %AsyncGeneratorPrototype% (27.6.1), over %AsyncIteratorPrototype% (27.1.3), whose @@asyncIterator
+ * returns its receiver: next, return and throw and the tag "AsyncGenerator". The function registry
+ * keeps it under index 3, which names no function. */
+static bool ta_async_generator_prototype_base(ta_tinyscript_executor *state, ta_binary64 *prototype)
+{
+    ta_record *registry = ta_get_function_registry(state);
+    if (!registry) return false;
+    ta_key slot = ta_index_key(3);
+    if (ta_record_lookup(state, (ta_record_key){registry, &slot}, &prototype->bits)) return true;
+    if (!ta_new_record(state, ta_object_prototype(state), NULL)) return false;
+    double iterator = ta_pop(state);
+    if (!ta_hidden_field(state, ta_new_record_at(state, iterator), (ta_property_entry){.key = ta_protocol_key(TA_WELL_KNOWN_ASYNCITERATOR), .value = ta_pack_value(TA_NATIVE, TA_NATIVE_ASYNC_ITERATOR)}) ||
+        !ta_new_record(state, ta_record_at(state, iterator), NULL)) return false;
+    ta_record *base = ta_new_record_at(state, ta_pop(state));
+    for (unsigned id = TA_NATIVE_ASYNC_GENERATOR_NEXT; id <= TA_NATIVE_ASYNC_GENERATOR_THROW; ++id)
+        if (!ta_hidden_field(state, base, (ta_property_entry){.key = ta_native_key(id), .value = ta_pack_value(TA_NATIVE, id)})) return false;
+    if (!ta_ascii_value(state, ta_text("AsyncGenerator"))) return false;
+    ta_key tag = ta_protocol_key(TA_WELL_KNOWN_TOSTRINGTAG);
+    tag.read_only = true;
+    if (!ta_hidden_field(state, base, (ta_property_entry){.key = tag, .value = ta_pop_slot(state)})) return false;
+    *prototype = ta_pack_value(TA_RECORD, base->identity);
+    registry = ta_get_function_registry(state);
+    if (!registry || !ta_record_put(registry, &(ta_map_pair){.key = slot, .value = prototype->bits}, ta_heap_arena(state)))
+        return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    return true;
+}
+
+/* %AsyncGeneratorFunction.prototype% (27.4.3): over Function.prototype, its prototype
+ * %AsyncGeneratorPrototype% (whose constructor it is) and its tag. Registry index 4. */
+static bool ta_async_generator_function_prototype(ta_tinyscript_executor *state, ta_binary64 *prototype)
+{
+    ta_record *registry = ta_get_function_registry(state);
+    if (!registry) return false;
+    ta_key slot = ta_index_key(4);
+    if (ta_record_lookup(state, (ta_record_key){registry, &slot}, &prototype->bits)) return true;
+    ta_binary64 generator;
+    if (!ta_ensure_function_prototype(state) || !ta_async_generator_prototype_base(state, &generator) ||
+        !ta_new_record(state, ta_object_prototype(state), NULL)) return false;
+    ta_record *base = ta_new_record_at(state, ta_pop(state));
+    base->prototype = ta_function_proto_ref();
+    ta_key field = ta_fixed_key(TA_FIELD_PROTOTYPE);
+    field.read_only = true;
+    if (!ta_hidden_field(state, base, (ta_property_entry){.key = field, .value = generator}) || !ta_ascii_value(state, ta_text("AsyncGeneratorFunction"))) return false;
+    ta_key tag = ta_protocol_key(TA_WELL_KNOWN_TOSTRINGTAG);
+    tag.read_only = true;
+    if (!ta_hidden_field(state, base, (ta_property_entry){.key = tag, .value = ta_pop_slot(state)})) return false;
+    *prototype = ta_pack_value(TA_RECORD, base->identity);
+    ta_record *generator_record = ta_writable_record(state, ta_record_at(state, ta_unpack_scalar(generator)));
+    field = ta_fixed_key(TA_FIELD_CONSTRUCTOR);
+    field.read_only = true;
+    if (!generator_record) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    if (!ta_hidden_field(state, generator_record, (ta_property_entry){.key = field, .value = *prototype})) return false;
+    registry = ta_get_function_registry(state);
+    if (!registry || !ta_record_put(registry, &(ta_map_pair){.key = slot, .value = prototype->bits}, ta_heap_arena(state)))
+        return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    return true;
+}
+
+/* Ordinary closures have no spare cell. Only a source method containing a
+ * lexical super property reserves one, filled once at its definition site. */
+bool ta_install_home(ta_tinyscript_executor *state, ta_binary64 method, ta_binary64 home)
+{
+    if (ta_tag_kind(method.bits) != TA_FUNCTION || ta_unpack_scalar(method) >= 0) return true;
+    ta_closure *closure = ta_closure_at(state, ta_unpack_scalar(method));
+    if (!closure || !closure->count) return true;
+    ta_object *last = ta_cell_at(state, closure->cells[closure->count - 1]);
+    if (!last) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    if (last->value.cell == TA_UNBOUND_HOME) last->value.cell = home.bits;
+    return true;
+}
+
+/* Positive references are stable image table slots shared across calls in a
+ * realm. A closure holds its own property record, so two evaluations of the
+ * same source function never share writes or constructor prototypes. */
+static bool ta_guest_function_properties(ta_tinyscript_executor *state, ta_binary64 *receiver)
+{
+    double ref = ta_unpack_scalar(*receiver);
+    if (!ta_guest_function_value(state, ref)) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    ta_guest_function function = ta_function_info(state, *receiver);
+    if (!function.callable_kind) return ta_runtime_error(state, TA_TINYSCRIPT_UNSUPPORTED);
+    ta_closure *closure = ref < 0 ? ta_closure_at(state, ref) : NULL;
+    if (!ta_new_record(state, ta_object_prototype(state), NULL)) return false;
+    ta_record *record = ta_new_record_at(state, ta_pop(state));
+    record->prototype = ta_function_proto_ref();
+    if (!ta_function_header(state, record, (ta_function_label){.length = ta_pack_value(TA_NUMBER, function.source_arity), .name = ta_pack_value(TA_STRING, function.name)}))
+        return false;
+    if (function.callable_kind >= TA_JS_CONSTRUCTOR) {
+        ta_map_pair constructor = {.key = ta_fixed_key(TA_FIELD_CONSTRUCTOR), .value = receiver->bits};
+        constructor.key.hidden = true;
+        if (!ta_new_record(state, ta_object_prototype(state), &constructor)) return false;
+        ta_binary64 prototype = ta_pack_value(TA_RECORD, ta_pop(state));
+        if (function.callable_kind >= TA_JS_CLASS && !ta_install_home(state, *receiver, prototype)) return false;
+        if (!ta_hidden_field(state, record, (ta_property_entry){.key = ta_fixed_attributes(TA_FIELD_PROTOTYPE, function.callable_kind < TA_JS_CLASS, false), .value = prototype})) return false;
+    } else if (function.callable_kind == TA_JS_GENERATOR || function.callable_kind == TA_JS_ASYNC_GENERATOR) {
+        /* A generator function's prototype: writable, neither enumerable nor configurable, over
+         * %GeneratorPrototype% (an async one's over %AsyncGeneratorPrototype%) and with no
+         * constructor (27.3.4.3, 27.4.4.3). */
+        bool async = function.callable_kind == TA_JS_ASYNC_GENERATOR;
+        ta_binary64 base;
+        if (!(async ? ta_async_generator_prototype_base(state, &base) : ta_generator_prototype_base(state, &base)) ||
+            !ta_new_record(state, ta_record_at(state, ta_unpack_scalar(base)), NULL))
+            return false;
+        ta_binary64 prototype = ta_pack_value(TA_RECORD, ta_pop(state));
+        if (!ta_hidden_field(state, record, (ta_property_entry){.key = ta_fixed_attributes(TA_FIELD_PROTOTYPE, true, false), .value = prototype})) return false;
+        if (!(async ? ta_async_generator_function_prototype(state, &prototype) : ta_generator_function_prototype(state, &prototype)))
+            return false;
+        record->prototype = prototype;
+    } else if (function.callable_kind == TA_JS_ASYNC) {
+        ta_binary64 prototype; /* An async function has no prototype property (27.7.4). */
+        if (!ta_async_function_prototype(state, &prototype)) return false;
+        record->prototype = prototype;
+    }
+    ta_binary64 backing = ta_pack_value(TA_RECORD, record->identity);
+    if (closure) closure->properties = record->identity;
+    else {
+        ta_record *registry = ta_get_function_registry(state);
+        if (!registry || !ta_record_put(registry, &(ta_map_pair){.key = ta_index_key(ref), .value = backing.bits}, ta_heap_arena(state)))
+            return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    }
+    *receiver = backing;
+    return true;
+}
+
+/* A collection constructor's prototype (d-image-heap): an ordinary record over
+ * Object.prototype holding the brand's methods, its iterator and its tag. Instances
+ * still find their methods through the brand table; the record is what code that
+ * names the prototype sees, and the parent Object.getPrototypeOf reports. */
+static bool ta_collection_prototype(ta_tinyscript_executor *state, unsigned kind, unsigned native)
+{
+    if (!ta_ensure_root(state) || !ta_new_record(state, ta_object_prototype(state), NULL)) return false;
+    double handle = ta_pop(state);
+    ta_record *record = ta_new_record_at(state, handle);
+    if (!ta_hidden_field(state, record, (ta_property_entry){.key = ta_fixed_key(TA_FIELD_CONSTRUCTOR), .value = ta_pack_value(TA_NATIVE, native)})) return false;
+    for (unsigned id = 1; id < TA_NATIVE_COUNT; ++id)
+        if (ta_native_methods[id].owner == kind && !ta_hidden_field(state, record, (ta_property_entry){.key = ta_native_key(id), .value = ta_pack_value(TA_NATIVE, id)}))
+            return false;
+    unsigned iterator = kind == TA_MAP ? TA_NATIVE_PROTO_MAP_ENTRIES : kind == TA_SET ? TA_NATIVE_PROTO_SET_VALUES : 0;
+    if (iterator && !ta_hidden_field(state, record, (ta_property_entry){.key = ta_protocol_key(TA_WELL_KNOWN_ITERATOR), .value = ta_pack_value(TA_NATIVE, iterator)}))
+        return false;
+    if (iterator) {
+        /* Set.prototype.keys is Set.prototype.values; size is an accessor whose getter checks the brand. */
+        ta_key key;
+        if (kind == TA_SET && (!ta_ascii_value(state, ta_text("keys")) || !ta_property_key(state, ta_pop_slot(state), &key) ||
+                               !ta_hidden_field(state, record, (ta_property_entry){.key = key, .value = ta_pack_value(TA_NATIVE, TA_NATIVE_PROTO_SET_VALUES)})))
+            return false;
+        ta_accessor_descriptor size = {ta_pack_value(TA_NATIVE, kind == TA_MAP ? TA_NATIVE_GET_MAP_SIZE : TA_NATIVE_GET_SET_SIZE),
+                                       ta_pack_value(TA_VOID, 0)};
+        if (!ta_ascii_value(state, ta_text("size")) || !ta_property_key(state, ta_pop_slot(state), &key)) return false;
+        key.read_only = true;
+        if (!ta_store_object(state, (ta_object){.kind = TA_OBJECT_ACCESSOR, .value.accessor = size}) ||
+            !ta_hidden_field(state, record, (ta_property_entry){.key = key, .value = ta_pack_value(TA_ACCESSOR, ta_pop(state))}))
+            return false;
+    }
+    ta_key tag = ta_protocol_key(TA_WELL_KNOWN_TOSTRINGTAG);
+    tag.read_only = true;
+    return ta_hidden_field(state, record, (ta_property_entry){.key = tag, .value = ta_pack_value(TA_STRING, TA_NATIVE_NAME_REFERENCE + (int32_t)native)}) &&
+        ta_push(state, handle);
+}
+
+static bool ta_init_constructor(ta_tinyscript_executor *state, unsigned slot)
+{
+    if (!ta_well_known_id(state, TA_WELL_KNOWN_CONSTRUCTOR + slot)) {
+        unsigned native = ta_constructors[slot].id;
+        unsigned error = ta_constructors[slot].error;
+        unsigned kind = ta_constructors[slot].kind;
+        ta_binary64 prototype;
+        if (error) {
+            if (!ta_ensure_error_prototype(state, error)) return false;
+            prototype = ta_pack_value(TA_RECORD, ta_well_known_id(state, TA_WELL_KNOWN_ERROR_PROTOTYPE + error));
+        } else if (kind == TA_FUNCTION) prototype = ta_function_proto_ref();
+        else if (kind == TA_ARRAY) {
+            if (!ta_array_prototype(state)) return false;
+            prototype = ta_pack_value(TA_ARRAY, ta_pop(state));
+        } else if (native == TA_NATIVE_GLOBAL_PROMISE) { /* An ordinary prototype of its own (ta_promise_prototype). */
+            if (!ta_promise_prototype(state)) return false;
+            prototype = ta_pack_value(TA_RECORD, ta_pop(state));
+        } else if (native == TA_NATIVE_GLOBAL_UINT8ARRAY) { /* Over %TypedArray%.prototype (ta_typedarray_prototype). */
+            if (!ta_typedarray_prototype(state)) return false;
+            prototype = ta_pack_value(TA_RECORD, ta_pop(state));
+        } else if (native == TA_NATIVE_GLOBAL_DOMEXCEPTION) { /* Over Error.prototype (ta_exception_prototype). */
+            if (!ta_exception_prototype(state)) return false;
+            prototype = ta_pack_value(TA_RECORD, ta_pop(state));
+        } else if (native == TA_NATIVE_GLOBAL_TEXTENCODER || native == TA_NATIVE_GLOBAL_TEXTDECODER) {
+            if (!ta_encoding_prototype(state, native)) return false;
+            prototype = ta_pack_value(TA_RECORD, ta_pop(state));
+        } else if (kind == TA_RECORD) {
+            if (!ta_ensure_root(state)) return false;
+            prototype = ta_record_ref(ta_object_prototype(state));
+        } else if (kind == TA_REGEXP) {
+            if (!ta_regexp_prototype(state)) return false;
+            prototype = ta_pack_value(TA_RECORD, ta_pop(state));
+        } else if (kind == TA_ITERATOR) { /* Iterator.prototype is %IteratorPrototype%. */
+            if (!ta_ensure_iterator_species(state, 0)) return false;
+            prototype = ta_pack_value(TA_RECORD, ta_well_known_id(state, TA_WELL_KNOWN_ITERATOR_PROTOTYPE));
+        } else if (kind == TA_VOID) { /* Date: an ordinary prototype; its instances are branded boxed records. */
+            if (!ta_date_prototype(state)) return false;
+            prototype = ta_pack_value(TA_RECORD, ta_pop(state));
+        } else if (ta_collection_type((uint8_t)kind) || ta_weak_collection_type((uint8_t)kind) || kind == TA_WEAK_REF) {
+            if (!ta_collection_prototype(state, kind, native)) return false;
+            prototype = ta_pack_value(TA_RECORD, ta_pop(state));
+        } else {
+            if (!ta_get_primitive_prototype(state, (uint8_t)kind)) return false;
+            prototype = ta_pack_value(TA_RECORD, ta_pop(state));
+        }
+        if (!ta_new_record(state, ta_object_prototype(state), NULL)) return false;
+        ta_record *record = ta_new_record_at(state, ta_pop(state));
+        record->prototype = error > TA_ERROR_ERROR ? ta_pack_value(TA_NATIVE, TA_NATIVE_GLOBAL_ERROR) : ta_function_proto_ref();
+        ta_key key = ta_fixed_key(TA_FIELD_PROTOTYPE);
+        key.read_only = true;
+        key.permanent = true;
+        if (!ta_function_header(state, record, (ta_function_label){.length = ta_pack_value(TA_NUMBER, ta_native_methods[native].arity), .name = ta_pack_value(TA_STRING, TA_NATIVE_NAME_REFERENCE + (int32_t)native)}) ||
+            !ta_hidden_field(state, record, (ta_property_entry){.key = key, .value = prototype})) return false;
+        for (size_t i = 1; i < sizeof ta_static_functions / sizeof ta_static_functions[0]; ++i) {
+            /* Uint8Array holds %TypedArray%'s from and of itself: no %TypedArray% constructor is made. */
+            if (!ta_equal(ta_text(ta_static_functions[i].owner), ta_text(ta_native_methods[native].name)) &&
+                !(native == TA_NATIVE_GLOBAL_UINT8ARRAY && ta_equal(ta_text(ta_static_functions[i].owner), ta_text("TypedArray")))) continue;
+            uint32_t id = ta_static_functions[i].id;
+            if (!ta_hidden_field(state, record, (ta_property_entry){.key = ta_native_key(id), .value = ta_pack_value(TA_NATIVE, id)})) return false;
+        }
+        if (native == TA_NATIVE_GLOBAL_UINT8ARRAY && !ta_bytes_per_element(state, record)) return false;
+        if (native == TA_NATIVE_GLOBAL_DOMEXCEPTION && !ta_exception_constants_on(state, record)) return false;
+        bool promise = native == TA_NATIVE_GLOBAL_PROMISE;
+        if (promise && !ta_promise_statics(state, record)) return false;
+        if (kind == TA_ARRAY || kind == TA_REGEXP || kind == TA_MAP || kind == TA_SET || promise) {
+            ta_accessor_descriptor getter = {ta_pack_value(TA_NATIVE, kind == TA_ARRAY ? TA_NATIVE_GET_ARRAY_SPECIES :
+                                             kind == TA_REGEXP ? TA_NATIVE_GET_REGEXP_SPECIES : kind == TA_MAP ? TA_NATIVE_GET_MAP_SPECIES :
+                                             kind == TA_SET ? TA_NATIVE_GET_SET_SPECIES : TA_NATIVE_GET_PROMISE_SPECIES),
+                                             ta_pack_value(TA_VOID, 0)};
+            key = ta_protocol_key(TA_WELL_KNOWN_SPECIES);
+            key.read_only = true;
+            if (!ta_store_object(state, (ta_object){.kind = TA_OBJECT_ACCESSOR, .value.accessor = getter}) ||
+                !ta_hidden_field(state, record, (ta_property_entry){.key = key, .value = ta_pack_value(TA_ACCESSOR, ta_pop(state))})) return false;
+        }
+        if (kind == TA_SYMBOL) {
+            for (int id = 1; id < TA_SYMBOL_COUNT; ++id) {
+                ta_binary64 member = ta_pack_value(TA_STRING, TA_SYMBOL_MEMBER_REFERENCE + id);
+                if (!ta_property_key(state, member, &key)) return false;
+                key.read_only = key.permanent = true;
+                if (!ta_hidden_field(state, record, (ta_property_entry){.key = key, .value = ta_pack_value(TA_SYMBOL, -id)})) return false;
+            }
+        }
+        if (kind == TA_NUMBER) {
+            for (size_t i = 0; i < sizeof ta_number_constants / sizeof ta_number_constants[0]; ++i) {
+                if (!ta_ascii_value(state, ta_text(ta_number_constants[i].name))) return false;
+                ta_binary64 name = ta_pop_slot(state);
+                if (!ta_property_key(state, name, &key)) return false;
+                key.read_only = true;
+                key.permanent = true;
+                if (!ta_hidden_field(state, record, (ta_property_entry){.key = key, .value = (ta_binary64){.bits = ta_number_constants[i].bits}})) return false;
+            }
+        }
+        ta_set_well_known(state, TA_WELL_KNOWN_CONSTRUCTOR + slot, record->identity);
+    }
+    return true;
+}
+
+bool ta_build_intrinsics(ta_tinyscript_executor *state)
+{
+    if (!ta_ensure_root(state) || !ta_ensure_function_prototype(state)) return false;
+    for (unsigned kind = TA_ERROR_ERROR; kind < TA_ERROR_COUNT; ++kind)
+        if (!ta_ensure_error_prototype(state, kind)) return false;
+    for (unsigned slot = 1; slot < TA_CTOR_COUNT; ++slot)
+        if (!ta_init_constructor(state, slot)) return false;
+    static const uint8_t primitives[] = {TA_NUMBER, TA_BIGINT, TA_STRING, TA_BOOLEAN, TA_SYMBOL};
+    for (unsigned i = 0; i < sizeof primitives; ++i)
+        if (!ta_get_primitive_prototype(state, primitives[i])) return false;
+    for (unsigned family = 0; family < 4; ++family)
+        if (!ta_ensure_iterator_species(state, family)) return false;
+    if (!ta_array_prototype(state) || !ta_regexp_prototype(state) || !ta_intrinsic_global(state)) return false;
+    ta_drop(state, 3 + sizeof primitives);
+    return true;
+}
+
+bool ta_function_properties(ta_tinyscript_executor *state, ta_binary64 *receiver)
+{
+    if (ta_tag_kind(receiver->bits) == TA_ITERATOR) return ta_iterator_properties(state, receiver);
+    if (!ta_callable(*receiver)) return true;
+    if (!ta_ensure_function_prototype(state)) return false;
+    const ta_record *cached = ta_cached_function_record(state, *receiver);
+    if (cached) { *receiver = ta_record_ref(cached); return true; }
+    if (ta_tag_kind(receiver->bits) == TA_FUNCTION) return ta_guest_function_properties(state, receiver);
+    if (ta_tag_kind(receiver->bits) != TA_NATIVE) return true;
+    unsigned native = (unsigned)(uint32_t)receiver->bits;
+    if (native >= TA_NATIVE_COUNT) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    unsigned slot = ta_constructor_slots[native];
+    if (!slot) {
+        ta_record *registry = ta_get_function_registry(state);
+        if (!registry || !ta_new_record(state, ta_object_prototype(state), NULL)) return false;
+        ta_record *r = ta_new_record_at(state, ta_pop(state));
+        r->prototype = ta_function_proto_ref();
+        ta_binary64 name = ta_pack_value(TA_STRING, TA_NATIVE_NAME_REFERENCE + (int32_t)native);
+        if (!ta_function_header(state, r, (ta_function_label){.length = ta_pack_value(TA_NUMBER, ta_native_methods[native].arity), .name = name})) return false;
+        *receiver = ta_record_ref(r);
+        return ta_record_put(registry, &(ta_map_pair){.key = ta_index_key(-(double)native), .value = receiver->bits}, ta_heap_arena(state)) ||
+            ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    }
+    if (ta_constructors[slot].error > TA_ERROR_ERROR && !ta_init_constructor(state, TA_CTOR_ERROR)) return false;
+    if (!ta_init_constructor(state, slot)) return false;
+    *receiver = ta_pack_value(TA_RECORD, ta_well_known_id(state, TA_WELL_KNOWN_CONSTRUCTOR + slot));
+    return true;
+}
+
+static bool ta_new_with_prototype(ta_tinyscript_executor *state, ta_binary64 prototype)
+{
+    if (!ta_ensure_root(state)) return false;
+    uint8_t kind = ta_tag_kind(prototype.bits);
+    if (ta_object_type(kind) && kind != TA_RECORD && kind != TA_ARRAY && !ta_callable(prototype))
+        return ta_runtime_error(state, TA_TINYSCRIPT_UNSUPPORTED);
+    if (!ta_new_record(state, NULL, NULL)) return false;
+    ta_record *instance = ta_new_record_at(state, ta_pop(state));
+    instance->prototype = ta_object_type(kind) ? prototype : ta_record_ref(ta_object_prototype(state));
+    return ta_push_slot(state, ta_record_ref(instance));
+}
+
+bool ta_require_constructor(ta_tinyscript_executor *state, ta_binary64 callee)
+{
+    const ta_bound_function *bound;
+    while ((bound = ta_bound_at(state, callee)) != NULL) callee = bound->target;
+    if (ta_tag_kind(callee.bits) == TA_NATIVE && (uint32_t)callee.bits < TA_NATIVE_COUNT &&
+        ta_constructors[ta_constructor_slots[(uint32_t)callee.bits]].constructible) return true;
+    if (ta_tag_kind(callee.bits) != TA_FUNCTION)
+        return ta_language_error(state, TA_ERROR_TYPEERROR, "Value is not a constructor");
+    if (!ta_guest_function_value(state, ta_unpack_scalar(callee))) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    return ta_function_info(state, callee).callable_kind >= TA_JS_CONSTRUCTOR ||
+           ta_language_error(state, TA_ERROR_TYPEERROR, "Function is not a constructor");
+}
+
+bool ta_constructor_prototype(ta_tinyscript_executor *state, ta_binary64 new_target, ta_binary64 *prototype)
+{
+    if (!ta_function_properties(state, &new_target)) return false;
+    ta_key key = ta_fixed_key(TA_FIELD_PROTOTYPE);
+    *prototype = ta_pack_value(TA_VOID, 0);
+    ta_record_lookup(state, (ta_record_key){ta_record_at(state, ta_unpack_scalar(new_target)), &key}, &prototype->bits);
+    ta_binary64 backing = *prototype;
+    return ta_function_properties(state, &backing);
+}
+
+/* The prototype of a generator object a call of callee makes: callee.prototype when it is an
+ * object, else %GeneratorPrototype% (27.5.3.1, OrdinaryCreateFromConstructor). A guest function's
+ * prototype is a data property, so reading it runs no guest code. */
+bool ta_generator_prototype(ta_tinyscript_executor *state, ta_binary64 callee, ta_binary64 *prototype)
+{
+    if (!ta_constructor_prototype(state, callee, prototype)) return false;
+    if (ta_object_type(ta_tag_kind(prototype->bits))) return true;
+    return ta_function_info(state, callee).callable_kind == TA_JS_ASYNC_GENERATOR ?
+        ta_async_generator_prototype_base(state, prototype) : ta_generator_prototype_base(state, prototype);
+}
+
+bool ta_construct_receiver(ta_tinyscript_executor *state, ta_binary64 callee, ta_binary64 new_target)
+{
+    const ta_bound_function *bound;
+    while ((bound = ta_bound_at(state, callee)) != NULL) {
+        if (callee.bits == new_target.bits) new_target = bound->target;
+        callee = bound->target;
+    }
+    if (!ta_require_constructor(state, callee) ||
+        (callee.bits != new_target.bits && !ta_require_constructor(state, new_target))) return false;
+    if (ta_tag_kind(callee.bits) == TA_NATIVE) return ta_push_slot(state, ta_pack_value(TA_VOID, 0));
+    if (ta_function_info(state, callee).callable_kind == TA_JS_DERIVED)
+        return ta_push_slot(state, ta_pack_value(TA_VOID, 0));
+    ta_binary64 prototype;
+    return ta_constructor_prototype(state, new_target, &prototype) && ta_new_with_prototype(state, prototype);
+}
+
+/* A subclass's collection (OrdinaryCreateFromConstructor): the collection on the stack, boxed in a
+ * record of prototype, or of the constructor's own prototype when prototype is no object. */
+static bool ta_box_collection(ta_tinyscript_executor *state, ta_binary64 constructor, ta_binary64 prototype)
+{
+    ta_binary64 collection = ta_pop_slot(state), base;
+    if (!ta_constructor_prototype(state, constructor, &base)) return false;
+    if (ta_tag_kind(base.bits) != TA_RECORD) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    if (!ta_object_type(ta_tag_kind(prototype.bits))) prototype = base;
+    if (!ta_new_boxed_record(state, ta_record_at(state, ta_unpack_scalar(base)), collection)) return false;
+    double handle = ta_pop(state);
+    ta_object *object = ta_handle_slot(state, (uint32_t)handle);
+    object->value.ordinary.brand = TA_BRAND_COLLECTION;
+    object->value.ordinary.record->prototype = prototype;
+    return ta_push_slot(state, ta_pack_value(TA_RECORD, handle));
+}
+
+/* new Map(), new Set(), new WeakMap(), new WeakSet() and new WeakRef(target) through the
+ * generic construct path, for a constructor read as a value: the sources the compiler's
+ * direct lowering takes (absent, an array, a collection of the same kind, a string for a
+ * Set). A guest iterable is unsupported here; a subclass's new.target boxes the result. */
+static bool ta_construct_collection(ta_tinyscript_executor *state, uint32_t id, ta_binary64 first)
+{
+    if (id == TA_NATIVE_GLOBAL_WEAKREF)
+        return ta_push_slot(state, first) && ta_weak_ref_instruction(state, TA_INTRINSIC_WEAK_REF_NEW) &&
+            ta_push_slot(state, ta_pack_value(TA_WEAK_REF, ta_pop(state)));
+    uint8_t kind = id == TA_NATIVE_GLOBAL_MAP ? TA_MAP : id == TA_NATIVE_GLOBAL_SET ? TA_SET :
+        id == TA_NATIVE_GLOBAL_WEAKMAP ? TA_WEAK_MAP : TA_WEAK_SET;
+    uint8_t source = ta_tag_kind(first.bits);
+    uint32_t make;
+    if (source == TA_VOID || source == TA_NULL)
+        make = kind == TA_MAP ? TA_INTRINSIC_MAP_NEW : kind == TA_SET ? TA_INTRINSIC_SET_NEW :
+            kind == TA_WEAK_MAP ? TA_INTRINSIC_WEAK_MAP_NEW : TA_INTRINSIC_WEAK_SET_NEW;
+    else if (kind == TA_MAP && source == TA_MAP) make = TA_INTRINSIC_MAP_FROM_MAP;
+    else if (kind == TA_SET && source == TA_SET) make = TA_INTRINSIC_SET_FROM_SET;
+    else if (kind == TA_MAP && source == TA_ARRAY) make = TA_INTRINSIC_MAP_FROM_ARRAY;
+    else if (kind == TA_SET && source == TA_ARRAY) make = TA_INTRINSIC_SET_FROM_ARRAY;
+    else if (kind == TA_SET && source == TA_STRING) make = TA_INTRINSIC_SET_FROM_STRING;
+    else return ta_unsupported(state, "a collection built from an iterable other than an array, a collection of its kind or a string");
+    if (source != TA_VOID && source != TA_NULL && !ta_push(state, ta_unpack_scalar(first))) return false;
+    return ta_construct_table(state, make) && ta_push_slot(state, ta_pack_value(kind, ta_pop(state)));
+}
+
+bool ta_invoke_native_constructor(ta_tinyscript_executor *state, const ta_native_invocation *invocation)
+{
+    ta_binary64 new_target = invocation->receiver, method = invocation->method;
+    ta_native_arguments args = invocation->args;
+    if (!ta_require_constructor(state, method)) return false;
+    bool alternate = method.bits != new_target.bits;
+    ta_binary64 first = args.count ? args.values[0] : ta_pack_value(TA_VOID, 0);
+    uint32_t id = (uint32_t)method.bits;
+    /* Symbol and BigInt are constructors (a class may extend them) that throw when constructed:
+     * new Symbol(), new BigInt(), and a subclass's super(). */
+    if (id == TA_NATIVE_GLOBAL_SYMBOL || id == TA_NATIVE_GLOBAL_BIGINT)
+        return ta_language_error(state, TA_ERROR_TYPEERROR, id == TA_NATIVE_GLOBAL_SYMBOL ?
+            "Symbol is not a constructor" : "BigInt is not a constructor");
+    ta_binary64 prototype = ta_pack_value(TA_VOID, 0);
+    if (id == TA_NATIVE_GLOBAL_ARRAY) {
+        if (alternate && !ta_constructor_prototype(state, new_target, &prototype)) return false;
+        if (!ta_array_from_arguments(state, args, true)) return false;
+        if (ta_object_type(ta_tag_kind(prototype.bits))) {
+            ta_new_array_at(state, ta_unpack_scalar(*ta_peek(state, 0)))->prototype = prototype;
+        }
+        return true;
+    }
+    if (id == TA_NATIVE_GLOBAL_OBJECT) {
+        if (!alternate) return ta_box_object(state, first, TA_BOX_TO_OBJECT);
+        return ta_constructor_prototype(state, new_target, &prototype) && ta_new_with_prototype(state, prototype);
+    }
+    if (id == TA_NATIVE_GLOBAL_DATE) return ta_date_construct(state, new_target, args);
+    if (id == TA_NATIVE_GLOBAL_UINT8ARRAY) return ta_typedarray_construct(state, new_target, args);
+    if (id == TA_NATIVE_GLOBAL_DOMEXCEPTION) return ta_exception_construct(state, new_target, args);
+    if (id == TA_NATIVE_GLOBAL_TEXTENCODER || id == TA_NATIVE_GLOBAL_TEXTDECODER)
+        return ta_encoding_construct(state, &(ta_web_call){id, new_target, args});
+    if (id == TA_NATIVE_GLOBAL_REGEXP)
+        return ta_regexp_construct(state, &(ta_regexp_construction){new_target, first,
+            args.count > 1 ? args.values[1] : ta_pack_value(TA_VOID, 0)});
+    if (id == TA_NATIVE_GLOBAL_ITERATOR) { /* Abstract: only a subclass constructs, an ordinary object. */
+        if (!alternate) return ta_language_error(state, TA_ERROR_TYPEERROR, "Iterator cannot be constructed directly");
+        return ta_constructor_prototype(state, new_target, &prototype) && ta_new_with_prototype(state, prototype);
+    }
+    if (id >= TA_NATIVE_GLOBAL_MAP && id <= TA_NATIVE_GLOBAL_WEAKREF) {
+        if (alternate && !ta_constructor_prototype(state, new_target, &prototype)) return false;
+        return ta_construct_collection(state, id, first) && (!alternate || ta_box_collection(state, method, prototype));
+    }
+    unsigned error = ta_constructors[ta_constructor_slots[id]].error;
+    if (error) {
+        if (alternate && !ta_constructor_prototype(state, new_target, &prototype)) return false;
+        return ta_invoke_error(state, &(ta_error_construction){error, args, prototype});
+    }
+    uint32_t mode;
+    switch (id) {
+        case TA_NATIVE_GLOBAL_NUMBER:
+            if (!args.count) first = ta_pack_value(TA_NUMBER, 0);
+            mode = TA_BOX_NEW_NUMBER;
+            break;
+        case TA_NATIVE_GLOBAL_STRING:
+            if (!args.count) first = ta_pack_value(TA_STRING, INT32_MIN);
+            mode = TA_BOX_NEW_STRING;
+            break;
+        case TA_NATIVE_GLOBAL_BOOLEAN:
+            mode = TA_BOX_NEW_BOOLEAN;
+            break;
+        default: return ta_runtime_error(state, TA_TINYSCRIPT_UNSUPPORTED);
+    }
+    if (!ta_box_object(state, first, mode)) return false;
+    if (alternate) {
+        if (!ta_constructor_prototype(state, new_target, &prototype)) return false;
+        if (ta_object_type(ta_tag_kind(prototype.bits))) {
+            ta_new_record_at(state, ta_unpack_scalar(*ta_peek(state, 0)))->prototype = prototype;
+        }
+    }
+    return true;
+}
+
+bool ta_box_object(ta_tinyscript_executor *state, ta_binary64 value, uint32_t mode)
+{
+    if (mode == TA_BOX_NEW_BIGINT) return ta_language_error(state, TA_ERROR_TYPEERROR, "BigInt is not a constructor");
+    if (mode == TA_BOX_NEW_BOOLEAN) {
+        if (!ta_push_slot(state, value) || !ta_value_test(state, TA_INTRINSIC_VALUE_TRUTH)) return false;
+        value = ta_pack_value(TA_BOOLEAN, ta_pop(state));
+    } else if (mode == TA_BOX_NEW_NUMBER) {
+        if (!ta_push_slot(state, value) || !ta_value_convert(state, TA_INTRINSIC_VALUE_TO_NUMBER)) return false;
+        value = ta_pack_value(TA_NUMBER, ta_pop(state));
+    } else if (mode == TA_BOX_NEW_STRING) {
+        if (ta_tag_kind(value.bits) == TA_SYMBOL) return ta_language_error(state, TA_ERROR_TYPEERROR, "Cannot box a Symbol as a String");
+        if (!ta_value_string(state, value)) return false;
+        value = ta_pack_value(TA_STRING, ta_pop(state));
+    } else if (mode != TA_BOX_TO_OBJECT) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    uint8_t kind = ta_tag_kind(value.bits);
+    if (ta_object_type(kind)) return ta_push_slot(state, value);
+    if (kind == TA_VOID || kind == TA_NULL) {
+        if (!ta_ensure_root(state) || !ta_new_record(state, ta_object_prototype(state), NULL)) return false;
+    } else {
+        if (kind != TA_SYMBOL && kind != TA_BOOLEAN && kind != TA_NUMBER && kind != TA_BIGINT && kind != TA_STRING) return ta_runtime_error(state, TA_TINYSCRIPT_UNSUPPORTED);
+        if (!ta_get_primitive_prototype(state, kind)) return false;
+        const ta_record *proto = ta_record_at(state, ta_pop(state));
+        if (!ta_new_boxed_record(state, proto, value)) return false;
+    }
+    return ta_push_slot(state, ta_pack_value(TA_RECORD, ta_pop(state)));
+}
+
+/* SetFunctionName consumes the evaluated property key once. In particular
+ * a computed Symbol with no description yields an empty function name. */
+bool ta_name_new_function(ta_tinyscript_executor *state, ta_binary64 function, ta_function_naming naming)
+{
+    ta_binary64 key = naming.key;
+    uint32_t accessor = naming.accessor;
+    if (!ta_function_properties(state, &function)) return false;
+    ta_binary64 name = key;
+    if (ta_tag_kind(key.bits) == TA_SYMBOL) {
+        ta_symbol symbol;
+        if (!ta_read_symbol(state, ta_unpack_scalar(key), &symbol)) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+        name = ta_pack_value(TA_STRING, (double)INT32_MIN);
+        if (symbol.private_kind) name.bits = symbol.description; /* A private name's function is named by its spelling. */
+        else if (ta_tag_kind(symbol.description) != TA_VOID) {
+            uint32_t first = ta_stack_depth(state);
+            if (!ta_push(state, (double)INT32_MIN + 1 + '[') ||
+                !ta_push(state, ta_unpack_scalar((ta_binary64){.bits = symbol.description})) ||
+                !ta_push(state, (double)INT32_MIN + 1 + ']') || !ta_join_text_parts(state, first)) return false;
+            name = ta_pop_slot(state);
+        }
+    } else if (ta_tag_kind(key.bits) != TA_STRING) {
+        if (!ta_value_string(state, key)) return false;
+        name = ta_pack_value(TA_STRING, ta_pop(state));
+    }
+    if (accessor) {
+        uint32_t first = ta_stack_depth(state);
+        if (!ta_push(state, accessor == TA_METHOD_GET ? TA_FIELD_GET : TA_FIELD_SET) ||
+            !ta_push(state, (double)INT32_MIN + 1 + ' ') || !ta_push(state, ta_unpack_scalar(name)) ||
+            !ta_join_text_parts(state, first)) return false;
+        name = ta_pop_slot(state);
+    }
+    ta_record *properties = ta_writable_record(state, ta_record_at(state, (uint32_t)function.bits));
+    if (!properties) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    return ta_hidden_field(state, properties, (ta_property_entry){.key = ta_fixed_key(TA_FIELD_NAME), .value = name});
+}
+
+/* Class heritage is evaluated once per class definition. Constructor and
+ * instance prototype chains have distinct roots for `extends null`. */
+bool ta_link_class(ta_tinyscript_executor *state)
+{
+    double ref = ta_pop(state);
+    ta_binary64 parent = ta_pop_slot(state);
+    ta_binary64 ctor = ta_pack_value(TA_FUNCTION, ref), proto, inherited = ta_pack_value(TA_NULL, 0);
+    if (ta_tag_kind(parent.bits) != TA_NULL) {
+        if (!ta_require_constructor(state, parent) || !ta_constructor_prototype(state, parent, &inherited)) return false;
+        if (ta_tag_kind(inherited.bits) != TA_NULL && !ta_object_type(ta_tag_kind(inherited.bits)))
+            return ta_language_error(state, TA_ERROR_TYPEERROR, "Superclass prototype must be an object or null");
+    }
+    if (!ta_constructor_prototype(state, ctor, &proto) || !ta_function_properties(state, &ctor)) return false;
+    ta_record *prototype = ta_writable_record(state, ta_record_at(state, ta_unpack_scalar(proto)));
+    ta_record *constructor = ta_tag_kind(parent.bits) != TA_NULL ? ta_writable_record(state, ta_record_at(state, ta_unpack_scalar(ctor))) : NULL;
+    if (!prototype || (ta_tag_kind(parent.bits) != TA_NULL && !constructor)) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    prototype->prototype = inherited;
+    if (constructor) constructor->prototype = parent;
+    ta_invalidate_fields(state);
+    return ta_push(state, ref);
+}
+
+bool ta_super_constructor(ta_tinyscript_executor *state)
+{
+    ta_binary64 callee = ta_pop_slot(state);
+    if (!ta_function_properties(state, &callee)) return false;
+    return ta_push_slot(state, ta_record_at(state, ta_unpack_scalar(callee))->prototype);
+}
+
+bool ta_derived_receiver(ta_tinyscript_executor *state, bool bind)
+{
+    ta_binary64 result;
+    ta_object *cell;
+    if (bind) {
+        result = ta_pop_slot(state);
+        cell = ta_cell_at(state, ta_pop(state));
+    } else {
+        cell = ta_cell_at(state, ta_pop(state));
+        result = ta_pop_slot(state);
+    }
+    if (!cell) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    if (bind) {
+        if (cell->value.cell != ta_tag_prefix(0))
+            return ta_language_error(state, TA_ERROR_REFERENCEERROR, "super() already initialized this");
+        cell->value.cell = result.bits;
+    } else if (!ta_object_type(ta_tag_kind(result.bits))) {
+        if (ta_tag_kind(result.bits) != TA_VOID)
+            return ta_language_error(state, TA_ERROR_TYPEERROR, "Derived constructor returned a primitive");
+        if (cell->value.cell == ta_tag_prefix(0))
+            return ta_language_error(state, TA_ERROR_REFERENCEERROR, "super() has not initialized this");
+        result.bits = cell->value.cell;
+    }
+    return ta_push_slot(state, result);
+}
+
+bool ta_register_class_field(ta_tinyscript_executor *state)
+{
+    bool is_static = ta_pop(state) != 0;
+    double list = ta_pop(state);
+    const ta_array *registered = ta_array_at(state, list);
+    double initializer = ta_pop(state);
+    ta_binary64 name = ta_pop_slot(state);
+    double ctor = ta_pop(state);
+    if (!registered || registered->length > UINT32_MAX - 2) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    ta_binary64 method = ta_pack_value(initializer != 0 ? TA_FUNCTION : TA_VOID, initializer);
+    if (initializer != 0) {
+        ta_binary64 home = ta_pack_value(TA_FUNCTION, ctor);
+        if (!is_static && !ta_constructor_prototype(state, home, &home)) return false;
+        if (!ta_install_home(state, method, home)) return false;
+    }
+    ta_array *fields = ta_writable_array(state, registered, list);
+    if (!fields) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    ta_map_pair key = {.key = ta_index_key(fields->length), .value = name.bits};
+    ta_map_pair value = {.key = ta_index_key(fields->length + 1), .value = method.bits};
+    if (!ta_array_put(state, fields, &key) || !ta_array_put(state, fields, &value)) return false;
+    fields->length += 2;
+    return ta_push(state, ctor);
+}
+
+/* DefineField always creates an own data property, including when a
+ * superclass has a setter or a constructor returned a foreign object. */
+bool ta_define_public_field(ta_tinyscript_executor *state)
+{
+    bool assign_name = ta_pop(state) != 0;
+    ta_binary64 value = ta_pop_slot(state), name = ta_pop_slot(state);
+    ta_binary64 receiver = ta_pop_slot(state);
+    ta_key key;
+    if (ta_private_symbol(state, name)) { /* A private field, or the class's brand. */
+        if (assign_name && !ta_name_new_function(state, value, (ta_function_naming){.key = name})) return false;
+        ta_map_pair element = {.value = value.bits};
+        return ta_private_key(state, name, &element.key) && ta_private_define(state, receiver, &element);
+    }
+    if (!ta_property_key(state, name, &key)) return false;
+    if (assign_name && !ta_name_new_function(state, value, (ta_function_naming){.key = name})) return false;
+    ta_binary64 yes = ta_pack_value(TA_BOOLEAN, true);
+    ta_descriptor_input descriptor = {.fields = (1u << TA_DESC_GET) - 1u,
+        .values = {[TA_DESC_WRITABLE] = yes, [TA_DESC_ENUMERABLE] = yes, [TA_DESC_CONFIGURABLE] = yes, [TA_DESC_VALUE] = value}};
+    if (!ta_apply_descriptor(state, (ta_descriptor_definition){TA_NATIVE_STATIC_OBJECT_DEFINEPROPERTY, receiver, key, descriptor})) return false;
+    ta_drop(state, 1);
+    return true;
+}
+
+bool ta_define_class_method(ta_tinyscript_executor *state)
+{
+    uint32_t flags = (uint32_t)ta_pop(state);
+    bool is_static = (flags & TA_METHOD_STATIC) != 0, literal = (flags & TA_METHOD_LITERAL) != 0;
+    uint32_t accessor = flags & (TA_METHOD_GET | TA_METHOD_SET);
+    ta_binary64 method = ta_pack_value(TA_FUNCTION, ta_pop(state));
+    ta_binary64 name = ta_pop_slot(state);
+    double ref = ta_pop(state);
+    ta_binary64 target = ta_pack_value(literal ? TA_RECORD : TA_FUNCTION, ref);
+    ta_key key;
+    if (!literal && ta_private_symbol(state, name)) {
+        if (!is_static && !ta_constructor_prototype(state, target, &target)) return false;
+        if (!ta_install_home(state, method, target) || !ta_name_new_function(state, method, (ta_function_naming){name, accessor}) ||
+            !ta_private_method(state, &(ta_private_definition){target, name, method, accessor})) return false;
+        return ta_push(state, ref);
+    }
+    if (!ta_property_key(state, name, &key)) return false;
+    if (is_static) {
+        if (key.type == TA_STRING && ta_equals_ascii(key.tail, ta_text("prototype")))
+            return ta_language_error(state, TA_ERROR_TYPEERROR, "Cannot redefine class prototype");
+        if (!ta_function_properties(state, &target)) return false;
+    } else if (!literal && !ta_constructor_prototype(state, target, &target)) return false;
+    ta_binary64 home = is_static ? ta_pack_value(TA_FUNCTION, ref) : target;
+    if (!ta_install_home(state, method, home) || !ta_name_new_function(state, method, (ta_function_naming){name, accessor})) return false;
+    unsigned field = accessor == TA_METHOD_GET ? TA_DESC_GET : accessor == TA_METHOD_SET ? TA_DESC_SET : TA_DESC_VALUE;
+    ta_descriptor_input descriptor = {.fields = (1u << field) | (1u << TA_DESC_CONFIGURABLE) | (1u << TA_DESC_ENUMERABLE)};
+    descriptor.values[field] = method;
+    descriptor.values[TA_DESC_CONFIGURABLE] = ta_pack_value(TA_BOOLEAN, true);
+    descriptor.values[TA_DESC_ENUMERABLE] = ta_pack_value(TA_BOOLEAN, literal);
+    if (!accessor) {
+        descriptor.fields |= 1u << TA_DESC_WRITABLE;
+        descriptor.values[TA_DESC_WRITABLE] = ta_pack_value(TA_BOOLEAN, true);
+    }
+    if (!ta_apply_descriptor(state, (ta_descriptor_definition){TA_NATIVE_STATIC_OBJECT_DEFINEPROPERTY, home, key, descriptor})) return false;
+    ta_drop(state, 1); /* DefineProperty returns the home. The enclosing literal retains its constructor or record. */
+    return ta_push(state, ref);
+}

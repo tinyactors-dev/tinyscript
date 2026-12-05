@@ -1,0 +1,443 @@
+/* Lowering from the syntax tree through the IR (d-tree-input, d-typed-ir): the frame the lowering
+ * families share. A function whose every grammar symbol has a case is lowered from its tree; any
+ * other is the compile error "not lowered yet: SYMBOL", at the first node without a case.
+ *
+ * A case is a grammar symbol and what to do on entering and on leaving its node. Each family keeps
+ * its cases in an array of its own file (lower-tree-expression.c, -statement.c, -pattern.c,
+ * -function.c); the frame puts the four together into a table by symbol, so a family adds a symbol
+ * by adding a row to its array and nobody edits a shared switch. The same rows are the coverage: a
+ * function compiles only when every node of its subtree has a case.
+ *
+ * The walk (ta_tree_lower) goes over a subtree with an explicit stack of frames, no recursion. Each
+ * node's lowering leaves its values on a stack of results: an expression leaves one IR node, a
+ * statement one or none, a token none. A node whose case has no leave passes its children's values
+ * up as they are (a parenthesized expression, an expression statement, a declaration's list); a
+ * node with a leave reads its children's values, ta_tree_values, and pushes its own, ta_tree_push.
+ * A case may refuse what it cannot lower (return false): the function is then the compile error
+ * "not lowered yet: <construct>", naming the node whose case refused. A case that refuses only
+ * because a binding needs a wider type asks for it with ta_tree_widen, and the function is lowered
+ * again with the binding dynamic. */
+#ifndef TA_TINYSCRIPT_LOWER_TREE_H
+#define TA_TINYSCRIPT_LOWER_TREE_H
+
+#include "ir.h"
+#include "resolve.h"
+
+typedef struct ta_tree_lowering ta_tree_lowering;
+typedef struct ta_tree_frame ta_tree_frame;
+
+/* The bindings a function lowers as dynamic (ta_tree_widen): at most one per frame local. */
+typedef struct {
+    uint32_t bindings[TA_MAX_LOCALS];
+    uint32_t count;
+    bool asked; /* A case asked for a widening the last lowering did not have. */
+    bool result; /* An annotated result returns a tagged value: it is lowered as dynamic (ta_tree_widen_result). */
+    bool generic_math; /* The function is no kernel: Math's methods are read and called as properties. */
+} ta_tree_widening;
+
+/* The most Math methods a kernel calls by their operations, each guarded once (ta_tree_math_guard). */
+enum { TA_TREE_MATH_NAMES = 8 };
+
+/* What the walk does after a node's enter: its children, one field's child, or none. */
+typedef enum { TA_TREE_CHILDREN, TA_TREE_FIELD, TA_TREE_NONE } ta_tree_visit;
+
+/* A node being lowered: where it is, where its children's values start, and the case's own state. */
+struct ta_tree_frame {
+    tinyparse_tree_cursor_storage node;
+    uint32_t values; /* The height of the value stack when the node was entered. */
+    uint32_t state[3]; /* The case's: a definition, a local, an IR node. */
+    uint16_t symbol;
+    uint8_t visit; /* ta_tree_visit; enter may change it. */
+    uint8_t field; /* With TA_TREE_FIELD: the field whose child alone is walked. */
+    bool leaving; /* Its children are done. */
+};
+
+typedef bool (*ta_tree_step)(ta_tree_lowering *lowering, ta_tree_frame *frame);
+
+/* How coverage reads a symbol's subtree: checked node by node, or the case's own (types, comments),
+ * which the walk does not enter either. */
+typedef enum { TA_TREE_WALKED, TA_TREE_OPAQUE } ta_tree_coverage;
+
+typedef struct {
+    uint16_t symbol; /* ta_grammar_symbol */
+    uint8_t coverage; /* ta_tree_coverage */
+    ta_tree_step enter, leave; /* Either may be NULL. */
+} ta_tree_case;
+
+typedef struct {
+    const ta_tree_case *cases;
+    uint32_t count;
+} ta_tree_cases;
+
+/* Each family's rows (one file each), and the frame's own: punctuation and comments. */
+extern const ta_tree_cases ta_tree_expression_cases;
+extern const ta_tree_cases ta_tree_statement_cases;
+extern const ta_tree_cases ta_tree_pattern_cases;
+extern const ta_tree_cases ta_tree_function_cases;
+extern const ta_tree_cases ta_tree_class_cases;
+extern const ta_tree_cases ta_tree_frame_cases;
+
+/* What a name means where it is read (ta_tree_resolve), from the resolve pass's references: a local
+ * of the function being lowered, or a top-level function it calls directly. */
+typedef enum {
+    TA_TREE_NAME_NONE, TA_TREE_NAME_LOCAL, TA_TREE_NAME_FUNCTION, TA_TREE_NAME_CELL,
+    TA_TREE_NAME_MODULE, /* A module binding (ta_tree_module_name): a global; index is the resolve pass's binding. */
+    TA_TREE_NAME_SESSION, /* A session variable of the request (ta_tree_session_name): index is its realm slot. */
+    TA_TREE_NAME_GLOBAL /* A name no declaration binds, in a program with scripts (ta_tree_global_name): the realm's,
+                         * by its name; index is the name's interned string. */
+} ta_tree_name_kind;
+
+typedef struct {
+    uint8_t kind; /* ta_tree_name_kind */
+    uint8_t type; /* A local's type code. */
+    uint32_t index; /* A local's slot, or a function's definition. */
+    uint32_t site; /* A global's: its identifier's site, where a write's ReferenceError is reported; 0 for others. */
+} ta_tree_name;
+
+/* A binding of the function held in a frame local: the resolve pass's binding, the slot and its
+ * type. A binding that has none yet is not bound yet (a lexical one in its temporal dead zone). A
+ * binding a nested function captures is a cell: its slot holds the cell's handle (an i32), and its
+ * value, tagged, is read and written through the cell (ta_tree_name_read, ta_tree_name_write). */
+typedef struct {
+    uint32_t binding;
+    uint32_t slot;
+    uint8_t type;
+    bool cell;
+} ta_tree_local;
+
+struct ta_tree_lowering {
+    ta_compilation *compilation;
+    ta_program *program;
+    ta_body *body;
+    ta_place *place; /* The source's place: errors and throw sites. */
+    const ta_syntax *syntax;
+    const ta_resolved_source *resolved;
+    uint32_t function; /* The resolve pass's entry of the function being lowered. */
+    ta_bytes text; /* The source's text. */
+    const ta_tree_case *const *cases; /* By symbol. */
+    ta_ir ir;
+    ta_tree_frame *frames;
+    uint32_t frame_count, frame_capacity;
+    uint32_t *values;
+    uint32_t value_count, value_capacity;
+    ta_tree_local locals[TA_MAX_LOCALS];
+    uint32_t local_count;
+    uint32_t arguments; /* The arguments object's slot, one-based; 0 when the function makes none. */
+    uint8_t returns; /* The type the returns give so far, 0 before the first. */
+    ta_tree_widening *widening; /* The bindings this function lowers as dynamic, kept across its lowerings. */
+    tinyparse_tree_cursor_storage refused; /* The first node whose case refused, for the error. */
+    bool has_refused;
+    const char *early; /* A message a case refused with (ta_tree_early_error, ta_tree_unsupported), reported at refused, */
+    ta_tinyscript_status early_status; /* with this status. */
+    /* A member target whose tails before its last include a call (f().p = v, o.m()[k]++): the chain at
+     * frames[reference_frame] is lowered to its object and key, its last tail not read, while
+     * reference_end, its end byte, is not 0 (ta_tree_member_reference). */
+    uint32_t reference_end, reference_frame;
+    uint32_t this_cell; /* A derived constructor's or an arrow's this cell: its local + 1, or 0 (lower-tree-class.c). */
+    uint32_t new_target_cell; /* An arrow's new.target: its cell's local + 1, or 0 (lower-tree-function.c). */
+    uint32_t fields_cell; /* While a class evaluates: its instance fields' list's cell local + 1, or 0. */
+    /* A kernel's Math (d-patched-builtins): its body is lowered twice, once calling the methods by
+     * their operations and once reading them as properties, the first taken when every method it
+     * calls is still the original. generic is the second body's widening (NULL: no kernel here). */
+    ta_tree_widening *generic;
+    bool math_generic; /* This body reads Math's methods as properties. */
+    uint32_t math_names[TA_TREE_MATH_NAMES]; /* The methods the first body calls: their interned names. */
+    uint32_t math_name_count;
+};
+
+/* Moves node to its child under field; false when it has none (node is then undefined). */
+bool ta_tree_child(const ta_tree_lowering *lowering, ta_grammar_field field, tinyparse_tree_cursor_storage *node);
+/* The node's source text. */
+ta_bytes ta_tree_text(const ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node);
+/* The node's throw site: its start byte plus one (ta_mark_token). */
+uint32_t ta_tree_site(const ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node);
+
+/* The values the frame's children left, in order. */
+ta_ir_children ta_tree_values(const ta_tree_lowering *lowering, const ta_tree_frame *frame);
+/* Leaves a value for the parent; false when there is no room or the node is 0 (the IR ran out). */
+bool ta_tree_push(ta_tree_lowering *lowering, uint32_t node);
+
+/* What the identifier at node means at this point of the function. */
+ta_tree_name ta_tree_resolve(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node);
+/* Binds the binding declared by the identifier at node to a new frame local of type; the local's
+ * slot, or UINT32_MAX when the frame is full or the identifier declares nothing of this function. */
+uint32_t ta_tree_declare(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node, uint8_t type);
+/* The same for a binding of the resolve pass (a var hoisted to the function's start). */
+uint32_t ta_tree_declare_binding(ta_tree_lowering *lowering, uint32_t binding, uint8_t type);
+/* A var, function or parameter of the same name declared earlier in the binding's scope: the
+ * binding is made a name of its local, whose slot is *slot (UINT32_MAX when it is the first).
+ * False when a lexical declaration shares the name, an early error not lowered yet. */
+bool ta_tree_redeclare(ta_tree_lowering *lowering, uint32_t binding, uint32_t *slot);
+/* ToBoolean of a value (lower-tree-statement.c): a TA_BOOLEAN node, chosen by the value's type; 0 when the type has no truth here. */
+uint32_t ta_tree_truth(ta_tree_lowering *lowering, uint32_t value, uint32_t site);
+/* Refuses for a binding that needs a type wider than the one it was given: returns false, and the
+ * function is lowered again with the binding dynamic (a local ta_tree_declare makes, a parameter). */
+bool ta_tree_widen(ta_tree_lowering *lowering, uint32_t binding);
+/* The same for the local a name ta_tree_resolve found: a value of another type is written to it. */
+bool ta_tree_widen_name(ta_tree_lowering *lowering, const ta_tree_name *name);
+/* The same for the function's annotated result, when a return gives a tagged value: the function is
+ * lowered again with a dynamic result, so the value comes back as JavaScript gives it. */
+bool ta_tree_widen_result(ta_tree_lowering *lowering);
+/* Refuses with an early error (a SyntaxError, ECMA-262's early errors) at node: returns false, and
+ * the compilation fails with message there instead of "not lowered yet". message is static text. */
+bool ta_tree_early_error(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node, const char *message);
+/* Refuses with a reason (TA_TINYSCRIPT_UNSUPPORTED) at node, in place of "not lowered yet": for a
+ * construct the compiler declines on purpose, whatever the types. message is static text. */
+bool ta_tree_unsupported(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node, const char *message);
+
+/* lower-tree-function.c: what runs before the function's body (its statement_block at body), its
+ * hoisted function declarations, as one statement in *prologue (0 for none); false refuses. */
+bool ta_tree_prologue(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *body, uint32_t *prologue);
+/* Whether the parameter at index has a default or a pattern, or is the rest: the prologue binds it. */
+bool ta_tree_parameter_form(const ta_function *source, uint32_t index);
+/* A top-level function declaration's name read as a value: its function; 0 for none. */
+uint32_t ta_tree_function_value(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node);
+/* console.log(args.join(separator)) in a main called with the command line: log_arguments; 0 otherwise. */
+uint32_t ta_tree_arguments_log(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node);
+/* A generator's completion with value (27.5.3.2): generator_return, in a generator's generic
+ * entry; value itself anywhere else. */
+uint32_t ta_tree_generator_result(ta_tree_lowering *lowering, uint32_t value);
+/* A return of value from where the lowering is, through the finally blocks it crosses
+ * (lower-tree-statement.c); 0 when it cannot be made. */
+uint32_t ta_tree_returning(ta_tree_lowering *lowering, uint32_t value, uint32_t site);
+/* A block's function declarations, made as the block is entered (14.2.3); false when one fails. */
+bool ta_tree_block_functions(ta_tree_lowering *lowering, const ta_tree_frame *frame);
+/* The own body of a function that names arguments: its generic entry called through dispatch. */
+uint32_t ta_tree_dispatch_entry(ta_tree_lowering *lowering);
+
+/* lower-tree-function.c, names held in cells. A name ta_tree_resolve found (a local or a cell): its
+ * value, an IR node; and name = value as a statement. 0 refuses. */
+uint32_t ta_tree_name_read(ta_tree_lowering *lowering, const ta_tree_name *name);
+uint32_t ta_tree_name_write(ta_tree_lowering *lowering, const ta_tree_name *name, uint32_t value);
+/* Declares the binding the identifier at node declares and initializes it with value, a local of
+ * the value's type, or a cell when a nested function captures it: a statement, 0 refuses. */
+uint32_t ta_tree_initialize(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node, uint32_t value);
+/* The same, for a binding of the resolve pass (one no node starts, as a class's inner name). */
+uint32_t ta_tree_initialize_binding(ta_tree_lowering *lowering, uint32_t binding, uint32_t value);
+/* The resolve pass's binding the identifier at node declares (TA_RESOLVE_NONE for none). */
+uint32_t ta_tree_declared(const ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node);
+
+/* lower-tree-function.c, for classes. The closure of a class's constructor or method: the nested
+ * function id, made with the captures its node refers to (none for a NULL node: a default
+ * constructor). 0 refuses. */
+typedef struct {
+    const tinyparse_tree_cursor_storage *node;
+    uint32_t id;
+} ta_tree_member_site;
+uint32_t ta_tree_member_closure(ta_tree_lowering *lowering, const ta_tree_member_site *site);
+/* Gives the binding a cell, uninitialized, unless it has a local already: *statement makes it, 0
+ * when it had one. false refuses. */
+bool ta_tree_cell_declare(ta_tree_lowering *lowering, uint32_t binding, uint32_t *statement);
+/* The cells of the captured let, const, class and function bindings of the block scope opening at
+ * node, each holding the dead zone's mark: statements pushed (into 0) or attached to into. */
+/* await (27.7.5.3) of operand in an async body: the generator's yield, resumed by the promise
+ * driver with the fulfilled value or thrown into with the reason. 0 outside an async body. */
+uint32_t ta_tree_await(ta_tree_lowering *lowering, uint32_t operand, uint32_t site);
+bool ta_tree_block_cells(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node, uint32_t into);
+
+/* lower-tree-class.c. What a nested function is to its class: a method (of a class, or of an
+ * object literal), the explicit constructor, or the default one, whose node is the class itself;
+ * none for every other function. */
+typedef enum {
+    TA_TREE_MEMBER_NONE, TA_TREE_MEMBER_METHOD, TA_TREE_MEMBER_CONSTRUCTOR, TA_TREE_MEMBER_DEFAULT,
+    TA_TREE_MEMBER_INITIALIZER, /* A field's value, an expression its unit returns. */
+    TA_TREE_MEMBER_BLOCK, /* A static block. */
+} ta_tree_member_kind;
+typedef struct {
+    const ta_syntax *syntax;
+    ta_place *place;
+    const ta_lexical *lexical;
+} ta_tree_class_unit;
+/* The member the unit's function is (ta_tree_member_kind), with node at the node it lowers from. */
+uint8_t ta_tree_class_member(const ta_tree_class_unit *unit, tinyparse_tree_cursor_storage *node);
+/* A class constructor's check that it was called with new, as a statement; 0 for another function. */
+uint32_t ta_tree_class_prologue(ta_tree_lowering *lowering);
+/* A default constructor's tree (its class has no fields and no heritage); 0 refuses. */
+uint32_t ta_tree_default_constructor(ta_tree_lowering *lowering);
+/* super(arguments), super.name and super[key] as a chain's head: the whole chain lowered, its
+ * value pushed. */
+bool ta_tree_super_chain(ta_tree_lowering *lowering, ta_tree_frame *frame);
+/* this in a function (9.4.4, ResolveThisBinding): a generic entry's receiver, a derived
+ * constructor's this cell checked, undefined in a direct definition; 0 in an arrow (refused). */
+uint32_t ta_tree_class_this(ta_tree_lowering *lowering);
+/* A derived constructor's returns: each value through TA_INTRINSIC_DERIVED_RESULT with its this
+ * cell (15.7.14, [[Construct]] steps 10 to 12). false when the IR ran out. */
+bool ta_tree_class_returns(ta_tree_lowering *lowering);
+/* left instanceof right, both evaluated: a TA_BOOLEAN node; 0 refuses. */
+typedef struct {
+    uint32_t left, right, site;
+} ta_tree_operands;
+uint32_t ta_tree_instanceof(ta_tree_lowering *lowering, const ta_tree_operands *operands);
+/* #x where it is read (o.#x, #x in o): its private name's symbol, tagged; 0 refuses (an undeclared
+ * name is an early error). */
+uint32_t ta_tree_private_name(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node);
+
+/* What a binding does with the names of its target (lower-tree-pattern.c): declares them, as var,
+ * let, const, a parameter or a catch parameter, or assigns to targets that exist, as an assignment
+ * or a for-in or for-of head without a declaration does. */
+typedef enum {
+    TA_TREE_BIND_VAR, TA_TREE_BIND_LET, TA_TREE_BIND_CONST, TA_TREE_BIND_PARAMETER, TA_TREE_BIND_CATCH,
+    TA_TREE_BIND_ASSIGN
+} ta_tree_binding_kind;
+
+typedef struct {
+    /* binding_target, identifier, array_pattern or object_pattern; pattern_element or
+     * formal_parameter, whose initializer is applied; rest_pattern. With ASSIGN, the left side as
+     * the expression grammar parsed it: array, object, a name, a member, parenthesized. */
+    tinyparse_tree_cursor_storage target;
+    uint32_t value; /* The IR node of the value bound, evaluated once; 0 for undefined. */
+    uint8_t kind; /* ta_tree_binding_kind */
+} ta_tree_bind_request;
+
+/* Binds the value to the target, destructuring it: leaves one statement (ta_tree_push); false
+ * refuses ("not lowered yet"). A single name that a let or const declares
+ * gets a local of the value's type; every other name a dynamic one. A var's name is written to the
+ * local its binding has when one was declared before (the function's entry declares them). */
+bool ta_tree_bind(ta_tree_lowering *lowering, const ta_tree_bind_request *binding);
+
+/* Names and member references, for whatever writes to them (lower-tree-reference.c). Whether the
+ * name at node (an identifier or identifier_name), its escapes decoded, is name. */
+/* lower-tree-reference.c, session variables (an SCXML chart's data and system variables, the
+ * request's session_variables): the name text names one, or kind TA_TREE_NAME_NONE; its read, and its
+ * write of value (boxed; a read-only one throws TypeError), each 0 when it cannot be lowered. */
+ta_tree_name ta_tree_session_name(const ta_tree_lowering *lowering, ta_bytes text);
+uint32_t ta_tree_session_read(ta_tree_lowering *lowering, const ta_tree_name *name);
+uint32_t ta_tree_session_write(ta_tree_lowering *lowering, const ta_tree_name *name, uint32_t value);
+
+bool ta_tree_name_is(const ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node, ta_bytes name);
+/* The name at node, its escapes decoded, as an interned string's constant (i32, typed string); 0
+ * when it cannot be interned. */
+uint32_t ta_tree_name_string(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node);
+
+/* A member target's object and key, each an IR node, evaluated object first. */
+typedef struct {
+    uint32_t object, key;
+} ta_tree_reference;
+/* The member target at node (member_or_call: o.name, o[key], o any chain of property reads): its
+ * object with every tail but the last read, and the last tail's key, not read. A dot's key is its
+ * name's constant (ta_tree_name_string), an index's key its value as it is. false when node is not
+ * such a member: a call, an optional or a private name in it. */
+bool ta_tree_member_reference(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node,
+                              ta_tree_reference *reference);
+
+/* A spread's iteration (lower-tree-pattern.c): every value the iterator of value gives, appended in
+ * order to the array in the local array (TA_ARRAY), as an array literal's ...value does (13.2.4.1).
+ * One statement, or 0 when it cannot. An iterator that throws is not closed (7.4.6). */
+typedef struct {
+    uint32_t array; /* The local of the array, TA_ARRAY. */
+    uint32_t value; /* The IR node of the value spread, evaluated once. */
+    uint32_t site;
+} ta_tree_spread_request;
+uint32_t ta_tree_spread(ta_tree_lowering *lowering, const ta_tree_spread_request *request);
+
+/* lower-tree-library.c, the library's own names in the bodies it compiles (ta_body.library): whether
+ * a member_or_call's head is a library call, its kind kept in frame->state[0]; the call made from
+ * its call tail's arguments (frame) and that kind (row); a library name read as a value, or 0. */
+bool ta_tree_library_callee(ta_tree_lowering *lowering, ta_tree_frame *frame);
+bool ta_tree_library_call(ta_tree_lowering *lowering, const ta_tree_frame *frame, uint32_t row);
+uint32_t ta_tree_library_value(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node);
+
+/* Lowers the subtree at node; its values are left on the stack. */
+bool ta_tree_lower(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node);
+
+/* Coverage: whether every node of the subtree at node has a case (cases by symbol); on false node is
+ * moved to the first node that has none. */
+bool ta_tree_covered(const ta_syntax *syntax, const ta_tree_case *const *cases, tinyparse_tree_cursor_storage *node);
+/* Fills cases (TA_GRAMMAR_SYMBOL_COUNT entries) from the families' rows. */
+void ta_tree_case_table(const ta_tree_case **cases);
+
+/* At the scan (source.c, while the tree is alive): runs the resolve pass over the source into
+ * facts->tree_facts; false when it fails (its status set). The tables are made then, before any
+ * function is compiled, at the arena's bottom, and live for the compilation. */
+struct ta_tree_facts {
+    ta_resolved_source resolved;
+};
+bool ta_tree_scan(const ta_resolve_request *request, ta_source_facts *facts);
+
+/* The tree a source's functions lower from, parsed again when a function of it is compiled
+ * and kept until a function of another source needs its own: one tree at a time. */
+typedef struct ta_tree_source {
+    tinyparse_parser *parser;
+    ta_syntax syntax;
+    uint32_t source;
+} ta_tree_source;
+
+/* source.c: parses a source again for lowering; NULL when it cannot. */
+tinyparse_parser *ta_tree_parse(ta_tinyscript_compiler *scanner, const ta_tinyscript_source *source,
+                                const ta_grammar_table **grammar);
+
+/* Compiles the function from its tree: true when its code is written. On false the compilation has
+ * failed: "not lowered yet: <construct>" at the construct, or the status a step set. held keeps the
+ * source's tree. */
+typedef struct ta_tree_unit {
+    ta_compilation *compilation;
+    ta_tinyscript_compiler *scanner;
+    ta_tree_source *held;
+} ta_tree_unit;
+bool ta_tree_function(const ta_tree_unit *unit, ta_place *place, ta_body *body);
+/* Frees the held tree. */
+void ta_tree_release(ta_tree_source *held);
+/* The source's tree held in unit->held, parsed again when another source's is held; false when the
+ * parser refuses it. */
+bool ta_tree_hold(const ta_tree_unit *unit, uint32_t source);
+
+/* The compile error for code not lowered: "not lowered yet: " and what, or the node's kind, at the
+ * node. */
+typedef struct {
+    ta_place *place;
+    const ta_syntax *syntax;
+    const char *what;
+} ta_tree_unlowered;
+bool ta_tree_unlowered_at(const ta_tree_unlowered *error, const tinyparse_tree_cursor_storage *node);
+
+/* lower-tree-module.c: a module's top level, its statements and its bindings' initializers in
+ * order, lowered from its tree into the module steps' function (the start, or the async body a
+ * top-level await runs them in); false fails the compilation. */
+bool ta_tree_module(const ta_tree_unit *unit, ta_place *place, ta_body *body);
+/* A classic Script's entry (a function marked script): its declarations instantiated in the realm
+ * (ECMA-262 16.1.7), then its statements, or its declarations only (declarations_only). Its
+ * top-level bindings are the realm's, read and written by name as module bindings are by global. */
+bool ta_tree_script(const ta_tree_unit *unit, ta_place *place, ta_body *body);
+/* this (the frame's row of kw_this): a script's global object or a module's undefined at the top level, ta_tree_class_this in a function. */
+bool ta_tree_this(ta_tree_lowering *lowering, ta_tree_frame *frame);
+/* A module binding the identifier at node refers to (not one it declares), as a name ta_tree_name_read
+ * and ta_tree_name_write take (TA_TREE_NAME_MODULE); kind TA_TREE_NAME_NONE when it is none. */
+ta_tree_name ta_tree_module_name(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node);
+/* Whether the resolve pass's binding is one of the module's, held in a global, or a script's
+ * top-level binding, held in the realm. */
+bool ta_tree_module_binding(const ta_tree_lowering *lowering, uint32_t binding);
+/* Whether it is a script's top-level binding: the realm's, which checks its writes itself. */
+bool ta_tree_script_binding(const ta_tree_lowering *lowering, uint32_t binding);
+/* A module binding's read (its initialization checked) and write: an assignment's, its initialization
+ * checked, or a declaration's (initialize), which marks it initialized. 0 refuses. */
+uint32_t ta_tree_module_value(ta_tree_lowering *lowering, const ta_tree_name *name);
+typedef struct {
+    uint32_t binding; /* The resolve pass's. */
+    uint32_t value, site;
+    bool initialize;
+} ta_tree_module_store;
+uint32_t ta_tree_module_write(ta_tree_lowering *lowering, const ta_tree_module_store *store);
+/* The realm's binding the identifier at node names when nothing declares it and the program has
+ * scripts (TA_TREE_NAME_GLOBAL), or kind TA_TREE_NAME_NONE; its read (script_environment READ) and
+ * its write, which throws the ReferenceError first when the realm has no such binding (strict
+ * code's PutValue, ECMA-262 6.2.5.6 step 3.a). 0 refuses. */
+ta_tree_name ta_tree_global_name(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node);
+uint32_t ta_tree_global_value(ta_tree_lowering *lowering, const ta_tree_name *name);
+uint32_t ta_tree_global_write(ta_tree_lowering *lowering, const ta_tree_name *name, uint32_t value);
+
+/* lower-tree-function.c: the closure of the nested function at node (a function expression, an
+ * arrow or a declaration); 0 refuses. */
+uint32_t ta_tree_make_closure(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node);
+
+/* Leaf inlining (lower-tree-inline.c, d-inline-leaves). */
+/* Keeps a copy of the function's body when it is a leaf small enough to inline; clears it otherwise. */
+void ta_tree_inline_keep(ta_tree_lowering *lowering, uint32_t root);
+/* A direct call's arguments, each of its parameter's type, and its throw site. */
+typedef struct {
+    ta_ir_children arguments;
+    uint32_t site;
+} ta_tree_inline_site;
+/* The callee's kept body grafted at the call, its parameters bound to fresh locals; 0 when it has none. */
+uint32_t ta_tree_inline_call(ta_tree_lowering *lowering, const ta_function *callee, ta_tree_inline_site site);
+
+#endif

@@ -1,0 +1,44 @@
+# The test262 tests whose ESTree differs from acorn's for a reason outside the projection: the
+# grammar's tree says something else (tools/estree-check.mjs --known). A path, a tab, the reason.
+# The check fails on a difference not listed here and on a listed test that matches.
+annexB/language/comments/single-line-html-close-asi.js	--> at a line start (annex B) not read as a comment
+annexB/language/comments/single-line-html-close-unicode-separators.js	U+2028 and U+2029 not line terminators before --> (annex B)
+intl402/DateTimeFormat/prototype/resolvedOptions/hourCycle-dateStyle.js	a block comment after } read as a regular expression literal
+language/asi/S7.9.2_A1_T4.js	a line terminator the grammar does not restrict (ASI)
+language/asi/S7.9.2_A1_T5.js	a line terminator the grammar does not restrict (ASI)
+language/asi/S7.9_A1.js	a line terminator the grammar does not restrict (ASI)
+language/asi/S7.9_A2.js	a line terminator the grammar does not restrict (ASI)
+language/asi/S7.9_A3.js	a line terminator the grammar does not restrict (ASI)
+language/asi/S7.9_A5.2_T1.js	a line terminator the grammar does not restrict (ASI)
+language/asi/S7.9_A5.4_T1.js	a line terminator the grammar does not restrict (ASI)
+language/asi/S7.9_A5.6_T1.js	a line terminator the grammar does not restrict (ASI)
+language/asi/S7.9_A5.6_T2.js	a line terminator the grammar does not restrict (ASI)
+language/expressions/async-arrow-function/async-lineterminator-identifier-throws.js	a line terminator the grammar does not restrict (ASI)
+language/expressions/async-generator/expression-yield-newline.js	a line terminator the grammar does not restrict (ASI)
+language/expressions/dynamic-import/import-attributes/2nd-param-await-ident.js	await as an identifier: the grammar reads await_expression
+language/expressions/generators/yield-newline.js	a line terminator the grammar does not restrict (ASI)
+language/expressions/in/private-field-rhs-await-absent.js	await as an identifier: the grammar reads await_expression
+language/expressions/object/method-definition/yield-newline.js	a line terminator the grammar does not restrict (ASI)
+language/statements/async-function/syntax-declaration-no-line-terminator.js	a line terminator the grammar does not restrict (ASI)
+language/statements/break/line-terminators.js	a line terminator the grammar does not restrict (ASI)
+language/statements/class/definition/methods-gen-yield-newline.js	a line terminator the grammar does not restrict (ASI)
+language/statements/continue/line-terminators.js	a line terminator the grammar does not restrict (ASI)
+language/statements/for-await-of/let-block-with-newline.js	a line terminator the grammar does not restrict (ASI)
+language/statements/for-await-of/let-identifier-with-newline.js	a line terminator the grammar does not restrict (ASI)
+language/statements/for-in/let-block-with-newline.js	a line terminator the grammar does not restrict (ASI)
+language/statements/for-in/let-identifier-with-newline.js	a line terminator the grammar does not restrict (ASI)
+language/statements/for-of/let-block-with-newline.js	a line terminator the grammar does not restrict (ASI)
+language/statements/for-of/let-identifier-with-newline.js	a line terminator the grammar does not restrict (ASI)
+language/statements/for/let-block-with-newline.js	a line terminator the grammar does not restrict (ASI)
+language/statements/for/let-identifier-with-newline.js	a line terminator the grammar does not restrict (ASI)
+language/statements/generators/yield-newline.js	a line terminator the grammar does not restrict (ASI)
+language/statements/if/let-block-with-newline.js	a line terminator the grammar does not restrict (ASI)
+language/statements/if/let-identifier-with-newline.js	a line terminator the grammar does not restrict (ASI)
+language/statements/labeled/let-block-with-newline.js	a line terminator the grammar does not restrict (ASI)
+language/statements/labeled/let-identifier-with-newline.js	a line terminator the grammar does not restrict (ASI)
+language/statements/return/line-terminators.js	a line terminator the grammar does not restrict (ASI)
+language/statements/using/syntax/using-for-using-of-of.js	`for (using of of ...)`: the grammar reads using as the declaration
+language/statements/while/let-block-with-newline.js	a line terminator the grammar does not restrict (ASI)
+language/statements/while/let-identifier-with-newline.js	a line terminator the grammar does not restrict (ASI)
+language/statements/with/let-block-with-newline.js	a line terminator the grammar does not restrict (ASI)
+language/statements/with/let-identifier-with-newline.js	a line terminator the grammar does not restrict (ASI)

@@ -1,0 +1,236 @@
+# frozen_string_literal: true
+
+require 'fileutils'
+require 'open3'
+require_relative 'workspace'
+require_relative 'test262'
+require_relative '../../../../mise/lib/acronym_case'
+
+module Tinyscript
+# The checks a commit passes before it lands, on a clean export of its
+# tree. Gates must pass: the acronym rule, make test-gates (the lint, the
+# build, the IR, regexp and operator tests) and spec.valid. Counted suites
+# are a ratchet (d-delete-token-compiler): the CLI test, the embedding test,
+# the datamodel test, the SCXML fixtures, the W3C suite, the transcripts
+# and a sample of test262 (every Test262::SAMPLE-th test, run as mise run
+# t262 runs it) and g-real-code's programs (mise run real-code --programs) are counted, and Land refuses a commit that makes a count worse than
+# tests/counts.txt on origin, and writes the file into the commit when a
+# count changes. With sanitizers, the embedding and regexp tests, the
+# datamodel test, the fixtures and the W3C suite under ASan and UBSan: the
+# build must pass and nothing may make a sanitizer report. Quick (a retry after origin moved without
+# touching the change's files): the transcripts, test262 and the real-code programs are not counted again.
+class Checks
+  # The counts origin holds; a name ending in .failures may not rise, any
+  # other may not fall.
+  COUNTS = 'tinyscript/tests/counts.txt'
+
+  # The failures of a counted run that stopped before its end.
+  UNFINISHED = 1_000_000
+
+  # The counts of `text` (COUNTS), by name.
+  def self.parse_counts(text)
+    text.to_s.lines.map(&:strip).reject { |line| line.empty? || line.start_with?('#') }.to_h do |line|
+      name, value = line.split
+      [name, Integer(value)]
+    end
+  end
+
+  def self.format_counts(counts)
+    header = "# The ratchet: what land counted on the last commit that changed a count.\n" \
+             "# Written by land (mise/lib/tinyscript/checks.rb): a .failures count may not rise, any other may not fall.\n"
+    header + counts.sort.map { |name, value| "#{name} #{value}\n" }.join
+  end
+
+  # The names whose count in `counts` is worse than in `baseline`.
+  def self.worse(baseline, counts)
+    counts.select do |name, value|
+      before = baseline[name]
+      before && (name.end_with?('.failures') ? value > before : value < before)
+    end.keys
+  end
+    # What an export holds: Tinyscript and the projects its Makefile reads.
+    PROJECTS = %w[tinyscript tinyparse tinyactors-core tinyxml].freeze
+    SANITIZERS = '-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer'
+
+    def initialize(workspace, tree, sanitizers: false, quick: false, fast: false, out: $stdout)
+      @workspace = workspace
+      @quick = quick
+      @fast = fast
+      @tree = tree
+      @sanitizers = sanitizers
+      @out = out
+      @directory = workspace.scratch.join("clean-#{tree[0, 12]}")
+      @counts = {}
+    end
+
+    attr_reader :directory, :counts
+
+    # Runs every check, one line each; answers whether all passed. The
+    # export is removed when they did, and kept (with its logs) when not.
+    def run
+      FileUtils.rm_rf(@directory)
+      FileUtils.mkdir_p(@directory)
+      Workspace.export(@workspace.git, @tree, @directory, PROJECTS)
+      passed = if @fast
+                 # --fast: the C build only (all and the test programs); no counts, no sanitizers.
+                 check('compile', 'all', 'build/v/embedding-test', 'build/v/scxml-test', 'build/v/datamodel-test')
+               else
+                 acronyms &&
+                   check('gates', 'test-gates') &&
+                   check('spec.valid', 'build/v/spec.valid') &&
+                   counted &&
+                   (@quick || !@sanitizers || sanitizer_checks)
+               end
+      FileUtils.rm_rf(@directory) if passed
+      passed
+    end
+
+private
+
+# The counted suites: each runs to its end and is counted, never refused here.
+def counted
+  tinyscript = @directory.join('tinyscript')
+  count('cli.failures') do |log|
+    script = @directory.join('cli-counted.sh')
+    trap = %(set -Eu\ntrap 'echo "cli: a check failed at line $LINENO" >&2' ERR)
+    # An `if ...; then exit 1; fi` check fails by exiting, which would end
+    # the count early: it is made a failing command, which the trap counts.
+    # A run that does not reach the end (an exit, a timeout) counts as
+    # UNFINISHED, worse than any count, so the ratchet refuses it.
+    text = tinyscript.join('tests/cli.sh').read.sub(/^set -eu$/) { trap }.gsub('then exit 1; fi', 'then false; fi')
+    File.write(script, "#{text}\necho 'cli: reached the end'\n")
+    run_logged(log, 'timeout', '1800', 'bash', script.to_s, './build/v/tinyscript', chdir: tinyscript)
+    output = log.read
+    output.include?("cli: reached the end\n") ? output.scan(/^cli: a check failed at line/).size : UNFINISHED
+  end
+  count('embedding.passed') do |log|
+    run_logged(log, 'timeout', '1800', './build/v/embedding-test', chdir: tinyscript)
+    log.read[/^embedding: (\d+) checks passed/, 1].to_i
+  end
+  count('datamodel.passed') do |log|
+    run_logged(log, 'timeout', '1800', './build/v/datamodel-test', chdir: tinyscript)
+    log.read[/datamodel-test: (\d+) checks passed/, 1].to_i
+  end
+  count('fixtures.passed') do |log|
+    fixtures = tinyscript.join('Makefile').read[%r{^\t\./\$\(BUILD\)/scxml-test ((?:tests/\S+\.scxml ?)+)$}, 1].to_s.split
+    File.write(log, '')
+    fixtures.count { |fixture| run_logged(log, 'timeout', '600', './build/v/scxml-test', fixture, chdir: tinyscript, append: true) }
+  end
+  count('w3c.passed') do |log|
+    make(log, 'count-w3c')
+    log.read.scan(%r{^(\d+)/\d+ fixtures passed}).last&.first.to_i
+  end
+  unless @quick
+    count('t262.passed') do |log|
+      checkout = Test262.checkout(@workspace.repository, root: tinyscript, sxml: Tinyscript.sxml(@workspace))
+      tests = Test262.tests(checkout, every: Test262::SAMPLE)
+      rows = Test262.run(tests, root: tinyscript, checkout: checkout, tinyscript: tinyscript.join('build/v/tinyscript'),
+                                results: log, jobs: Tinyscript.jobs)
+      rows.count { |row| row[1] == 'pass' }
+    end
+    count('transcripts.passed') do |log|
+      make(log, 'count-transcripts')
+      log.read.scan(/^ok   /).size
+    end
+    # g-real-code's programs (zod, xstate, @xstate/store, Pi): the published
+    # entries and selected tests that run on Tinyscript, without the per-file pass.
+    count('real.passed') do |log|
+      run_logged(log, { 'SXML' => Tinyscript.sxml(@workspace) }, 'timeout', '1800', 'ruby', 'mise/tasks/real-code',
+                 '--programs', '--build', 'build/v', chdir: tinyscript)
+      log.read[/^real-code: (\d+) programs run on Tinyscript$/, 1].to_i
+    end
+  end
+  true
+end
+
+def count(name)
+  log = @directory.join("#{name}.log")
+  started = Time.now
+  value = yield log
+  @counts[name] = value
+  report(name, true, log, started, value.to_s)
+end
+
+def run_logged(log, *command, chdir:, append: false)
+  File.open(log, append ? 'a' : 'w') { |file| system(*command, chdir: chdir.to_s, out: file, err: file) }
+end
+
+    # The root's acronym rule (AGENTS.md, "Acronyms") over Tinyscript's
+    # files in the export: none may be spelled in mixed case. Third-party
+    # code (corpus/vendor, corpus/upstream, corpus/programs) is excluded by
+    # the rule itself, and names we do not own are in acronyms-allow.txt.
+    def acronyms
+      started = Time.now
+      root = @directory.to_s
+      paths = Dir.glob('tinyscript/**/*', File::FNM_DOTMATCH, base: root).select { |path| File.file?(File.join(root, path)) }
+      findings = AcronymCase.check(paths, root: root)
+      log = @directory.join('acronyms.log')
+      File.write(log, findings.map { |finding| "#{finding}\n" }.join)
+      report('acronyms', findings.empty?, log, started, findings.empty? ? nil : "#{findings.size} mixed-case acronym(s)")
+    end
+
+    def make(log, *targets, build: 'build/v', flags: [])
+      variables = Tinyscript.make_variables(build: build, workspace: @workspace) + flags
+      command = ['make', '--no-print-directory', '-C', @directory.join('tinyscript').to_s, "-j#{Tinyscript.jobs}", *variables, *targets]
+      File.open(log, 'w') { |file| system(*command, out: file, err: file) }
+    end
+
+    def check(name, *targets, summary: false, **options)
+      log = @directory.join("#{name}.log")
+      started = Time.now
+      passed = make(log, *targets, **options)
+      report(name, passed, log, started, summary ? log.readlines.last&.strip : nil)
+    end
+
+    def report(name, passed, log, started, detail = nil)
+      seconds = (Time.now - started).round
+      if passed
+        @out.puts "land: #{name} ok (#{seconds} s)#{detail ? ": #{detail}" : ''}"
+      else
+        @out.puts "land: #{name} FAILED (#{seconds} s); the log is #{log}"
+        @out.puts log.readlines.last(25).map { |line| "  #{line}" }.join
+      end
+      passed
+    end
+
+    # Under ASan and UBSan, the build must pass and the suites must make no
+    # sanitizer report. Whether a test passes is the ratchet's to count, in
+    # the plain build: a suite that fails is run to its end here, and only
+    # what the sanitizers report decides (--ignore-errors runs every line of
+    # scxml-test's recipe: the datamodel test, the fixtures and the W3C suite).
+    def sanitizer_checks
+      environment = { 'ASAN_OPTIONS' => 'detect_leaks=0' }
+      flags = ["CFLAGS=#{SANITIZERS}"]
+      log = @directory.join('san-build.log')
+      started = Time.now
+      passed = with_environment(environment) do
+        make(log, 'build/san/embedding-test', 'build/san/regexp-engine-test', 'build/san/scxml-test',
+             'build/san/datamodel-test', build: 'build/san', flags: flags)
+      end
+      return false unless report('san-build', passed, log, started)
+
+      log = @directory.join('san-tests.log')
+      started = Time.now
+      tinyscript = @directory.join('tinyscript')
+      File.open(log, 'w') do |file|
+        with_environment(environment) do
+          system('make', '--no-print-directory', '--ignore-errors', '-C', tinyscript.to_s,
+                 *Tinyscript.make_variables(build: 'build/san', workspace: @workspace), *flags, 'scxml-test',
+                 out: file, err: file)
+          system('./build/san/embedding-test', chdir: tinyscript.to_s, out: file, err: file)
+          system('./build/san/regexp-engine-test', 'tests/regexp-vectors.txt', chdir: tinyscript.to_s, out: file, err: file)
+        end
+      end
+      errors = log.read.scan(/AddressSanitizer|runtime error/).size
+      report('san-tests', errors.zero?, log, started, "#{errors} sanitizer reports")
+    end
+
+    def with_environment(environment)
+      saved = environment.keys.to_h { |key| [key, ENV.fetch(key, nil)] }
+      environment.each { |key, value| ENV[key] = value }
+      yield
+    ensure
+      saved.each { |key, value| ENV[key] = value }
+    end
+  end
+end

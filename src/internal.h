@@ -1,0 +1,428 @@
+#ifndef TA_TINYSCRIPT_INTERNAL_H
+#define TA_TINYSCRIPT_INTERNAL_H
+
+#include "tinyscript.h"
+#include <stdbool.h>
+
+typedef ta_tinyscript_bytes ta_bytes;
+typedef ta_tinyscript_buffer ta_buffer;
+
+/* A bump arena. A session heap's main arena has a spill: an allocation that does not fit takes an
+ * overflow block from the host allocator there (realm.c); every other arena has none. */
+typedef struct ta_arena_spill ta_arena_spill;
+typedef struct { uint8_t *data; size_t capacity; size_t used; ta_arena_spill *spill; } ta_arena;
+typedef struct { ta_buffer *output; bool failed; } ta_writer;
+
+enum {
+    TA_NUMBER = 0x7c,
+    TA_F32 = 0x7d,
+    TA_I64 = 0x7e,
+    TA_BOOLEAN = 0x7f,
+    TA_VOID = 0x40,
+    TA_BREAK_LOOP = TA_TINYSCRIPT_THROW + 2, /* Cleanup kinds after NEXT, RETURN and THROW: a loop exit's, plus its index. */
+    TA_BIGINT = 1, /* Source representation. Lowered to a WASM i32 handle. */
+    TA_STRING = 3, /* UTF-16 image record or invocation-owned prefix. */
+    TA_SET = 4, /* Invocation-owned identity. */
+    TA_FUNCTION = 14, /* Image-local function table identity. */
+    TA_ACCESSOR = 20, /* Private property storage, never a JS value. */
+    TA_WEAK_REF = 17,
+    TA_WEAK_MAP = 15,
+    TA_WEAK_SET = 16,
+    TA_NATIVE = 12, /* Realm built-in function identity. */
+    TA_RECORD = 11, /* Ordinary object with an identity and prototype. */
+    TA_SYMBOL = 10, /* Positive invocation handle or negative well-known ID. */
+    TA_ITERATOR = 8,
+    TA_ITER_RESULT = 9, /* Legacy tagged representation for ordinary iterator result records. */
+    TA_ARRAY = 7, /* Invocation-owned identity. */
+    TA_MAP = 6, /* Invocation-owned identity. */
+    TA_DYNAMIC = 5, /* JavaScript value with a runtime type, carried in i64. */
+    TA_NULL = 2, /* Known null, represented by i32 zero. */
+    TA_REGEXP = 250, /* Method owner. RegExp instances carry the ordinary object value tag. */
+    TA_GENERATOR = 251, /* Method owner. Generator objects carry the ordinary object value tag. */
+    TA_PROMISE = 252, /* Method owner. Promises carry the ordinary object value tag. */
+    TA_ASYNCGENERATOR = 253, /* Method owner. Async generator objects carry the ordinary object value tag. */
+    TA_ASYNCITERATOR = 254, /* Method owner: %AsyncIteratorPrototype%'s @@asyncIterator. */
+    TA_DATE = 255, /* Method owner. Dates carry the ordinary object value tag. Owners are 16 bits
+                    * (ta_native_methods, d-wide-ids): the next owner takes 256. */
+    TA_TYPEDARRAY = 256, /* Method owner of %TypedArray%.prototype's natives; Uint8Arrays carry the
+                          * ordinary object value tag. */
+    TA_DOMEXCEPTION = 257, /* Method owner of DOMException.prototype's getters (builtin-web.c). */
+    TA_TEXTENCODER = 258, /* Method owners of TextEncoder.prototype's and TextDecoder.prototype's */
+    TA_TEXTDECODER = 259, /* methods (builtin-encoding.c). */
+    TA_REGEXPSTRING = 21, /* Iterator source only: a RegExp String Iterator. */
+    TA_NAMESPACE = 22, /* A module namespace object (d-namespace-object). */
+    TA_FIRST_GUEST_SLOT = 6, /* Image table references are independent of built-in IDs. */
+    TA_SOURCE_PARAMETERS = 16,
+    TA_MAX_PARAMETERS = TA_SOURCE_PARAMETERS + 4, /* Receiver, callee, new.target and actual count. */
+    TA_LITERAL_FIELDS = 32, /* Image layout ordinals and value lanes. */
+    TA_MAX_LOCALS = 256,
+    TA_PAGE_BYTES = 65536,
+    TA_INPUT_ADDRESS = TA_PAGE_BYTES,
+};
+
+/* Small strings and single code points use references just above INT32_MIN.
+ * The following range names immutable UTF-16 strings shared by all images. */
+enum {
+    TA_NAME_REFERENCE = INT32_MIN + 0x110001,
+    TA_SYMBOL_NAME_REFERENCE = TA_NAME_REFERENCE + 256,
+    TA_SYMBOL_MEMBER_REFERENCE = TA_SYMBOL_NAME_REFERENCE + 128,
+    TA_NATIVE_NAME_REFERENCE = TA_SYMBOL_NAME_REFERENCE + 256,
+    TA_NAME_UNDEFINED = 0, TA_NAME_OBJECT, TA_NAME_BOOLEAN, TA_NAME_NUMBER,
+    TA_NAME_BIGINT, TA_NAME_STRING, TA_NAME_FUNCTION, TA_NAME_SYMBOL, TA_NAME_COUNT
+};
+
+typedef enum { TA_HINT_STRING, TA_HINT_NUMBER, TA_HINT_DEFAULT, TA_HINT_TEXT } ta_primitive_hint;
+
+enum { TA_PROTO_NAME_REFERENCE = TA_NATIVE_NAME_REFERENCE + 65536, /* Native ids are 16 bits (d-native-block-globals). */
+    TA_FIELD_LENGTH, TA_FIELD_NAME, TA_FIELD_VALUE, TA_FIELD_DONE, TA_FIELD_MESSAGE, TA_FIELD_CAUSE, TA_FIELD_GLOBAL_THIS, TA_FIELD_PROTOTYPE, TA_FIELD_CONSTRUCTOR, TA_FIELD_MATH, TA_FIELD_LAST_INDEX, TA_FIELD_REGEX_SOURCE, TA_FIELD_REGEX_FLAGS, TA_FIELD_EMPTY_REGEX, TA_FIELD_WRITABLE, TA_FIELD_ENUMERABLE, TA_FIELD_CONFIGURABLE, TA_FIELD_GET, TA_FIELD_SET, TA_FIELD_ERROR, TA_FIELD_SUPPRESSED, TA_FIELD_ERRORS, TA_FIELD_NEXT, TA_FIELD_CALLEE, TA_FIELD_INDEX, TA_FIELD_INPUT, TA_FIELD_GROUPS, TA_FIELD_INDICES, TA_FIELD_JSON, TA_FIELD_REFLECT, TA_FIELD_CONSOLE, TA_FIELD_MODULE, TA_ERROR_NAME_REFERENCE };
+
+/* The other own-value modes are intrinsic ids for values, entries and spread. */
+enum { TA_VISIT_DEFINE = 0, TA_VISIT_ASSIGN_SOURCES, TA_VISIT_ASSIGN_KEYS };
+enum { TA_DEFINE_THROW, TA_DEFINE_REFLECT, TA_DEFINE_STAGE };
+enum { TA_DESC_ENUMERABLE, TA_DESC_CONFIGURABLE, TA_DESC_VALUE, TA_DESC_WRITABLE, TA_DESC_GET, TA_DESC_SET, TA_DESC_COUNT };
+
+/* The mode accompanying the first argument of the object_box import. */
+enum { TA_BOX_TO_OBJECT, TA_BOX_NEW_NUMBER, TA_BOX_NEW_BIGINT, TA_BOX_NEW_STRING, TA_BOX_NEW_BOOLEAN };
+
+/* Encoded operands of the script environment import. Each script checks all
+ * of its declarations before installing its first binding. */
+enum { TA_ENV_READ, TA_ENV_OPTIONAL, TA_ENV_PRESENT, TA_ENV_CHECK_VAR, TA_ENV_CHECK_FUNCTION,
+       TA_ENV_CHECK_LET, TA_ENV_CHECK_CONST, TA_ENV_CREATE_VAR, TA_ENV_CREATE_FUNCTION,
+       TA_ENV_CREATE_LET, TA_ENV_CREATE_CONST };
+
+/* TA_ITER_PROTOCOL: the built-in iterator of a string, an array, a collection or an iterator,
+ * else handle 0, which a for-of hands to the iteration protocol; ITER_STEP on 0, -1 or -2 ends. */
+enum { TA_ITER_DEFAULT, TA_ITER_KEYS, TA_ITER_VALUES, TA_ITER_ENTRIES, TA_ITER_OPTIONAL, TA_ITER_PROTOCOL };
+
+unsigned ta_type_name(uint8_t kind);
+ta_bytes ta_type_name_units(unsigned index);
+
+static inline bool ta_weak_collection_type(uint8_t kind)
+{
+    return kind == TA_WEAK_MAP || kind == TA_WEAK_SET;
+}
+
+static inline bool ta_collection_type(uint8_t kind)
+{
+    return kind == TA_SET || kind == TA_MAP;
+}
+
+static inline bool ta_object_type(uint8_t kind)
+{
+    return kind == TA_WEAK_REF || kind == TA_FUNCTION || kind == TA_NATIVE || kind == TA_RECORD || kind == TA_ARRAY || kind == TA_ITERATOR || kind == TA_ITER_RESULT || kind == TA_NAMESPACE || ta_collection_type(kind) || ta_weak_collection_type(kind);
+}
+
+static inline uint8_t ta_wasm_type(uint8_t type)
+{
+    if (type == TA_DYNAMIC) return TA_I64;
+    return type == TA_SYMBOL || type == TA_BIGINT || type == TA_NULL || type == TA_STRING || ta_object_type(type) ? TA_BOOLEAN : type;
+}
+
+/* Source-only TypeScript spans from the generated parse tree. */
+enum { TA_TS_NONE, TA_TS_DECLARATION, TA_TS_OBJECT, TA_TS_FIELD, TA_TS_OTHER_MEMBER, TA_LITERAL_LAYOUT, TA_LITERAL_MEMBER, TA_TS_PARAMETERS, TA_TS_PARAMETER, TA_TS_ARGUMENTS, TA_TS_HERITAGE, TA_TS_ANNOTATION };
+
+
+enum { TA_FIELD_INSTANCE = 1, TA_FIELD_STATIC, TA_FIELD_BLOCK };
+/* What a private name names (a private name is a ta_symbol at run time, builtin.h). */
+enum { TA_PRIVATE_NONE, TA_PRIVATE_FIELD, TA_PRIVATE_METHOD, TA_PRIVATE_ACCESSOR, TA_PRIVATE_BRAND };
+
+enum { TA_HAS_CATCH = 1, TA_HAS_FINALLY = 2 };
+
+enum { TA_LEXICAL_NONE, TA_LEXICAL_LET, TA_LEXICAL_CONST };
+
+/* class_method accepts raw constructor or literal record handles at its
+ * boundary. Existing images use zero/one for an ordinary instance/static method. */
+enum { TA_METHOD_STATIC = 1, TA_METHOD_GET = 2, TA_METHOD_SET = 4, TA_METHOD_LITERAL = 8 };
+enum { TA_FORM_NONE, TA_FORM_FUNCTION, TA_FORM_ARROW, TA_FORM_DECLARATION, TA_FORM_METHOD, TA_FORM_CLASS_CTOR, TA_FORM_DERIVED_CTOR };
+
+enum { TA_WORD, TA_LITERAL_NUMBER, TA_LITERAL_STRING, TA_LITERAL_REGEX, TA_TEMPLATE_CHUNK };
+
+/* A function compiled at run time (d-linked-images): where its wrapper put the parameters' parentheses
+ * and the body's braces, as byte offsets in source 0. Its parameters and body are each valid alone
+ * (CreateDynamicFunction, 20.2.1.1.1) when the parse of the whole has the function's
+ * formal_parameters and statement_block at exactly these. All zero: not such a compilation. */
+typedef struct { uint32_t function_start, parameters_open, parameters_close, body_open, body_close; } ta_wrapped_function;
+
+typedef struct {
+    const ta_tinyscript_compile_request *request;
+    ta_tinyscript_source *sources;
+    uint32_t source_count, supplied_arguments;
+    ta_tinyscript_diagnostic *diagnostic;
+    ta_arena arena;
+    ta_tinyscript_status status;
+    ta_wrapped_function wrapped;
+} ta_compilation;
+
+/* A TypeScript type name a source declares: a type alias or an interface (scope_end zero: the
+ * whole source), or a type parameter, in scope over its owner's bytes. */
+typedef struct ta_ts_declaration {
+    struct ta_ts_declaration *next;
+    ta_bytes name;
+    uint32_t scope_begin, scope_end;
+} ta_ts_declaration;
+
+/* A literal as written, and which: TA_WORD (a name, interned as its text), TA_LITERAL_STRING
+ * (quoted, decoded), TA_LITERAL_NUMBER, TA_LITERAL_REGEX or TA_TEMPLATE_CHUNK (cooked). */
+typedef struct {
+    ta_bytes text;
+    uint8_t kind;
+} ta_literal;
+
+/* A literal whose pattern the program's regular-expression section holds: a regular expression
+ * literal, or a string passed straight to search(). input is the name in a literal's
+ * .test(name[0]), which a DFA over the command line's input may match (literal.c). */
+typedef struct ta_literal_site {
+    struct ta_literal_site *next;
+    ta_literal literal;
+    ta_bytes input;
+    uint32_t offset;
+} ta_literal_site;
+
+/* What the compiler keeps of a source once its parse is gone: the type names it declares, the
+ * resolve pass's tables (lower-tree.h), its patterns in order, and whether it names search or
+ * RegExp. */
+typedef struct {
+    ta_ts_declaration *type_names;
+    struct ta_tree_facts *tree_facts;
+    ta_literal_site *literals;
+    bool names_search, names_regexp;
+    bool async_generator; /* It has an async generator: async function* or an async * method. */
+    uint32_t promise; /* One past where it first names Promise or async; 0 for none. */
+    uint32_t asked; /* One past where it first asks for the wider visitor; 0 for none. */
+    uint32_t closure_first, closure_last; /* The program's closures its scan made. */
+} ta_source_facts;
+
+/* Private initial value in the final capture of a method with [[HomeObject]].
+ * The ordinary lexical TDZ sentinel is ta_tag_prefix(0). */
+#define TA_UNBOUND_HOME (ta_tag_prefix(0) | UINT64_C(1))
+
+enum { TA_JS_CALLABLE = 1, TA_JS_GENERATOR, TA_JS_ASYNC, TA_JS_ASYNC_GENERATOR, TA_JS_CONSTRUCTOR, TA_JS_CLASS, TA_JS_DERIVED };
+
+/* A formal parameter beyond a plain name: one past the start bytes of its pattern and of its
+ * initializer, 0 for none. */
+typedef struct { uint32_t pattern, initializer; } ta_parameter_form;
+
+typedef struct {
+    ta_bytes name;
+    ta_bytes parameters[TA_MAX_PARAMETERS];
+    uint8_t parameter_types[TA_MAX_PARAMETERS];
+    ta_parameter_form *parameter_forms; /* Lazily allocated: patterns and initializers. */
+    uint8_t rest_parameter; /* One-based index of a rest parameter, 0 for none. */
+    bool names_arguments; /* Reads its arguments object: its own code or its arrows' names arguments. */
+    uint8_t local_types[TA_MAX_LOCALS];
+    uint32_t parameter_count;
+    uint32_t inferred_parameters; /* Unannotated formals initially specialized as Numbers. */
+    uint32_t local_count;
+    uint32_t source;
+    uint32_t body; /* The start byte of its body: a block's brace, or a concise arrow body. */
+    uint32_t end; /* The byte its function ends at. */
+    uint8_t result_type;
+    bool exported;
+    bool infer_result;
+    bool arguments_main;
+    bool generator;
+    bool async; /* An async function: a generator body the promise driver steps (27.7). */
+    bool async_generator; /* Also async: a generator body whose requests the async generator driver queues (27.6). */
+    bool script;
+    bool declarations_only; /* A script's declare entry: its declarations, none of its statements. */
+    uint8_t callable_kind, source_arity;
+    uint32_t name_offset;
+    ta_literal inferred_name; /* The name it gets where it is defined (named evaluation); empty for none. */
+    uint32_t text_start, text_end;
+    ta_bytes code;
+    /* A leaf's body kept for inlining (lower-tree-inline.c), in the compilation's arena; NULL: none. */
+    const void *inline_nodes; /* ta_ir_node (ir.h), in preorder. */
+    uint32_t inline_count;
+} ta_function;
+
+typedef struct ta_module_binding {
+    struct ta_module_binding *next;
+    ta_bytes name;
+    ta_literal literal;
+    uint64_t bits;
+    uint32_t source, index, begin, end, flag;
+    uint8_t type;
+    bool writable, exported, hoisted;
+} ta_module_binding;
+
+typedef struct ta_image_layout {
+    const struct ta_image_layout *previous, *bucket_next;
+    uint32_t index, hash, count, names[];
+} ta_image_layout;
+
+typedef struct {
+    const ta_module_binding *bindings;
+    uint32_t binding_count, flag_count, start_function;
+    const ta_function *functions;
+    uint32_t count;
+    uint32_t entry_source;
+    uint32_t array_visitor; /* One-based definition index for dynamic Array method calls. */
+    uint32_t promise_driver; /* One-based definition index of the promise driver, or zero. */
+    uint32_t async_generator_driver; /* One-based definition index of the async generator driver, or zero. */
+    bool wide_visitor; /* The visitor takes the wide form: its section is version 2. */
+    const uint32_t *table_functions; /* Zero denotes null; other entries are definition index + 1. */
+    uint32_t table_count;
+    uint32_t call_arity;
+    const uint16_t *coercions; /* Optional adapter definition + 1, indexed by intrinsic. */
+    uint32_t dispatch, definition_driver, own_value_driver, iterable_driver; /* One-based WASM function indices of property call entries. */
+    ta_bytes data;
+    const ta_tinyscript_source *sources;
+    uint32_t source_count;
+    bool debug;
+    bool input_memory;
+    bool export_memory;
+    bool exception_tag;
+    const ta_image_layout *layouts;
+    const uint16_t *imports;
+    uint32_t import_count;
+    ta_bytes regexps; /* tinyscript.regexp's body after its version: the count, then each program. */
+    ta_bytes namespaces; /* tinyscript.namespace's body after its version: the descriptors. */
+    ta_bytes positions; /* tinyscript.positions's body after its version: source names, then entries. */
+    const ta_tinyscript_session_variable *session_variables; /* The request's, for tinyscript.session-variables. */
+    uint32_t session_variable_count;
+    uint32_t literal_base; /* A linked image's: its literal references start here, its data at 0. */
+} ta_image;
+
+/* A compilation (compiler.c). A linked one is code compiled at run time (d-linked-images): its
+ * literal references start at literal_base, it has no literal layouts, its calls of an unknown
+ * callee take the frame imports, and it always declares the exception tag. */
+typedef struct {
+    ta_tinyscript_compiler *compiler;
+    const ta_tinyscript_compile_request *request;
+    ta_tinyscript_compile_result *result;
+    uint32_t literal_base;
+    uint32_t arity; /* The least frame width: a linked image's program's, whose calls it takes. */
+    bool linked;
+    ta_wrapped_function wrapped;
+} ta_compile_call;
+ta_tinyscript_status ta_compile_linked(const ta_compile_call *call);
+/* The library image's body (d-linked-images), in UTF-16 code units of its one parameter x: it names
+ * every member of the wider visitor, so its compilation links the visitor with each lowered body.
+ * With no room (capacity 0) it only counts the bytes into length. */
+void ta_library_source(ta_buffer *units);
+
+void *ta_allocate(ta_arena *arena, size_t count, size_t alignment);
+void *ta_spill_allocate(ta_arena *arena, size_t count, size_t alignment);
+/* The most an arena can still give: its gap, or without bound when overflow blocks take what the
+ * gap cannot (their ceiling refuses the rest). For checks only, never as room to write into. */
+static inline size_t ta_arena_room(const ta_arena *arena)
+{
+    return arena->spill ? SIZE_MAX : arena->capacity - arena->used;
+}
+/* Gives back the last bytes of an allocation that ends at end, when it was the main block's last;
+ * an allocation in an overflow block keeps them until the next collection. */
+void ta_arena_trim(ta_arena *arena, const void *end, size_t bytes);
+/* Room at the heap's end for a result of unknown length is the main gap, {data + used, capacity -
+ * used, 0}. A writer that filled it asks ta_heap_room_grow for a block of twice the room from the
+ * overflow path (d-heap-sizing) and writes again; false without overflow blocks or past the
+ * ceiling. ta_heap_room_keep keeps what was written: in the main gap its bytes join the payloads,
+ * an overflow block's are reserved already. */
+bool ta_heap_room_grow(ta_arena *arena, ta_buffer *room);
+void ta_heap_room_keep(ta_arena *arena, const ta_buffer *room);
+/* Lowers an arena's top by bytes (handles and linear memory grow down from it): from the gap, or,
+ * once a heap from the allocator has sent its payloads to overflow blocks, from the gap they left
+ * or a new main block. */
+bool ta_spill_lower_top(ta_arena *arena, size_t bytes);
+static inline bool ta_arena_lower_top(ta_arena *arena, size_t bytes)
+{
+    if (bytes > arena->capacity - arena->used) return ta_spill_lower_top(arena, bytes);
+    arena->capacity -= bytes;
+    return true;
+}
+void ta_copy(void *destination, const void *source, size_t length);
+void ta_zero(void *destination, size_t length);
+ta_bytes ta_text(const char *text);
+bool ta_has_line_break(ta_bytes bytes, size_t start, size_t end);
+bool ta_equal(ta_bytes left, ta_bytes right);
+bool ta_literal_utf16_at(ta_bytes data, uint32_t ref, ta_bytes *units);
+bool ta_image_field_name(ta_bytes units);
+void ta_write(ta_writer *writer, ta_bytes bytes);
+void ta_write_byte(ta_writer *writer, uint8_t value);
+void ta_write_unsigned(ta_writer *writer, uint32_t value);
+void ta_write_signed64(ta_writer *writer, uint64_t bits);
+void ta_write_signed(ta_writer *writer, int32_t value);
+typedef union { double number; uint64_t bits; } ta_binary64;
+static inline double ta_binary64_nan(void) { return (ta_binary64){.bits = UINT64_C(0x7ff8000000000000)}.number; }
+static inline double ta_binary64_infinity(void) { return (ta_binary64){.bits = UINT64_C(0x7ff0000000000000)}.number; }
+
+/* Negative quiet-NaN space is private to tagged lanes. Numerical NaNs are
+ * canonicalized on entry. Every non-Number carries a signed i32 payload. */
+static inline uint64_t ta_tag_prefix(uint8_t kind)
+{
+    return UINT64_C(0xfff9000000000000) | ((uint64_t)kind << 32);
+}
+
+static inline uint8_t ta_tag_kind(uint64_t bits)
+{
+    if ((bits >> 40) != UINT64_C(0xfff900)) return TA_NUMBER;
+    uint8_t kind = (uint8_t)(bits >> 32);
+    return kind == TA_ITER_RESULT ? TA_RECORD : kind;
+}
+
+void ta_write_double(ta_writer *writer, double value);
+void ta_write_text(ta_writer *writer, const char *text);
+void ta_write_decimal(ta_writer *writer, uint32_t value);
+void ta_fail(ta_compilation *compilation, ta_tinyscript_status status,
+             ta_tinyscript_diagnostic diagnostic);
+/* A source while its parse is alive: its tree, its text and index, and its facts. */
+typedef struct ta_source_tree {
+    const struct ta_syntax *syntax;
+    ta_bytes text;
+    uint32_t source;
+    ta_source_facts *facts;
+} ta_source_tree;
+
+/* A source to scan: parsed, checked and resolved into output, then read by read (NULL: none) while
+ * its tree is alive, with context. */
+typedef struct {
+    ta_compilation *compilation;
+    ta_source_facts *output;
+    uint32_t source;
+    bool (*read)(const ta_source_tree *tree, void *context);
+    void *context;
+} ta_scan_request;
+
+ta_tinyscript_compiler *ta_scanner_open(ta_arena *arena, size_t grant_size);
+bool ta_scan(ta_tinyscript_compiler *scanner, ta_scan_request request);
+bool ta_emit(const ta_image *image, ta_buffer *output, ta_arena *arena);
+
+typedef struct {
+    uint32_t classes, transitions, accepting, width;
+    bool end_only, reverse;
+} ta_regex_table;
+
+typedef struct {
+    ta_bytes pattern;
+    bool ignore_case, reverse;
+    uint32_t flags; /* The literal's flags as regexp.h's ta_regexp_flag set. */
+} ta_regex_request;
+bool ta_identifier_string(ta_bytes text, ta_buffer *units);
+bool ta_valid_utf8(ta_bytes text);
+bool ta_source_point(ta_bytes text, size_t *position, uint32_t *point);
+bool ta_identifier_point(ta_bytes text, size_t *position, uint32_t *point);
+void ta_write_utf8_point(ta_writer *out, uint32_t point);
+bool ta_equals_ascii(ta_bytes utf16, ta_bytes ascii);
+bool ta_string_decode(ta_bytes literal, ta_buffer *units);
+bool ta_template_decode(ta_bytes text, ta_buffer *units);
+/* String iteration consumes a valid surrogate pair together. A lone
+ * surrogate is itself an element, including at the end of the string. */
+static inline uint32_t ta_next_codepoint(ta_bytes units, size_t *cursor)
+{
+    uint32_t high = (uint32_t)units.data[*cursor] | ((uint32_t)units.data[*cursor + 1] << 8);
+    *cursor += 2;
+    if (high < 0xd800 || high > 0xdbff || *cursor == units.length) return high;
+    uint32_t low = (uint32_t)units.data[*cursor] | ((uint32_t)units.data[*cursor + 1] << 8);
+    if (low < 0xdc00 || low > 0xdfff) return high;
+    *cursor += 2;
+    return 0x10000 + ((high - 0xd800) << 10) + low - 0xdc00;
+}
+
+typedef enum { TA_URI_ENCODE, TA_URI_DECODE, TA_URI_ENCODE_COMPONENT, TA_URI_DECODE_COMPONENT,
+               TA_LEGACY_ESCAPE, TA_LEGACY_UNESCAPE } ta_escape_operation;
+/* If the input can be returned verbatim, output remains empty. */
+ta_tinyscript_status ta_string_uri(ta_escape_operation operation, ta_bytes input, ta_buffer *output);
+ta_tinyscript_status ta_string_legacy_escape(ta_escape_operation operation, ta_bytes input, ta_buffer *output);
+bool ta_string_utf8(ta_bytes units, ta_buffer *output);
+bool ta_compile_regex(ta_regex_request request, ta_buffer *data, ta_regex_table *table);
+
+#endif

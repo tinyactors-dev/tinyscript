@@ -1,0 +1,145 @@
+# AGENTS.md: tinyscript
+
+Tinyscript compiles strict JavaScript and erasable TypeScript to
+WebAssembly and runs it on its own freestanding C interpreter. The
+repository root's `AGENTS.md` applies too; this file adds the project's
+rules and how its plan is executed.
+
+## Where the work is
+
+- **Branch.** Tinyscript develops on `main`, as every project of this
+  repository does (d-merge-main; the `tinyscript` branch keeps its
+  history up to 2026-12-05 and takes no more commits). Land on `main`
+  with `mise run land`, small and often: the maintainer follows
+  progress in this README's Plan table.
+- **The plan is the specification's `<plan>`** in `spec/tinyscript.xml`:
+  goals, decisions, gates, corpus, and packets. `mise run plan` prints
+  where it stands, `mise run plan next` the packets that can start,
+  `mise run plan show <packet>` one packet's brief. A packet is done when
+  its checks pass; mark it `status="done" landed="<commit>"` in a commit
+  after the one that landed it, and update the README's table in the same
+  commit (`validate.xq` refuses a table that differs from the plan).
+- **The coordinator decides, and documents** (the maintainer,
+  2026-12-04: "You make the decisions, just document them"). A packet
+  that cannot meet its checks as written, two rules that conflict, or a
+  gate that looks wrong is decided by the coordinator, who records it as
+  a `<decision>` in the plan, with the alternatives and why this one won,
+  and cites it from the packets it changes. Agents report such a choice
+  to the coordinator; they do not decide it in passing. Recorded
+  decisions are not reopened without new evidence, which the new decision
+  names.
+- **Decisions use the `tinyscript-decisions` skill**
+  (`.agents/skills/tinyscript-decisions`): the project brief, the
+  maintainer's principles in their own words, the precedents, and how an
+  escalation is decided and recorded. The coordinator loads it for every
+  question an agent escalates; an agent reads it before proposing options.
+
+## Executing the plan
+
+The design section "Executing the plan" of the specification is the summary;
+these are the rules an agent follows (d-private-workspaces).
+
+- **Each agent works in a private workspace,** never in the shared
+  checkout: `mise run workspace <name>` exports origin/main beside
+  the shared checkout into `<name>/` and records the commit it came from
+  (its base) in `.workspace.json`. Edit, build and test there
+  (`mise run test --build build/<name>`); nobody else writes in it, so
+  there are no hunks to separate. `mise run workspace --refresh` moves
+  the workspace's change onto the current origin, a three-way merge per
+  file, leaving conflicts marked and listed; `mise run workspace` shows
+  its base and its specification updates. The shared checkout is moved
+  only by `mise run land`: never edit, build or commit in it.
+- **Land with `mise run land -m <subject> [-m <body>] [path...]`**
+  (`-F <file>` for the message, `--patch <file>` for a patch against the
+  base, `--san` to add the sanitizers, `--no-push` to stop after the
+  checks). It takes the workspace's change, the paths named or all of
+  it, against its base; refuses editor and merge leftovers and build
+  outputs, and files outside `tinyscript/` that are not named; applies
+  the workspace's specification updates to origin's specification and
+  regenerates the README's Plan table; runs `make test`, the transcripts,
+  `spec.valid` and the W3C suite on a clean export of the resulting tree,
+  printing one line per check; commits it on top of origin with the
+  session's attribution lines appended, and pushes. When origin has
+  moved, it applies the change again with three-way merges and checks
+  again; a conflict stops it, for a `--refresh`. A push refused as not a
+  fast-forward lands again; a network error is retried with backoff; it
+  never forces. Then it moves the shared checkout and the workspace's
+  base to the pushed commit. Land every working increment at once
+  (d-push-often): a container can be reclaimed at any time, and work only
+  in a workspace is lost with it. The coordinator's heavier checks (the
+  full test262 run, Callgrind) run after the push; what they find is fixed
+  forward.
+- **The specification changes only through `mise run spec:update
+  <file.xq>`**, an XQuery Update applied with sxml to the workspace's
+  `spec/tinyscript.xml`, validated against the schema and by
+  `validate.xq`, the README's table regenerated, and the file kept in
+  the workspace's `.spec-updates/`. Land applies those files, in order,
+  to origin's specification, so two packets' updates never conflict as
+  text; it refuses a specification edited any other way. In element
+  content a literal brace is written doubled (`{{`); `mise run spec:update
+  --help` shows an insert and a replace.
+- **The coordinator owns** `spec/tinyscript.xml`'s plan,
+  `spec/tinyscript.xsd`, `spec/validate.xq`, `README.md`, `Makefile` and
+  `mise/`. An agent whose code needs a change of the specification to
+  validate (a module's `needs`, an API or intrinsic entry, a feature's
+  text, the README's commands) makes it with `spec:update` in the same
+  landing and lists it in its report. A new decision, id block, gate or
+  packet, and any change to `validate.xq`, the schema, the `Makefile` or
+  `mise/`, is asked of the coordinator first, exactly (old → new).
+- **XML is handled only with sxml** (the maintainer, 2026-12-04): read it
+  with XPath or XQuery, change it with XQuery Update or XSLT, validate it
+  with `sxml validate`. Never Python, sed, awk or text tools on an XML
+  file, and never a parser of another language. The specification is
+  kept as sxml serializes it, so an sxml update changes only the lines it
+  touches.
+- **Numbered tables** (native-abi ids, intrinsic ids, opcodes) are
+  assigned from the plan's `<id-blocks>` (d-id-blocks): a packet takes
+  ids from its own block, and `mise run plan ids` shows each block's use
+  and next free id; an unused id stays a gap. A new block is the
+  coordinator's.
+- **CPU:** at most three building agents at once on a four-CPU machine,
+  each with at most two jobs; readers run beside them; the memory gate
+  runs alone.
+- **Verification**, cheapest first: what `mise run land` runs, on every
+  landing; the packet's own checks, rerun by the coordinator; the
+  feature's slice of test262 with `mise run t262 <path...>`, which prints
+  the new failures and the listed tests that pass against
+  `test262/expected-failures.txt` (the list only shrinks: `--update`
+  refuses to add a failure without `--allow-new`); outputs against
+  QuickJS-ng on the corpus; `mise run callgrind:compare [ref]` on every
+  change to the interpreter, the heap or built-ins, which flags a
+  workload whose instructions moved more than 0.1 % against origin (such
+  an increase is recorded with its cause, d-executor-cost, and
+  g-instructions against QuickJS-ng always holds); a fresh reviewer given
+  the diff and the spec entries it covers.
+
+## Building
+
+- `mise run build | test | spec | scxml-test | bench | callgrind`, each
+  with `--build DIR`. The tasks run the Makefile with the root's pinned
+  clang 22 and llvm-ar (`Toolchain::Target.host`), never `cc` from PATH.
+  `SXML` names the sxml binary.
+- The library is freestanding C11 under `-Wall -Wextra -Werror
+  -Wconversion -Wshadow -Wpedantic`.
+- Generated files (`build/*.inc`, the parsers) come from the
+  specification and the grammars; edit their sources, not them.
+
+## C rules
+
+- **At most three parameters** per function, public or static; group the
+  rest in a struct passed by pointer, called with designated
+  initializers. Change a function in place; no `_ex` or `_v2` beside it.
+- Public names start with `ta_tinyscript_`; internal ones with `ta_`.
+- The library calls no allocator of its own: memory comes from caller
+  buffers (`ta_tinyscript_buffer`) or from the allocator an embedder gives
+  an executor, which session heaps grow and shrink through
+  (d-session-allocator); a short buffer is a status, never a truncation.
+- Constants are enums or `static const`, never `#define`.
+- Strict mode is the default; a sloppy behaviour exists only as an
+  SCXML exception that names its W3C test.
+
+## Commits
+
+Scope `tinyscript`: `feat(tinyscript): ...`, `fix(tinyscript): ...`,
+`test(tinyscript): ...`, `docs(tinyscript): ...`; `!` for a breaking
+change to the public API, with a body that says what a caller changes.

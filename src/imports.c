@@ -1,0 +1,1097 @@
+/* Modules: source resolution, imports, the host module and module bindings. */
+#include "compiler-internal.h"
+#include "lower-tree.h"
+
+static bool ta_relative_path(ta_bytes path)
+{
+    size_t start = 0;
+    for (size_t index = 0; index <= path.length; ++index) {
+        uint8_t byte = index == path.length ? '/' : path.data[index];
+        if (byte == '/') {
+            ta_bytes part = {path.data + start, index - start};
+            if (part.length == 0 || ta_equal(part, ta_text(".")) || ta_equal(part, ta_text(".."))) return false;
+            start = index + 1;
+        } else if (byte < 32 || byte == '\\' || byte == ':') return false;
+    }
+    return true;
+}
+
+
+typedef struct { ta_bytes folder, relative; uint32_t offset; } ta_source_path;
+
+static ta_place ta_reader_place(const ta_module_reader *reader, uint32_t offset)
+{
+    return ta_tree_place(reader->compilation, reader->tree, offset);
+}
+
+static uint32_t ta_resolve_source(const ta_module_reader *reader, ta_source_path source)
+{
+    ta_compilation *compilation = reader->compilation;
+    ta_bytes folder = source.folder, relative = source.relative;
+    const ta_tinyscript_compile_request *request = compilation->request;
+    if (request->resolve == NULL || !ta_relative_path(relative) ||
+        (folder.length != 0 && !ta_relative_path((ta_bytes){folder.data, folder.length - 1}))) return UINT32_MAX;
+    uint8_t *path = NULL;
+    if (ta_reserve_sources(compilation, reader->program, compilation->source_count + 1) && folder.length <= SIZE_MAX - relative.length)
+        path = ta_allocate(&compilation->arena, folder.length + relative.length, 1);
+    if (path == NULL) {
+        ta_fail(compilation, TA_TINYSCRIPT_LIMIT,
+                (ta_tinyscript_diagnostic){"module workspace exhausted", reader->tree->source, source.offset});
+        return UINT32_MAX;
+    }
+    ta_copy(path, folder.data, folder.length);
+    ta_copy(path + folder.length, relative.data, relative.length);
+    ta_bytes name = {path, folder.length + relative.length};
+    ta_bytes text = {0};
+    ta_tinyscript_status status = request->resolve(request->resolve_context, name, &text);
+    if (status != TA_TINYSCRIPT_OK || (text.length != 0 && text.data == NULL) || text.length > UINT32_MAX) {
+        ta_fail(compilation, status == TA_TINYSCRIPT_OK ? TA_TINYSCRIPT_INVALID : status,
+                (ta_tinyscript_diagnostic){"could not resolve imported source", reader->tree->source, source.offset});
+        return UINT32_MAX;
+    }
+    uint32_t index = compilation->source_count++;
+    compilation->sources[index] = (ta_tinyscript_source){name, text};
+    return index;
+}
+
+/* These sources have unique addresses. Only their wrappers can emit the host and compiler
+ * intrinsics. A user module may freely bind the same spellings. */
+const uint8_t ta_host_source[] =
+    "export function request(method:unknown,args:unknown):unknown{return exchange(method,args);}";
+const uint8_t ta_compiler_source[] =
+    "export function compile(parameters:unknown,body:unknown):unknown{return compileSource(parameters,body);}";
+
+/* The source a module specifier (a string node) names: a builtin, a source already read, or one
+ * the request resolves; UINT32_MAX for none. */
+static uint32_t ta_import_source(const ta_module_reader *reader, const ta_syntax_node *specifier)
+{
+    ta_bytes path = ta_node_text(reader->tree, specifier);
+    if (ta_node_symbol(specifier) != TA_GRAMMAR_string || path.length < 2) return UINT32_MAX;
+    static const struct { const char *specifier, *name; const uint8_t *text; size_t length; } builtins[] = {
+        {"tinyscript:host", "tinyscript:host.ts", ta_host_source, sizeof ta_host_source - 1},
+        {"tinyscript:compiler", "tinyscript:compiler.ts", ta_compiler_source, sizeof ta_compiler_source - 1},
+    };
+    ta_compilation *compilation = reader->compilation;
+    for (unsigned k = 0; k < sizeof builtins / sizeof builtins[0]; ++k) {
+        if (!ta_equal((ta_bytes){path.data + 1, path.length - 2}, ta_text(builtins[k].specifier))) continue;
+        for (uint32_t i = 0; i < compilation->source_count; ++i)
+            if (compilation->sources[i].text.data == builtins[k].text) return i;
+        if (!ta_reserve_sources(compilation, reader->program, compilation->source_count + 1)) return UINT32_MAX;
+        uint32_t source = compilation->source_count++;
+        compilation->sources[source] = (ta_tinyscript_source){ta_text(builtins[k].name), {builtins[k].text, builtins[k].length}};
+        return source;
+    }
+    if (path.length < 5 || path.data[1] != '.' || path.data[2] != '/') return UINT32_MAX;
+    ta_bytes relative = {path.data + 3, path.length - 4};
+    ta_bytes caller = compilation->sources[reader->tree->source].name;
+    size_t parent = caller.length;
+    while (parent != 0 && caller.data[parent - 1] != '/')
+        --parent;
+    for (uint32_t index = 0; index < compilation->source_count; ++index) {
+        ta_bytes name = compilation->sources[index].name;
+        if (name.length >= parent && ta_equal((ta_bytes){name.data, parent}, (ta_bytes){caller.data, parent}) &&
+            ta_equal((ta_bytes){name.data + parent, name.length - parent}, relative)) return index;
+    }
+    return ta_resolve_source(reader, (ta_source_path){{caller.data, parent}, relative, ta_node_start(specifier)});
+}
+
+void ta_include_module(ta_program *program, uint32_t source)
+{
+    if (!program->wanted[source]) {
+        program->wanted[source] = true;
+        program->modules[program->module_count++] = source;
+    }
+}
+
+/* An export or import name (an import_name node): an IdentifierName, reserved words included,
+ * or a string literal without escapes. */
+static bool ta_export_name(const ta_module_reader *reader, const ta_syntax_node *node, ta_bytes *name)
+{
+    ta_syntax_node inner = *node;
+    ta_place place = ta_reader_place(reader, ta_node_start(node));
+    if (!ta_node_first(&inner)) return ta_error(&place, "expected an export name");
+    ta_bytes text = ta_node_text(reader->tree, &inner);
+    if (ta_node_symbol(&inner) == TA_GRAMMAR_string && text.length >= 2) {
+        text = (ta_bytes){text.data + 1, text.length - 2};
+        for (size_t i = 0; i < text.length; ++i)
+            if (text.data[i] == '\\' || text.data[i] == '"') return ta_error(&place, "unsupported escaped module export name");
+    } else if (!text.length) return ta_error(&place, "expected an export name");
+    *name = text;
+    return true;
+}
+
+/* A contextual keyword (from, as) is written without escapes. */
+static bool ta_plain_keywords(const ta_module_reader *reader, const ta_syntax_node *node)
+{
+    ta_syntax_node child = *node;
+    for (bool more = ta_node_first(&child); more; more = ta_node_next(&child)) {
+        ta_grammar_symbol symbol = ta_node_symbol(&child);
+        ta_bytes text = ta_node_text(reader->tree, &child);
+        if ((symbol == TA_GRAMMAR_kw_from && !ta_equal(text, ta_text("from"))) ||
+            (symbol == TA_GRAMMAR_kw_as && !ta_equal(text, ta_text("as")))) {
+            ta_place place = ta_reader_place(reader, ta_node_start(&child));
+            return ta_early_error(&place, "escaped contextual keyword");
+        }
+    }
+    return true;
+}
+
+/* The next code point of an attribute key's text, its escapes decoded. */
+static uint32_t ta_key_code_point(ta_bytes text, size_t *at)
+{
+    uint8_t byte = text.data[(*at)++];
+    if (byte != '\\' || *at >= text.length) return byte;
+    uint8_t escape = text.data[(*at)++];
+    if (escape != 'u') return escape;
+    bool braced = *at < text.length && text.data[*at] == '{';
+    if (braced) ++*at;
+    uint32_t value = 0;
+    for (unsigned digits = 0; *at < text.length && (braced || digits < 4); ++digits) {
+        uint8_t digit = text.data[*at];
+        if (braced && digit == '}') { ++*at; break; }
+        uint32_t nibble = digit <= '9' ? (uint32_t)(digit - '0') : (uint32_t)((digit | 0x20) - 'a' + 10);
+        value = value * 16 + nibble;
+        ++*at;
+    }
+    /* Past ASCII an escape never equals a raw UTF-8 byte. */
+    return value < 0x80 ? value : value | UINT32_C(0x80000000);
+}
+
+/* Two attribute keys name one key when their values agree, whether written
+ * as identifiers or strings, escaped or not. Non-ASCII text compares by its
+ * bytes and an escape past ASCII by its value, so the two never meet. */
+static bool ta_same_key(ta_bytes left, ta_bytes right)
+{
+    size_t i = 0, j = 0;
+    while (i < left.length && j < right.length) {
+        if (ta_key_code_point(left, &i) != ta_key_code_point(right, &j)) return false;
+    }
+    return i == left.length && j == right.length;
+}
+
+/* An attribute's key (a pair's): its text, a string's without its quotes; false for another key. */
+static bool ta_key_text(const ta_module_reader *reader, const ta_syntax_node *pair, ta_bytes *text)
+{
+    ta_syntax_node key = *pair;
+    if (!ta_node_field(&key, TA_GRAMMAR_FIELD_key) || !ta_node_first(&key)) return false;
+    ta_grammar_symbol symbol = ta_node_symbol(&key);
+    *text = ta_node_text(reader->tree, &key);
+    if (symbol == TA_GRAMMAR_string && text->length >= 2) *text = (ta_bytes){text->data + 1, text->length - 2};
+    else if (symbol != TA_GRAMMAR_identifier_name && symbol != TA_GRAMMAR_identifier) return false;
+    return true;
+}
+
+/* Import attributes, with { type: "json" }, are checked and skipped: each
+ * key once (ECMA-262 16.2.2.1, WithClause). */
+static bool ta_attributes(const ta_module_reader *reader, const ta_syntax_node *attributes)
+{
+    ta_syntax_node pair = *attributes;
+    for (bool more = ta_node_first(&pair); more; more = ta_node_next(&pair)) {
+        if (ta_node_symbol(&pair) != TA_GRAMMAR_pair) continue;
+        ta_place place = ta_reader_place(reader, ta_node_start(&pair));
+        ta_bytes key;
+        if (!ta_key_text(reader, &pair, &key)) return ta_error(&place, "expected an attribute key");
+        ta_syntax_node earlier = *attributes;
+        for (bool before = ta_node_first(&earlier); before && ta_node_start(&earlier) < ta_node_start(&pair);
+             before = ta_node_next(&earlier)) {
+            ta_bytes other;
+            if (ta_node_symbol(&earlier) == TA_GRAMMAR_pair && ta_key_text(reader, &earlier, &other) && ta_same_key(other, key))
+                return ta_early_error(&place, "duplicate import attribute key");
+        }
+        ta_syntax_node value = pair;
+        if (!ta_node_field(&value, TA_GRAMMAR_FIELD_value) || ta_node_symbol(&value) != TA_GRAMMAR_string) {
+            place.offset = ta_node_start(&value);
+            return ta_error(&place, "an import attribute value is a string");
+        }
+    }
+    return true;
+}
+
+static bool ta_add_dependency(const ta_module_reader *reader, uint32_t source)
+{
+    ta_program *program = reader->program;
+    ta_include_module(program, source);
+    ta_module_plan *plan = &program->plans[reader->tree->source];
+    ta_dependency *edge = ta_allocate(program->scratch, sizeof *edge, _Alignof(ta_dependency));
+    ta_place place = ta_reader_place(reader, reader->offset);
+    if (!edge) return ta_error(&place, "module dependencies exceed workspace");
+    *edge = (ta_dependency){.source = source};
+    if (plan->last_dependency) plan->last_dependency->next = edge;
+    else plan->dependency = edge;
+    plan->last_dependency = edge;
+    return true;
+}
+
+/* The generated module whose binding "namespace" is the namespace object of
+ * source: made the first time a namespace is asked for, its text written
+ * once every module is read (ta_namespace_text). */
+static uint32_t ta_namespace_module(const ta_module_reader *reader, uint32_t source)
+{
+    ta_program *program = reader->program;
+    if (program->namespace_module[source]) return program->namespace_module[source] - 1;
+    ta_compilation *compilation = reader->compilation;
+    ta_bytes name = compilation->sources[source].name;
+    static const char suffix[] = "#namespace";
+    uint8_t *text = ta_reserve_sources(compilation, program, compilation->source_count + 1) ?
+        ta_allocate(&compilation->arena, name.length + sizeof suffix - 1, 1) : NULL;
+    if (!text) {
+        ta_place place = ta_reader_place(reader, reader->offset);
+        ta_error(&place, "too many modules");
+        return UINT32_MAX;
+    }
+    ta_copy(text, name.data, name.length);
+    ta_copy(text + name.length, suffix, sizeof suffix - 1);
+    uint32_t module = compilation->source_count++;
+    compilation->sources[module] = (ta_tinyscript_source){{text, name.length + sizeof suffix - 1}, {0}};
+    program->namespace_module[source] = module + 1;
+    program->namespace_target[module] = source + 1;
+    return module;
+}
+
+static ta_bytes ta_namespace_binding(void)
+{
+    return ta_text("namespace");
+}
+
+/* A name a declaration binds (an identifier node): a BindingIdentifier of strict code. */
+static bool ta_binding_name(const ta_module_reader *reader, const ta_syntax_node *node, ta_bytes *name)
+{
+    ta_place place = ta_reader_place(reader, ta_node_start(node));
+    ta_grammar_symbol symbol = ta_node_symbol(node);
+    ta_bytes text = ta_node_text(reader->tree, node);
+    if ((symbol != TA_GRAMMAR_identifier && symbol != TA_GRAMMAR_identifier_name) || !text.length)
+        return ta_error(&place, "expected identifier");
+    if (ta_reserved_binding(text)) return ta_early_error(&place, "reserved word in binding");
+    *name = text;
+    return true;
+}
+
+/* An imported binding is a strict-mode BindingIdentifier: never eval or
+ * arguments. */
+static bool ta_import_binding(const ta_module_reader *reader, const ta_syntax_node *node, ta_bytes *name)
+{
+    ta_bytes text = ta_node_text(reader->tree, node);
+    if (ta_equal(text, ta_text("eval")) || ta_equal(text, ta_text("arguments"))) {
+        ta_place place = ta_reader_place(reader, ta_node_start(node));
+        return ta_early_error(&place, "eval and arguments cannot be imported bindings");
+    }
+    return ta_binding_name(reader, node, name);
+}
+
+static ta_import *ta_new_import(const ta_module_reader *reader, uint32_t offset)
+{
+    ta_program *program = reader->program;
+    if (!ta_reserve_imports(program, program->import_count + 1)) {
+        ta_place place = ta_reader_place(reader, offset);
+        ta_error(&place, "imports exceed compilation workspace");
+        return NULL;
+    }
+    ta_import *item = &program->imports[program->import_count++];
+    *item = (ta_import){.source = reader->tree->source};
+    return item;
+}
+
+/* The binding node of a namespace import (* as name) or a default import: its last identifier. */
+static bool ta_last_identifier(const ta_syntax_node *node, ta_syntax_node *name)
+{
+    ta_syntax_node child = *node;
+    bool found = false;
+    for (bool more = ta_node_first(&child); more; more = ta_node_next(&child)) {
+        ta_grammar_symbol symbol = ta_node_symbol(&child);
+        if (symbol == TA_GRAMMAR_identifier || symbol == TA_GRAMMAR_identifier_name) {
+            *name = child;
+            found = true;
+        }
+    }
+    return found;
+}
+
+/* A named import, { [type] name [as alias] }: added unless it is a type's. */
+static bool ta_named_import(const ta_module_reader *reader, const ta_syntax_node *specifier)
+{
+    ta_syntax_node child = *specifier, name = *specifier, alias = *specifier;
+    bool type = ta_node_first(&child) && ta_node_symbol(&child) == TA_GRAMMAR_kw_type;
+    ta_place place = ta_reader_place(reader, ta_node_start(specifier));
+    if (!ta_node_field(&name, TA_GRAMMAR_FIELD_name)) return ta_error(&place, "unexpected token in supported syntax");
+    ta_import item = {.source = reader->tree->source};
+    if (!ta_export_name(reader, &name, &item.original)) return false;
+    if (ta_node_field(&alias, TA_GRAMMAR_FIELD_alias)) {
+        if (!ta_import_binding(reader, &alias, &item.name)) return false;
+    } else {
+        ta_syntax_node inner = name;
+        if (!ta_node_first(&inner) || !ta_import_binding(reader, &inner, &item.name)) return false;
+    }
+    if (type) return true;
+    ta_import *added = ta_new_import(reader, ta_node_start(specifier));
+    if (!added) return false;
+    *added = item;
+    return true;
+}
+
+bool ta_imports(const ta_module_reader *reader, const ta_syntax_node *statement)
+{
+    ta_program *program = reader->program;
+    uint32_t start = program->import_count;
+    bool type_only = false, bindings = false, has_source = false, has_attributes = false;
+    uint32_t namespace_import = UINT32_MAX;
+    ta_syntax_node child = *statement, specifier = *statement, attributes = *statement;
+    if (!ta_plain_keywords(reader, statement)) return false;
+    for (bool more = ta_node_first(&child); more; more = ta_node_next(&child)) {
+        ta_grammar_symbol symbol = ta_node_symbol(&child);
+        if (symbol == TA_GRAMMAR_kw_type) type_only = true;
+        else if (symbol == TA_GRAMMAR_import_attributes) {
+            attributes = child;
+            has_attributes = true;
+        } else if (symbol == TA_GRAMMAR_import_clause) {
+            ta_syntax_node part = child;
+            for (bool parts = ta_node_first(&part); parts; parts = ta_node_next(&part)) {
+                ta_grammar_symbol kind = ta_node_symbol(&part);
+                if (!ta_plain_keywords(reader, &part)) return false;
+                /* The default's name is an identifier of the clause (JavaScript) or its own node. */
+                if (kind == TA_GRAMMAR_identifier || kind == TA_GRAMMAR_import_default_name || kind == TA_GRAMMAR_namespace_import) {
+                    ta_syntax_node name = part;
+                    ta_place place = ta_reader_place(reader, ta_node_start(&part));
+                    if (kind != TA_GRAMMAR_identifier && !ta_last_identifier(&part, &name)) return ta_error(&place, "expected identifier");
+                    ta_import *item = ta_new_import(reader, ta_node_start(&part));
+                    if (!item) return false;
+                    item->original = kind == TA_GRAMMAR_namespace_import ? ta_namespace_binding() : ta_text("default");
+                    if (!ta_import_binding(reader, &name, &item->name)) return false;
+                    if (kind == TA_GRAMMAR_namespace_import) namespace_import = program->import_count - 1;
+                    bindings = true;
+                } else if (kind == TA_GRAMMAR_named_imports) {
+                    ta_syntax_node named = part;
+                    for (bool names = ta_node_first(&named); names; names = ta_node_next(&named)) {
+                        if (ta_node_symbol(&named) != TA_GRAMMAR_import_specifier) continue;
+                        if (!ta_plain_keywords(reader, &named) || !ta_named_import(reader, &named)) return false;
+                        bindings = true;
+                    }
+                }
+            }
+        }
+    }
+    has_source = ta_node_field(&specifier, TA_GRAMMAR_FIELD_source);
+    ta_place place = ta_reader_place(reader, ta_node_start(statement));
+    if (!has_source) return ta_error(&place, "expected a module specifier");
+    if (has_attributes && !ta_attributes(reader, &attributes)) return false;
+    /* An import of types only is erased with its module, as TypeScript
+     * erases it: import type, and braces whose every specifier is a type. */
+    if (type_only || (bindings && program->import_count == start)) {
+        program->import_count = start;
+        return true;
+    }
+    uint32_t source = ta_import_source(reader, &specifier);
+    place.offset = ta_node_start(&specifier);
+    if (source == UINT32_MAX) return ta_error(&place, "import must name a supplied relative JS or TS file");
+    if (!ta_add_dependency(reader, source)) return false;
+    uint32_t namespace = source;
+    if (namespace_import != UINT32_MAX) {
+        namespace = ta_namespace_module(reader, source);
+        if (namespace == UINT32_MAX || !ta_add_dependency(reader, namespace)) return false;
+    }
+    for (uint32_t index = start; index < program->import_count; ++index)
+        program->imports[index].target = index == namespace_import ? namespace : source;
+    return true;
+}
+
+bool ta_add_export(const ta_module_reader *reader, ta_export_entry entry)
+{
+    ta_program *program = reader->program;
+    ta_export_entry *copy = ta_allocate(program->scratch, sizeof *copy, _Alignof(ta_export_entry));
+    if (!copy) {
+        ta_place place = ta_reader_place(reader, reader->offset);
+        return ta_error(&place, "module exports exceed workspace");
+    }
+    *copy = entry;
+    copy->next = NULL;
+    copy->source = reader->tree->source;
+    if (program->last_export) program->last_export->next = copy;
+    else program->exports = copy;
+    program->last_export = copy;
+    return true;
+}
+
+/* The name a TypeScript declaration after export declares as a type:
+ * export interface N, export type N = ..., export declare ... N, and an overload's. */
+bool ta_exported_type(const ta_module_reader *reader, const ta_syntax_node *declaration)
+{
+    ta_grammar_symbol symbol = ta_node_symbol(declaration);
+    ta_bytes name = {0};
+    if (symbol == TA_GRAMMAR_interface_declaration || symbol == TA_GRAMMAR_type_alias_declaration) {
+        ta_syntax_node field = *declaration;
+        if (ta_node_field(&field, TA_GRAMMAR_FIELD_name)) name = ta_node_text(reader->tree, &field);
+    } else {
+        /* declare [abstract] const|let|var|function|class|enum|namespace|module N, function N(...) */
+        ta_bytes head = ta_node_text(reader->tree, declaration);
+        size_t at = 0, words = 0;
+        while (at < head.length && words < 4) {
+            while (at < head.length && (head.data[at] == ' ' || head.data[at] == '\t' ||
+                                        head.data[at] == '\n' || head.data[at] == '\r')) ++at;
+            size_t begin = at;
+            while (at < head.length) {
+                uint8_t byte = head.data[at];
+                if (!((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') ||
+                      byte == '_' || byte == '$' || byte >= 0x80)) break;
+                ++at;
+            }
+            if (at == begin) break;
+            name = (ta_bytes){head.data + begin, at - begin};
+            ++words;
+            if (!ta_equal(name, ta_text("declare")) && !ta_equal(name, ta_text("abstract")) &&
+                !ta_equal(name, ta_text("const")) && !ta_equal(name, ta_text("let")) && !ta_equal(name, ta_text("var")) &&
+                !ta_equal(name, ta_text("function")) && !ta_equal(name, ta_text("class")) && !ta_equal(name, ta_text("enum")) &&
+                !ta_equal(name, ta_text("namespace")) && !ta_equal(name, ta_text("module"))) break;
+            name = (ta_bytes){0};
+        }
+    }
+    if (!name.length) return true;
+    return ta_add_export(reader, (ta_export_entry){.target = UINT32_MAX, .name = name, .local = name, .type = true});
+}
+
+/* An export statement that declares nothing: export {...} [from], export *
+ * [as N] from, and their type-only forms, which are erased. Sets handled. */
+bool ta_exports(const ta_module_reader *reader, const ta_syntax_node *statement, bool *handled)
+{
+    *handled = false;
+    bool type_only = false, star = false, namespace_export = false, from = false, has_clause = false, has_attributes = false;
+    ta_bytes namespace_name = {0};
+    ta_syntax_node child = *statement, clause = *statement, specifier = *statement, attributes = *statement;
+    for (bool more = ta_node_first(&child); more; more = ta_node_next(&child)) {
+        ta_grammar_symbol symbol = ta_node_symbol(&child);
+        if (symbol == TA_GRAMMAR_kw_type) type_only = true;
+        else if (symbol == TA_GRAMMAR_kw_from) from = true;
+        else if (symbol == TA_GRAMMAR_kw_as) namespace_export = true;
+        else if (symbol == TA_GRAMMAR_import_attributes) {
+            attributes = child;
+            has_attributes = true;
+        } else if (symbol == TA_GRAMMAR_export_clause) {
+            clause = child;
+            has_clause = true;
+        } else if (symbol == TA_GRAMMAR_import_name && namespace_export) {
+            if (!ta_export_name(reader, &child, &namespace_name)) return false;
+        } else if (ta_equal(ta_node_text(reader->tree, &child), ta_text("*"))) star = true;
+    }
+    if (!has_clause && !star) return true;
+    *handled = true;
+    if (!ta_plain_keywords(reader, statement)) return false;
+    ta_export_entry entries[TA_MAX_LOCALS];
+    ta_syntax_node locals[TA_MAX_LOCALS];
+    uint32_t count = 0;
+    if (has_clause) {
+        ta_syntax_node item = clause;
+        for (bool more = ta_node_first(&item); more; more = ta_node_next(&item)) {
+            if (ta_node_symbol(&item) != TA_GRAMMAR_export_specifier) continue;
+            ta_place place = ta_reader_place(reader, ta_node_start(&item));
+            if (!ta_plain_keywords(reader, &item)) return false;
+            if (count == TA_MAX_LOCALS) return ta_error(&place, "too many names in one export");
+            ta_syntax_node first = item, name = item, alias = item;
+            bool type = ta_node_first(&first) && ta_node_symbol(&first) == TA_GRAMMAR_kw_type;
+            ta_export_entry entry = {.target = UINT32_MAX, .type = type || type_only};
+            if (!ta_node_field(&name, TA_GRAMMAR_FIELD_name)) return ta_error(&place, "unexpected token in supported syntax");
+            if (!ta_export_name(reader, &name, &entry.local)) return false;
+            entry.name = entry.local;
+            if (ta_node_field(&alias, TA_GRAMMAR_FIELD_alias) && !ta_export_name(reader, &alias, &entry.name)) return false;
+            locals[count] = name;
+            entries[count++] = entry;
+        }
+    }
+    uint32_t source = UINT32_MAX;
+    ta_place place = ta_reader_place(reader, ta_node_start(statement));
+    if (from) {
+        if (!ta_node_field(&specifier, TA_GRAMMAR_FIELD_source)) return ta_error(&place, "expected a module specifier");
+        if (!type_only) {
+            source = ta_import_source(reader, &specifier);
+            place.offset = ta_node_start(&specifier);
+            if (source == UINT32_MAX) return ta_error(&place, "export must name a supplied relative JS or TS file");
+            if (!ta_add_dependency(reader, source)) return false;
+        }
+        if (has_attributes && !ta_attributes(reader, &attributes)) return false;
+    } else if (star) return ta_early_error(&place, "export * requires from");
+    if (type_only && star) return true;
+    if (namespace_export) {
+        uint32_t module = ta_namespace_module(reader, source);
+        if (module == UINT32_MAX || !ta_add_dependency(reader, module) ||
+            !ta_add_export(reader, (ta_export_entry){.target = module, .name = namespace_name,
+                                                     .local = ta_namespace_binding()})) return false;
+    } else if (star) {
+        if (!ta_add_export(reader, (ta_export_entry){.target = source})) return false;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        entries[i].target = source;
+        if (source == UINT32_MAX && !entries[i].type) {
+            ta_syntax_node inner = locals[i];
+            ta_bytes local;
+            if (!ta_node_first(&inner) || !ta_binding_name(reader, &inner, &local)) return false;
+        }
+        if (!ta_add_export(reader, entries[i])) return false;
+    }
+    return true;
+}
+
+uint32_t ta_find_function(const ta_program *program, uint32_t source, ta_bytes name)
+{
+    for (uint32_t index = 0; index < program->function_count; ++index)
+        if (!program->functions[index].script && program->functions[index].source == source && ta_equal(program->functions[index].name, name))
+            return index;
+    return UINT32_MAX;
+}
+
+const ta_module_binding *ta_own_binding(const ta_program *p, uint32_t source, ta_bytes name)
+{
+    for (const ta_module_binding *b = p->bindings; b; b = b->next)
+        if (b->source == source && ta_equal(b->name, name)) return b;
+    return NULL;
+}
+
+bool ta_add_module_step(const ta_module_reader *reader, ta_module_step step)
+{
+    ta_program *p = reader->program;
+    ta_module_plan *plan = &p->plans[reader->tree->source];
+    ta_module_step *added = ta_allocate(p->scratch, sizeof *added, _Alignof(ta_module_step));
+    if (!added) {
+        ta_place place = ta_reader_place(reader, step.begin);
+        return ta_error(&place, "module initialization exceeds workspace");
+    }
+    *added = step;
+    if (plan->last) plan->last->next = added;
+    else plan->first = added;
+    plan->last = added;
+    return true;
+}
+
+void ta_append_binding(ta_program *p, ta_module_binding *b)
+{
+    if (p->last_binding) p->last_binding->next = b;
+    else p->bindings = b;
+    p->last_binding = b;
+}
+
+/* The source's resolved tables, made at its scan. */
+static const ta_resolved_source *ta_reader_resolved(const ta_module_reader *reader)
+{
+    return &reader->tree->facts->tree_facts->resolved;
+}
+
+/* A new binding of the module, of kind, for a name its declaration binds at offset; the module's
+ * earlier one when a var repeats a var (*repeated); NULL refuses. */
+typedef struct { const ta_module_binding *kind; ta_bytes name; uint32_t offset; } ta_module_name_request;
+
+static ta_module_binding *ta_new_module_binding(const ta_module_reader *reader, const ta_module_name_request *request,
+                                                const ta_module_binding **repeated)
+{
+    ta_program *p = reader->program;
+    ta_place place = ta_reader_place(reader, request->offset);
+    uint32_t source = reader->tree->source;
+    *repeated = NULL;
+    if (ta_equal(request->name, ta_text("eval")) || ta_equal(request->name, ta_text("arguments"))) {
+        ta_early_error(&place, "eval and arguments cannot be bound in strict code");
+        return NULL;
+    }
+    /* A var may repeat a var, including one a nested statement hoisted: the step assigns the one
+     * binding. */
+    const ta_module_binding *previous = ta_own_binding(p, source, request->name);
+    if (previous && request->kind->hoisted && previous->hoisted) *repeated = previous;
+    else if (previous || ta_find_function(p, source, request->name) != UINT32_MAX) {
+        ta_early_error(&place, "duplicate module binding");
+        return NULL;
+    }
+    ta_module_binding *b = ta_allocate(p->scratch, sizeof *b, _Alignof(ta_module_binding));
+    if (!b) {
+        ta_error(&place, "module bindings exceed workspace");
+        return NULL;
+    }
+    *b = *request->kind;
+    b->name = request->name;
+    b->source = source;
+    b->index = *repeated ? (*repeated)->index : p->binding_count;
+    return b;
+}
+
+/* A module declarator whose target is a pattern: a binding per name it declares (the resolve
+ * pass's, in the module's scope), and one step that evaluates the initializer and binds them. */
+static bool ta_module_pattern(const ta_module_reader *reader, const ta_syntax_node *declarator, const ta_module_binding *kind)
+{
+    ta_program *p = reader->program;
+    const ta_resolved_source *resolved = ta_reader_resolved(reader);
+    uint32_t begin = ta_node_start(declarator), end = ta_node_end(declarator);
+    for (uint32_t i = 0; i < resolved->binding_count; ++i) {
+        const ta_resolved_binding *name = &resolved->bindings[i];
+        if (name->start < begin || name->start >= end || name->scope != 0 ||
+            (name->kind != TA_BIND_VAR && name->kind != TA_BIND_LET && name->kind != TA_BIND_CONST)) continue;
+        const ta_module_binding *repeated;
+        ta_module_binding *b = ta_new_module_binding(reader, &(ta_module_name_request){kind, name->name, name->start}, &repeated);
+        if (!b) return false;
+        if (repeated) continue;
+        ++p->binding_count;
+        b->type = TA_DYNAMIC;
+        b->bits = ta_tag_prefix(TA_VOID);
+        ta_append_binding(p, b);
+    }
+    ta_syntax_node value = *declarator;
+    if (!ta_node_field(&value, TA_GRAMMAR_FIELD_value)) {
+        ta_place place = ta_reader_place(reader, end);
+        return ta_error(&place, "unexpected token in supported syntax");
+    }
+    p->evaluate_modules = true;
+    if (!ta_add_module_step(reader, (ta_module_step){.begin = begin, .end = end})) return false;
+    p->plans[reader->tree->source].last->pattern = true;
+    return true;
+}
+
+/* A one-node initializer's constant: a number (not a bigint), a negated one, a string, null, true
+ * or false; TA_DYNAMIC for anything else. */
+typedef struct {
+    ta_module_binding *binding; /* Its literal and bits are written. */
+    uint8_t kind; /* Out: the constant's type. */
+} ta_module_constant_result;
+
+static bool ta_module_constant(const ta_module_reader *reader, const ta_syntax_node *value, ta_module_constant_result *result)
+{
+    ta_module_binding *b = result->binding;
+    uint8_t *kind = &result->kind;
+    ta_grammar_symbol symbol = ta_node_symbol(value);
+    ta_syntax_node number = *value;
+    bool negative = false;
+    if (symbol == TA_GRAMMAR_prefixed_unary_expression) {
+        ta_syntax_node operator = *value;
+        negative = ta_node_field(&operator, TA_GRAMMAR_FIELD_operator) && ta_node_symbol(&operator) == TA_GRAMMAR_unary_minus &&
+            ta_node_field(&number, TA_GRAMMAR_FIELD_argument) && ta_node_symbol(&number) == TA_GRAMMAR_number;
+    }
+    ta_bytes text = ta_node_text(reader->tree, &number);
+    b->literal = (ta_literal){text, TA_WORD};
+    *kind = TA_DYNAMIC;
+    if ((negative || symbol == TA_GRAMMAR_number) && !(text.length > 1 && text.data[text.length - 1] == 'n')) {
+        double n;
+        b->literal.kind = TA_LITERAL_NUMBER;
+        if (!ta_parse_number(text, TA_NUMBER_SOURCE, &n)) {
+            ta_place place = ta_reader_place(reader, ta_node_start(&number));
+            return ta_error(&place, "invalid module number");
+        }
+        b->bits = (ta_binary64){.number = negative ? -n : n}.bits;
+        *kind = TA_NUMBER;
+    } else if (symbol == TA_GRAMMAR_string) {
+        b->literal.kind = TA_LITERAL_STRING;
+        *kind = TA_STRING;
+    } else if (symbol == TA_GRAMMAR_kw_null) *kind = TA_NULL;
+    else if (symbol == TA_GRAMMAR_kw_true || symbol == TA_GRAMMAR_kw_false) {
+        *kind = TA_BOOLEAN;
+        b->bits = symbol == TA_GRAMMAR_kw_true;
+    } else if (symbol == TA_GRAMMAR_number) b->literal.kind = TA_LITERAL_NUMBER;
+    return true;
+}
+
+/* One declarator of a module's declaration: its binding and the step that initializes it. */
+static bool ta_module_declarator(const ta_module_reader *reader, const ta_syntax_node *declarator, ta_declaration_flags flags)
+{
+    ta_program *p = reader->program;
+    bool writable = flags.writable, hoisted = flags.hoisted;
+    ta_module_binding kind = {.writable = writable, .exported = flags.exported, .hoisted = hoisted};
+    ta_syntax_node target = *declarator, name = *declarator;
+    ta_place place = ta_reader_place(reader, ta_node_start(declarator));
+    if (!ta_node_field(&target, TA_GRAMMAR_FIELD_name) || !ta_node_first(&target))
+        return ta_error(&place, "unexpected token in supported syntax");
+    if (ta_node_symbol(&target) != TA_GRAMMAR_identifier) return ta_module_pattern(reader, declarator, &kind);
+    name = target;
+    ta_bytes text;
+    if (!ta_binding_name(reader, &name, &text)) return false;
+    const ta_module_binding *repeated;
+    ta_module_binding *b = ta_new_module_binding(reader, &(ta_module_name_request){&kind, text, ta_node_start(&name)}, &repeated);
+    if (!b) return false;
+    uint8_t annotation = 0;
+    ta_syntax_node type = *declarator;
+    if (ta_node_field(&type, TA_GRAMMAR_FIELD_type))
+        annotation = ta_annotation(reader->compilation, &(ta_annotation_request){reader->tree, &type, NULL});
+    uint8_t value_kind = TA_VOID;
+    ta_syntax_node value = *declarator;
+    if (ta_node_field(&value, TA_GRAMMAR_FIELD_value)) {
+        b->begin = ta_node_start(&value);
+        b->end = ta_node_end(&value);
+        ta_module_constant_result constant = {b, TA_DYNAMIC};
+        if (!ta_module_constant(reader, &value, &constant)) return false;
+        value_kind = constant.kind;
+        if (value_kind == TA_DYNAMIC) p->evaluate_modules = true;
+    } else if (!writable) return ta_error(&place, "const requires a module initializer");
+    if (annotation && annotation != TA_DYNAMIC && value_kind != TA_DYNAMIC && annotation != value_kind)
+        return ta_error(&place, "module initializer type mismatch");
+    b->type = annotation ? annotation : (writable || value_kind == TA_VOID ? TA_DYNAMIC : value_kind);
+    if (b->type == TA_VOID) b->type = TA_DYNAMIC;
+    if (b->type == TA_DYNAMIC && value_kind != TA_NUMBER) b->bits |= ta_tag_prefix(value_kind);
+    if (repeated) {
+        b->type = TA_DYNAMIC;
+        p->evaluate_modules = true;
+        return !b->end || ta_add_module_step(reader, (ta_module_step){.binding = b, .begin = b->begin, .end = b->end});
+    }
+    ta_append_binding(p, b);
+    ++p->binding_count;
+    return (hoisted && !b->end) || ta_add_module_step(reader, (ta_module_step){.binding = b, .begin = b->begin, .end = b->end});
+}
+
+bool ta_module_declaration(const ta_module_reader *reader, const ta_syntax_node *declaration, ta_declaration_flags flags)
+{
+    ta_syntax_node child = *declaration;
+    for (bool more = ta_node_first(&child); more; more = ta_node_next(&child))
+        if (ta_node_symbol(&child) == TA_GRAMMAR_variable_declarator && !ta_module_declarator(reader, &child, flags)) return false;
+    return true;
+}
+
+static bool ta_class_symbol(ta_grammar_symbol symbol)
+{
+    return symbol == TA_GRAMMAR_class_declaration || symbol == TA_GRAMMAR_class_expression;
+}
+
+/* A var inside a top-level statement belongs to the module's scope, as
+ * one in a function body belongs to the function. Nested functions and
+ * classes keep their own. The statement's step assigns it when it runs.
+ * A private name outside every class body is an early error (AllPrivateNamesValid,
+ * 16.1.1 and 16.2.1.1). */
+bool ta_hoist_module_vars(const ta_module_reader *reader, const ta_syntax_node *statement)
+{
+    ta_program *p = reader->program;
+    ta_node_walk walk;
+    ta_walk_begin(&walk, statement);
+    for (bool skip = false; ta_walk_next(&walk, skip);) {
+        ta_grammar_symbol symbol = ta_node_symbol(&walk.node);
+        skip = ta_class_symbol(symbol);
+        if (symbol == TA_GRAMMAR_private_property_identifier) {
+            ta_place place = ta_reader_place(reader, ta_node_start(&walk.node));
+            return ta_early_error(&place, "private name outside a class body");
+        }
+    }
+    const ta_resolved_source *resolved = ta_reader_resolved(reader);
+    uint32_t begin = ta_node_start(statement), end = ta_node_end(statement);
+    ta_module_binding kind = {.writable = true, .hoisted = true};
+    for (uint32_t i = 0; i < resolved->binding_count; ++i) {
+        const ta_resolved_binding *name = &resolved->bindings[i];
+        if (name->start < begin || name->start >= end || name->scope != 0 || name->kind != TA_BIND_VAR) continue;
+        ta_place place = ta_reader_place(reader, name->start);
+        const ta_module_binding *previous = ta_own_binding(p, reader->tree->source, name->name);
+        if (previous) {
+            if (!previous->hoisted) return ta_early_error(&place, "duplicate module binding");
+            continue;
+        }
+        const ta_module_binding *repeated;
+        ta_module_binding *b = ta_new_module_binding(reader, &(ta_module_name_request){&kind, name->name, name->start}, &repeated);
+        if (!b) return false;
+        ++p->binding_count;
+        b->type = TA_DYNAMIC;
+        b->bits = ta_tag_prefix(TA_VOID);
+        ta_append_binding(p, b);
+    }
+    return true;
+}
+
+/* Whether source declares a TypeScript type named name at its top level. */
+static bool ta_declares_type(const ta_program *program, uint32_t source, ta_bytes name)
+{
+    for (const ta_ts_declaration *decl = program->sources[source]->type_names; decl; decl = decl->next)
+        if (!decl->scope_end && ta_equal(decl->name, name)) return true;
+    return false;
+}
+
+typedef struct { uint32_t source; ta_bytes name; } ta_export_request;
+enum { TA_RESOLUTION_STEPS = 64 };
+
+/* What name means as a binding of source: its own binding or function, an
+ * import followed on (*next), or a type. */
+static ta_resolution ta_resolve_local(const ta_program *program, ta_export_request local, ta_export_request *next)
+{
+    uint32_t source = local.source;
+    ta_bytes name = local.name;
+    const ta_module_binding *binding = ta_own_binding(program, source, name);
+    if (binding) return (ta_resolution){binding, UINT32_MAX, TA_RESOLVED_VALUE};
+    uint32_t function = ta_find_function(program, source, name);
+    if (function != UINT32_MAX) return (ta_resolution){NULL, function, TA_RESOLVED_VALUE};
+    for (uint32_t i = 0; i < program->import_count; ++i) {
+        const ta_import *item = &program->imports[i];
+        if (item->source == source && ta_equal(item->name, name)) {
+            *next = (ta_export_request){item->target, item->original};
+            return (ta_resolution){NULL, UINT32_MAX, TA_RESOLVED_NONE};
+        }
+    }
+    if (ta_declares_type(program, source, name)) return (ta_resolution){NULL, UINT32_MAX, TA_RESOLVED_TYPE};
+    return (ta_resolution){NULL, UINT32_MAX, TA_RESOLVED_NONE};
+}
+
+/* ResolveExport (ECMA-262 16.2.1.6.3) over the compile-time module graph,
+ * with an explicit work list: a name a module exports itself wins over its
+ * export * lists; names two export * lists give different bindings for are
+ * ambiguous; default never comes through export *. A type is found only
+ * where no value is. */
+ta_resolution ta_resolve_export(const ta_program *program, uint32_t source, ta_bytes name)
+{
+    ta_export_request work[TA_RESOLUTION_STEPS], seen[TA_RESOLUTION_STEPS];
+    uint32_t pending = 1, visited = 0;
+    work[0] = (ta_export_request){source, name};
+    ta_resolution found = {NULL, UINT32_MAX, TA_RESOLVED_NONE};
+    bool type = false;
+    while (pending) {
+        ta_export_request request = work[--pending];
+        bool repeated = false;
+        for (uint32_t i = 0; i < visited; ++i)
+            if (seen[i].source == request.source && ta_equal(seen[i].name, request.name)) repeated = true;
+        if (repeated) continue;
+        if (visited == TA_RESOLUTION_STEPS) return (ta_resolution){NULL, UINT32_MAX, TA_RESOLVED_AMBIGUOUS};
+        seen[visited++] = request;
+        ta_resolution here = {NULL, UINT32_MAX, TA_RESOLVED_NONE};
+        ta_export_request next = {UINT32_MAX, {0}};
+        bool direct = false;
+        /* A namespace module's binding exists once its text is read. */
+        if (program->namespace_target[request.source] && ta_equal(request.name, ta_namespace_binding())) {
+            here = (ta_resolution){ta_own_binding(program, request.source, request.name), UINT32_MAX, TA_RESOLVED_VALUE};
+            direct = true;
+        }
+        for (const ta_module_binding *b = program->bindings; b && !direct; b = b->next)
+            if (b->source == request.source && b->exported && ta_equal(b->name, request.name)) {
+                here = (ta_resolution){b, UINT32_MAX, TA_RESOLVED_VALUE};
+                direct = true;
+            }
+        uint32_t function = direct ? UINT32_MAX : ta_find_function(program, request.source, request.name);
+        if (function != UINT32_MAX && program->functions[function].exported) {
+            here = (ta_resolution){NULL, function, TA_RESOLVED_VALUE};
+            direct = true;
+        }
+        for (const ta_export_entry *e = program->exports; e && !direct; e = e->next) {
+            if (e->source != request.source || !e->name.length || !ta_equal(e->name, request.name)) continue;
+            if (e->type) here.kind = TA_RESOLVED_TYPE;
+            else if (e->target == UINT32_MAX) here = ta_resolve_local(program, (ta_export_request){request.source, e->local}, &next);
+            else next = (ta_export_request){e->target, e->local};
+            direct = here.kind == TA_RESOLVED_VALUE || next.source != UINT32_MAX;
+        }
+        if (next.source != UINT32_MAX) {
+            work[pending++] = next;
+            continue;
+        }
+        if (here.kind == TA_RESOLVED_TYPE) type = true;
+        if (here.kind == TA_RESOLVED_VALUE) {
+            if (found.kind == TA_RESOLVED_VALUE && (found.binding != here.binding || found.function != here.function))
+                return (ta_resolution){NULL, UINT32_MAX, TA_RESOLVED_AMBIGUOUS};
+            found = here;
+            continue;
+        }
+        if (direct || ta_equal(request.name, ta_text("default"))) continue;
+        for (const ta_export_entry *e = program->exports; e; e = e->next) {
+            if (e->source != request.source || e->name.length || e->target == UINT32_MAX) continue;
+            if (pending == TA_RESOLUTION_STEPS) return (ta_resolution){NULL, UINT32_MAX, TA_RESOLVED_AMBIGUOUS};
+            work[pending++] = (ta_export_request){e->target, request.name};
+        }
+    }
+    if (found.kind == TA_RESOLVED_NONE && type) found.kind = TA_RESOLVED_TYPE;
+    return found;
+}
+
+ta_resolution ta_resolve_import(const ta_program *program, const ta_import *item)
+{
+    if (item->resolved.kind != TA_RESOLVED_NONE) return item->resolved;
+    return ta_resolve_export(program, item->target, item->original);
+}
+
+/* After the inventory: resolve every import once, check every local export
+ * names a binding, and export under their own names the declarations an
+ * export list names, so the entry's functions stay its WASM exports. */
+/* A module exports each name once (ECMA-262 16.2.1.1, ExportedNames). Types
+ * merge with values in TypeScript, so only value exports count. */
+static bool ta_exported_twice(const ta_program *program, const ta_export_entry *entry)
+{
+    for (const ta_export_entry *e = entry->next; e; e = e->next)
+        if (e->source == entry->source && !e->type && ta_equal(e->name, entry->name)) return true;
+    for (const ta_module_binding *b = program->bindings; b; b = b->next)
+        if (b->source == entry->source && b->exported && ta_equal(b->name, entry->name)) return true;
+    uint32_t function = ta_find_function(program, entry->source, entry->name);
+    return function != UINT32_MAX && program->functions[function].exported;
+}
+
+bool ta_link_exports(ta_place *reader, ta_program *program)
+{
+    for (const ta_export_entry *e = program->exports; e; e = e->next) {
+        if (e->type || !e->name.length) continue;
+        ta_place at = {reader->compilation, program->sources[e->source], e->source, 0};
+        if (ta_exported_twice(program, e)) return ta_early_error(&at, "duplicate export name");
+        if (e->target == UINT32_MAX) continue;
+        /* An indirect export must resolve, as an import of it would. */
+        ta_resolution resolved = ta_resolve_export(program, e->source, e->name);
+        if (resolved.kind == TA_RESOLVED_AMBIGUOUS) return ta_error(&at, "export names an ambiguous export");
+        if (resolved.kind == TA_RESOLVED_NONE) return ta_error(&at, "export does not name an exported binding");
+    }
+    for (uint32_t index = 0; index < program->import_count; ++index) {
+        ta_import *item = &program->imports[index];
+        ta_place at = {reader->compilation, program->sources[item->source], item->source, 0};
+        item->resolved = ta_resolve_export(program, item->target, item->original);
+        if (item->resolved.kind == TA_RESOLVED_AMBIGUOUS) return ta_error(&at, "import names an ambiguous export");
+        if (item->resolved.kind == TA_RESOLVED_NONE) return ta_error(&at, "import does not name an exported binding");
+    }
+    for (ta_export_entry *e = program->exports; e; e = e->next) {
+        if (e->type || e->target != UINT32_MAX) continue;
+        ta_place at = {reader->compilation, program->sources[e->source], e->source, 0};
+        ta_export_request next = {UINT32_MAX, {0}};
+        ta_resolution local = ta_resolve_local(program, (ta_export_request){e->source, e->local}, &next);
+        if (local.kind == TA_RESOLVED_NONE && next.source == UINT32_MAX) return ta_error(&at, "export does not name a binding");
+        if (!ta_equal(e->name, e->local)) continue;
+        if (local.function != UINT32_MAX) program->functions[local.function].exported = true;
+        else if (local.binding) ((ta_module_binding *)local.binding)->exported = true;
+    }
+    return true;
+}
+
+typedef struct {
+    ta_bytes *names;
+    uint32_t count, capacity;
+    bool *visited; /* Per source: the export * walk's marks and its work list. */
+    uint32_t *work;
+} ta_name_list;
+
+static void ta_add_name(ta_name_list *list, ta_bytes name)
+{
+    for (uint32_t i = 0; list->names && i < list->count; ++i)
+        if (ta_equal(list->names[i], name)) return;
+    if (list->names && list->count < list->capacity) list->names[list->count] = name;
+    ++list->count;
+}
+
+/* Every name module exports, its export * lists followed (without default),
+ * each once; with no storage, only counted (an upper bound). */
+static void ta_export_names(const ta_program *program, uint32_t module, ta_name_list *list)
+{
+    bool *visited = list->visited;
+    uint32_t *work = list->work, pending = 1;
+    for (uint32_t i = 0; i < program->source_capacity; ++i) visited[i] = false;
+    work[0] = module;
+    visited[module] = true;
+    while (pending) {
+        uint32_t source = work[--pending];
+        bool root = source == module;
+        for (const ta_module_binding *b = program->bindings; b; b = b->next)
+            if (b->source == source && b->exported && (root || !ta_equal(b->name, ta_text("default")))) ta_add_name(list, b->name);
+        for (uint32_t i = 0; i < program->function_count; ++i) {
+            const ta_function *fn = &program->functions[i];
+            if (!fn->script && fn->source == source && fn->exported) ta_add_name(list, fn->name);
+        }
+        for (const ta_export_entry *e = program->exports; e; e = e->next) {
+            if (e->source != source || e->type) continue;
+            if (e->name.length && (root || !ta_equal(e->name, ta_text("default")))) ta_add_name(list, e->name);
+            else if (!e->name.length && !visited[e->target]) {
+                visited[e->target] = true;
+                work[pending++] = e->target;
+            }
+        }
+    }
+}
+
+static bool ta_name_before(ta_bytes left, ta_bytes right)
+{
+    size_t common = left.length < right.length ? left.length : right.length;
+    for (size_t i = 0; i < common; ++i)
+        if (left.data[i] != right.data[i]) return left.data[i] < right.data[i];
+    return left.length < right.length;
+}
+
+static size_t ta_decimal_width(uint32_t number)
+{
+    size_t width = 1;
+    while (number >= 10) {
+        number /= 10;
+        ++width;
+    }
+    return width;
+}
+
+static void ta_put(ta_buffer *text, ta_bytes bytes)
+{
+    if (text->data && bytes.length <= text->capacity - text->length) ta_copy(text->data + text->length, bytes.data, bytes.length);
+    text->length += bytes.length;
+}
+
+static void ta_put_number(ta_buffer *text, uint32_t number)
+{
+    uint8_t digits[10];
+    size_t width = ta_decimal_width(number);
+    for (size_t i = width; i-- > 0; number /= 10) digits[i] = (uint8_t)('0' + number % 10);
+    ta_put(text, (ta_bytes){digits, width});
+}
+
+/* The text of the namespace module of a module (ECMA-262 10.4.6): its exports, sorted, imported so
+ * the module is evaluated first, and the namespace object, whose exports the plan holds and the
+ * image's tinyscript.namespace describes (d-namespace-object). */
+static void ta_write_namespace(ta_buffer *text, const ta_name_list *names, ta_bytes specifier)
+{
+    ta_put(text, ta_text("import {"));
+    for (uint32_t i = 0; i < names->count; ++i) {
+        ta_put(text, ta_text(i ? ", \"" : "\""));
+        ta_put(text, names->names[i]);
+        ta_put(text, ta_text("\" as a"));
+        ta_put_number(text, i);
+    }
+    ta_put(text, ta_text("} from \""));
+    ta_put(text, specifier);
+    ta_put(text, ta_text("\";\nexport const namespace = __namespace__();\n"));
+}
+
+bool ta_namespace_text(ta_compilation *compilation, ta_program *program, uint32_t module)
+{
+    uint32_t target = program->namespace_target[module] - 1;
+    ta_place at = {compilation, program->sources[target], target, 0};
+    ta_name_list names = {
+        .visited = ta_allocate(program->scratch, program->source_capacity * sizeof(bool), _Alignof(bool)),
+        .work = ta_allocate(program->scratch, program->source_capacity * sizeof(uint32_t), _Alignof(uint32_t)),
+    };
+    if (!names.visited || !names.work) return ta_error(&at, "module namespace exceeds workspace");
+    ta_export_names(program, target, &names);
+    names.capacity = names.count;
+    names.names = ta_allocate(program->scratch, (size_t)names.capacity * sizeof *names.names + 1, _Alignof(ta_bytes));
+    if (!names.names) return ta_error(&at, "module namespace exceeds workspace");
+    names.count = 0;
+    ta_export_names(program, target, &names);
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < names.count; ++i) {
+        ta_bytes name = names.names[i];
+        if (ta_resolve_export(program, target, name).kind != TA_RESOLVED_VALUE) continue;
+        uint32_t j = kept++;
+        while (j && ta_name_before(name, names.names[j - 1])) {
+            names.names[j] = names.names[j - 1];
+            --j;
+        }
+        names.names[j] = name;
+    }
+    names.count = kept;
+    ta_bytes path = compilation->sources[target].name;
+    size_t base = path.length;
+    while (base && path.data[base - 1] != '/') --base;
+    uint8_t relative[256];
+    ta_bytes specifier = ta_text(compilation->sources[target].text.data == ta_compiler_source ?
+        "tinyscript:compiler" : "tinyscript:host");
+    if (compilation->sources[target].text.data != ta_host_source &&
+        compilation->sources[target].text.data != ta_compiler_source) {
+        if (path.length - base > sizeof relative - 2) return ta_error(&at, "module name too long for its namespace");
+        relative[0] = '.';
+        relative[1] = '/';
+        ta_copy(relative + 2, path.data + base, path.length - base);
+        specifier = (ta_bytes){relative, path.length - base + 2};
+    }
+    ta_buffer text = {0};
+    ta_write_namespace(&text, &names, specifier);
+    text.capacity = text.length;
+    text.data = ta_allocate(&compilation->arena, text.capacity, 1);
+    if (!text.data) return ta_error(&at, "module namespace exceeds workspace");
+    text.length = 0;
+    ta_write_namespace(&text, &names, specifier);
+    compilation->sources[module].text = (ta_bytes){text.data, text.length};
+    ta_namespace_plan *plan = ta_allocate(program->scratch, sizeof *plan, _Alignof(ta_namespace_plan));
+    if (!plan) return ta_error(&at, "module namespace exceeds workspace");
+    *plan = (ta_namespace_plan){.module = module, .target = target, .index = program->namespace_count++,
+        .count = names.count, .names = names.names};
+    if (program->last_namespace) program->last_namespace->next = plan;
+    else program->namespaces = plan;
+    program->last_namespace = plan;
+    return true;
+}
+
+const ta_module_binding *ta_module_name(const ta_program *p, uint32_t source, ta_bytes name)
+{
+    if (!p->bindings) return NULL;
+    const ta_module_binding *b = ta_own_binding(p, source, name);
+    if (b) return b;
+    for (uint32_t i = 0; i < p->import_count; ++i) {
+        const ta_import *item = &p->imports[i];
+        if (item->source == source && ta_equal(item->name, name)) return ta_resolve_import(p, item).binding;
+    }
+    return NULL;
+}
+

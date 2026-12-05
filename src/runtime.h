@@ -1,0 +1,598 @@
+/* Private runtime interface: prepared modules, invocations and frames, and the functions only the
+ * run loop and the heap share. The interface built-ins use, and the helpers everything inlines, are
+ * builtin.h's; built-ins never include this header. */
+#ifndef TA_TINYSCRIPT_RUNTIME_H
+#define TA_TINYSCRIPT_RUNTIME_H
+
+#include "builtin.h"
+#include "heap.h"
+
+enum {
+    TA_CONTROL_DEPTH = 256,
+    TA_FRAME_DEPTH = 128,
+    TA_REGION_OPERATIONS = 8,
+    TA_REGION_INSTRUCTIONS = 24,
+    TA_REGEXP_WORDS = 8192,
+};
+static const uint32_t TA_NO_TARGET = UINT32_MAX;
+static const uint32_t TA_TABLE_TARGET = UINT32_MAX - 1;
+
+typedef struct {
+    ta_bytes bytes;
+    size_t position;
+    bool failed;
+} ta_input;
+
+typedef struct {
+    const uint8_t *arguments; /* Borrow the standard WASM signature bytes. */
+    uint8_t count;
+    uint8_t result;
+} ta_type;
+
+typedef struct { uint32_t target, base; } ta_jump;
+
+typedef struct {
+    uint32_t argument;
+    uint32_t target;
+    union { double number; uint64_t bits; ta_jump *jumps; };
+    union { uint32_t block_end; uint32_t table_index; uint32_t global_slot; };
+    uint8_t opcode;
+    bool starts_empty;
+    bool block_entry;
+    bool trims_stack;
+    bool carries_value;
+    bool packs_word;
+    uint8_t register_opcode; /* A value operation supplied by an image import. */
+} ta_instruction;
+
+enum {
+    TA_REG_REMAINDER = 224, TA_REG_BOX_NUMBER, TA_REG_DEFAULT, TA_REG_TO_NUMBER, TA_REG_ARRAY_READ, TA_REG_ARRAY_WRITE, TA_REG_MAP_GET, TA_REG_MAP_HAS, TA_REG_ITER_STEP, TA_REG_FIELD_READ, TA_REG_VALUE_FIELD_READ, TA_REG_SELECT, TA_REG_CASE_INDEX, TA_REG_ARRAY_NUMBER, TA_REG_TO_INT32, TA_REG_LOOKUP_RETURN, TA_REG_INTRINSIC_BINDING, TA_REG_CALL_UNARY, TA_REG_VALUE_ADD,
+    TA_REG_VALUE_ARITHMETIC, TA_REG_VALUE_SUBTRACT, TA_REG_VALUE_MULTIPLY, TA_REG_VALUE_DIVIDE
+};
+typedef struct { double constant; uint32_t index; uint8_t kind; } ta_operand_reference;
+typedef struct { ta_operand_reference left; ta_operand_reference right; uint8_t opcode; ta_operand_reference third; } ta_numeric_operation;
+typedef struct { uint8_t opcode, left, right, destination; } ta_register_op;
+
+enum { TA_BLOCK_OPERATIONS = 48, TA_BLOCK_INSTRUCTIONS = 128 };
+
+/* Where a guarded expression after a block's first resumes when its guard fails: the
+ * instruction it starts at, the block's cost before it, and its first operation. The
+ * expressions before it have assigned their locals, as the instructions would have. */
+typedef struct { uint32_t position; uint32_t cost; uint32_t first; } ta_block_resume;
+
+/* The operations, then their third operands (one byte an operation: a SELECT's alternative, an
+ * element write's value) when one has a third, then the resume records. */
+typedef struct {
+    uint32_t next;
+    uint32_t taken;
+    uint32_t cost;
+    uint8_t condition;
+    uint8_t count;
+    bool branch_on_zero;
+    bool extended;
+    uint8_t resume_count;
+    bool thirds;
+    ta_register_op operations[];
+} ta_numeric_block;
+
+static inline const ta_block_resume *ta_block_resumes(const ta_numeric_block *block)
+{
+    uintptr_t at = (uintptr_t)(block->operations + block->count) + (block->thirds ? block->count : 0u), align = _Alignof(ta_block_resume) - 1u;
+    return (const ta_block_resume *)((at + align) & ~align);
+}
+
+/* Protected ranges and branch destinations are resolved at image preparation. */
+typedef struct { uint32_t opening, tag, target, base; } ta_handler;
+typedef struct {
+    const ta_type *type;
+    ta_handler *handlers;
+    uint32_t handler_count;
+    uint32_t coercion; /* One-based, signature-checked WASM adapter for this import. */
+    uint32_t return_table; /* PC of a verified constant-return br_table, or zero. */
+    const uint8_t *source_signature; /* result followed by parameter types */
+    ta_bytes name;
+    uint32_t name_offset;
+    uint8_t callable_kind, source_arity;
+    /* The adapter's arguments start coercion_depth values below the top: bit 0 of coercion_mask that
+     * value, bit 1 the next. */
+    uint8_t coercion_depth, coercion_mask;
+    ta_instruction *instructions;
+    uint32_t count;
+    uint32_t local_count;
+    const ta_numeric_block **blocks;
+    const double *constants;
+    uint32_t constant_count;
+    uint8_t local_types[TA_MAX_LOCALS];
+} ta_prepared_function;
+
+/* Tables in an image contain only immutable function references. A zero slot is null. */
+typedef struct { uint32_t *slots; uint32_t length; } ta_funcref_table;
+
+typedef struct { uint32_t offset; ta_bytes bytes; } ta_data_segment;
+
+typedef struct {
+    ta_binary64 initial;
+    uint32_t slot; /* One-based realm slot for mutable globals. */
+    uint8_t type;
+} ta_global;
+
+/* The image heap: the intrinsics every session of a module reads, built once by
+ * ta_tinyscript_prepare in the module's workspace and never changed after (d-image-heap). The slot
+ * of handle TA_IMAGE_BASE + k is top - k. A session starts with its well-known ids and root, and
+ * copies an image record or array into its own heap before it changes one. */
+typedef struct {
+    const ta_object *top;
+    uint32_t count;
+    uint32_t well_known[TA_WELL_KNOWN_COUNT];
+    /* The ids the image left 0, which a session may set (its global object, its script
+     * environment): a session keeps only these in its record (ta_tinyscript_invocation). */
+    uint8_t session_well_known[TA_WELL_KNOWN_COUNT];
+    uint32_t session_well_known_count;
+    const ta_record *root;
+    ta_key_filter read_only_keys; /* Every read-only key the image's records hold. */
+    bool has_guest_accessors;
+} ta_image_heap;
+
+/* Builds the image heap at the end of prepare, in the free part of the module's arena. */
+bool ta_build_image(ta_tinyscript_module *module, ta_arena *arena);
+
+/* A module namespace's export (d-namespace-object), from tinyscript.namespace: its key's record
+ * (offset and units), its binding's and TDZ flag's global indices + 1 (0: a function, no flag), the
+ * function's table slot, and the binding's type, which says how its global is boxed. */
+typedef struct {
+    ta_bytes units;
+    uint32_t key, binding, flag, slot;
+    uint8_t type;
+} ta_namespace_entry;
+
+typedef struct { const ta_namespace_entry *exports; uint32_t count; } ta_namespace_descriptor;
+
+struct ta_tinyscript_module {
+    ta_global *globals;
+    uint32_t global_count, mutable_globals;
+    ta_funcref_table *tables;
+    uint32_t table_count;
+    ta_type *types;
+    ta_prepared_function *functions; /* Imports, then defined functions: sized from the image at prepare. */
+    ta_bytes data;
+    const ta_type **tags;
+    uint32_t tag_count, exception_tag; /* Exported JS tag, one-based. */
+    uint32_t start_function; /* One-based, defined () -> (). */
+    uint32_t type_count;
+    uint32_t function_count;
+    uint32_t pages, maximum_pages;
+    const ta_data_segment *segments;
+    uint32_t segment_count;
+    bool memory_writable;
+    uint32_t import_count;
+    uint8_t imports[TA_ALL_INTRINSICS + TA_LITERAL_FIELDS];
+    ta_bytes abi_records, callable_records, source_records, layout_records, coercion_records;
+    ta_bytes regexp_records; /* tinyscript.regexp after its version: each program, checked at prepare. */
+    const uint32_t *regexp_offsets; /* Each program's offset in regexp_records and its length. */
+    uint32_t regexp_count;
+    ta_bytes namespace_records; /* tinyscript.namespace after its version, checked at prepare. */
+    /* tinyscript.session-variables after its version (d-eval-session-variables): the count, then each
+     * variable's name, slot and read-only byte, checked at prepare; empty for an image without it. */
+    ta_bytes session_variable_records;
+    const ta_namespace_descriptor *namespaces;
+    uint32_t namespace_count;
+    ta_bytes position_records; /* tinyscript.positions after its version, checked at prepare. */
+    ta_bytes refused_section; /* The name of a tinyscript.* section this runtime does not know. */
+    size_t decoding_length; /* The section or function body being decoded, for a refusal's cause. */
+    const ta_record_shape **literal_layouts;
+    uint32_t layout_count;
+    uint32_t array_visitor;
+    uint8_t array_visitor_version; /* 1: five parameters; 2: the wide form's six. */
+    uint32_t promise_driver; /* One-based WASM function index of the promise driver (tinyscript.promise), or zero. */
+    uint32_t async_generator_driver; /* The async generator driver's, its sibling in tinyscript.promise version 2, or zero. */
+    ta_bytes *source_text; /* Sparse by guest slot, present only in debug images. */
+    uint32_t dispatch, definition_driver, own_value_driver, iterable_driver;
+    bool explicit_abi;
+    bool scalar_abi;
+    bool input_memory;
+    bool memory_exported;
+    bool memory_declared;
+    ta_image_heap image;
+    /* What a function table slot names: functions, but a linked instance's program's (ta_function_info). */
+    const ta_prepared_function *slot_functions;
+    bool linked; /* The first member of a ta_linked_instance (d-linked-images). */
+};
+
+/* Code compiled at run time (linked.c, d-linked-images). An entry is one compiled source, prepared
+ * once per executor; an instance is its module beside one program, for that program's sessions;
+ * a link is a session's hold on an instance, kept while the session can still reach its code. */
+typedef struct ta_linked_entry ta_linked_entry;
+typedef struct ta_linked_instance ta_linked_instance;
+typedef struct { ta_tinyscript_invocation *session; ta_linked_instance *instance; } ta_linked_link;
+typedef struct {
+    ta_linked_entry *entries; /* Most recently used first. */
+    ta_linked_link *links;
+    uint32_t link_count, link_capacity;
+    size_t bytes; /* The entries' blocks, at most the executor's compile_cache_bytes. */
+    uint32_t next_base; /* Where the next entry's literal references start; never reused. */
+    /* Each entry's literal references, ascending (entries' bases only grow): the collector marks
+     * those a session's values hold (ta_heap.literals). */
+    ta_heap_literal_range *ranges;
+    uint32_t range_count, range_capacity;
+    ta_linked_entry *library; /* The library image (ta_linked_library), while the cache keeps it. */
+    /* The bridge frame's function: it restores the module in its local 0 on return (instruction
+     * 2) or rethrows there (3, its catch-all's target). */
+    ta_prepared_function bridge;
+    ta_instruction bridge_code[4];
+    ta_handler bridge_handler;
+    ta_type bridge_type;
+} ta_linked_cache;
+
+typedef struct {
+    const ta_prepared_function *function;
+    uint32_t position;
+    uint32_t generator; /* The handle of the generator object whose body runs here, or 0. */
+    uint32_t value_base;
+    bool truth_result; /* Return conversion for bound target @@hasInstance. */
+    bool return_saved; /* A setter returns the assignment value saved below its frame. */
+    ta_binary64 locals[TA_MAX_LOCALS];
+} ta_frame;
+
+/* A block of payloads beside the main block: an overflow block, whose header this is, or a main
+ * block retired when handles outgrew it, whose header lies at its free end. */
+typedef struct ta_overflow { struct ta_overflow *next; size_t bytes; uint8_t *start; } ta_overflow;
+
+/* What a heap from the allocator took beyond its main block since the last safe point, which
+ * compacts it away (ta_heap_safe_point): the running session's, so the executor's. */
+typedef struct {
+    ta_overflow *blocks;  /* Newest first. */
+    ta_arena room;        /* The newest overflow block's free part. */
+    size_t floor;         /* Once closed, where the main block's payloads end: the gap above is the handles'. */
+    bool closed;          /* Payloads go to overflow blocks until the next collection. */
+} ta_heap_overflow;
+
+/* The executor: the state the run loop and the built-ins work on. One per host thread; the sessions
+ * that share it take turns. Its first part is the running session's state, made from the session's
+ * record on entry (ta_enter): the part the inline helpers reach first (builtin.h), up to hot.fields,
+ * then the fields from module up to layout_fields. A session at rest keeps only ta_session_kept of
+ * it; one parked mid-run keeps the whole part, with its live values and frames, in its own heap. The
+ * rest (the field, key and layout caches, the value stack and the frames) is the executor's, lent
+ * to whichever session runs. */
+struct ta_tinyscript_executor {
+    ta_hot_state hot;
+    const ta_tinyscript_module *module;
+    ta_binary64 *globals;
+    ta_binary64 *slots;
+    uint32_t slot_count;
+    uint64_t result_bits;
+    ta_tinyscript_outcome effect;
+    uint8_t result_type;
+    uint32_t frame_count;
+    uint64_t next_request;
+    ta_bytes input;
+    ta_wire_join cli_arguments;
+    ta_buffer host_packet, host_scratch;
+    uint8_t *workspace_start, *workspace_end; /* The session's workspace. */
+    uint32_t pages;
+    size_t collect_below;
+    uint32_t kept_head;
+    bool host_globals;
+    bool started;
+    uint32_t initializing; /* Frame depth of the active or failed module start. */
+    ta_ordered_table *symbols;
+    uint32_t nonextensible_natives; /* A set handle: the native ids made non-extensible, once one was. */
+    uint32_t pending_intrinsic;
+    bool effect_truth_result;
+    bool effect_undefined_result; /* An effect native's void effect: the reply leaves undefined. */
+    uint8_t effect_date_result; /* A clock effect of Date's: the reply makes its ta_date_form, or 0. */
+    uint32_t resume_kind;
+    uint32_t iterator_result_layout; /* Weak; invalidated when collecting. */
+    uint32_t overrides; /* A map handle: image handle -> the session's copy, once one was copied. */
+    uint32_t promise_jobs; /* An array handle: the queued promise jobs from promise_head on; zero when none is queued. */
+    uint32_t promise_head;
+    bool promise_draining; /* The promise driver runs below the export's kept outcome. */
+    bool has_layouts; /* The session's heap holds layouts it made (ta_extend_shape). */
+    bool packed; /* Packed at its last park, not settled since: its overflow waits for the next park. */
+    ta_heap_overflow overflow;
+    /* Shape descriptors are immutable. Reuse an own slot across instances;
+     * writes change its value and compaction invalidates recycled layout IDs. */
+    struct { uint32_t layout, slot; int32_t name; } layout_fields[TA_FIELD_CACHE_SIZE];
+    /* The current session's layouts by parent and last key: weak links, rebuilt from its live
+     * layouts after a collection, and at its first new layout after it is swapped in. */
+    uint32_t layout_buckets[TA_LAYOUT_BUCKETS];
+    bool layouts_indexed;
+    bool packing; /* The collection packs the main block to its live bytes (ta_pack_parked). */
+    ta_tinyscript_invocation *current; /* The session swapped in, or NULL. */
+    /* Where the last thrown value was first thrown, for ta_tinyscript_read_exception: the session
+     * that threw it, the value's bits, and the top frame's function and instruction then. A rethrow
+     * of the same value (a catch's, a finally's) keeps the first site. Not the session's: it is read
+     * right after the throw, before another session runs. */
+    struct {
+        const ta_tinyscript_invocation *owner;
+        uint64_t bits;
+        const ta_prepared_function *function;
+        uint32_t instruction;
+    } thrown;
+    ta_tinyscript_allocator allocator; /* The heaps of realms opened without a workspace. */
+    /* Code compiled at run time: its cache, from the allocator at the first compile (NULL before),
+     * and the executor request's compile_cache_bytes (zero without an allocator). */
+    ta_linked_cache *linked;
+    size_t compile_cache_bytes;
+    uint32_t realms; /* Realms open on the executor: it closes only when none is. */
+    /* The workspace after this header is initialized by live range or cache sentinel. */
+    ta_frame frames[TA_FRAME_DEPTH];
+    /* A regular expression match's captures, registers and backtrack stack (ta_regexp_workspace),
+     * and in its last words the journal of a native that may pause (ta_native_journal_of). */
+    union {
+        uint32_t regexp_words[TA_REGEXP_WORDS];
+        struct {
+            uint32_t engine[TA_REGEXP_WORDS - TA_NATIVE_JOURNAL_WORDS];
+            ta_native_journal journal;
+        } native;
+    };
+};
+
+enum {
+    TA_SESSION_HOT_BYTES = offsetof(ta_hot_state, fields),
+    TA_SESSION_REST_START = offsetof(ta_tinyscript_executor, module),
+    TA_SESSION_REST_BYTES = offsetof(ta_tinyscript_executor, layout_fields) - TA_SESSION_REST_START,
+};
+
+
+/* A heap from the host's allocator: its main block, and the overflow blocks allocations that did not
+ * fit its gap took between safe points (the executor's overflow). The next safe point
+ * (ta_heap_safe_point) compacts them all into one main block. Empty (no main) for a heap in a
+ * caller's workspace. */
+struct ta_arena_spill { /* Its blocks are its session's executor's allocator's. */
+    uint8_t *main;        /* The main block: payloads, gap, handles, then linear memory. */
+    /* A packed heap (ta_pack_parked) keeps its payloads pinned: the first pinned_used bytes of the
+     * main block when pinned_main, else of tail's. At rest the heap is its main block and at most
+     * tail beside it, an exact block of payloads, which a run's overflow blocks follow. */
+    ta_overflow *tail;
+    /* Bytes of the main block; in all blocks, the record's included; and their most, at most
+     * TA_HEAP_CEILING (the ceiling bounds the others). */
+    uint32_t main_bytes, total, ceiling;
+    uint32_t pinned_used;
+    bool pinned_main;
+    bool oversized;       /* The last collection kept a main block whose gap was above its keep band. */
+};
+
+/* What a session at rest keeps of the executor's state between events: no frames or values, no
+ * error pending, no host buffers or input of the call's (ta_park). The rest of the executor's
+ * session part is derived from the record and its heap, or starts empty, when it runs again. */
+typedef struct {
+    const ta_tinyscript_module *module;
+    const ta_record *root;
+    ta_ordered_table *symbols;
+    uint64_t result_bits, next_request;
+    double result_number;
+    uint32_t used, capacity, collect_below; /* Of its heap's main block, at most TA_HEAP_CEILING. */
+    uint32_t object_count, free_head, slot_count, pages, kept_head, initializing;
+    uint32_t nonextensible_natives, pending_intrinsic, iterator_result_layout, overrides;
+    uint8_t status, result_type, flags;
+    bool parked_block; /* The full state lies in a block of the allocator's (parked_at). */
+} ta_session_kept;
+
+/* A session: what of the executor's state it owns, kept here while another session runs. A session
+ * at rest keeps only kept; any other writes the executor's whole session part, its live values and
+ * frames to parked_at: above its heap's bump pointer, or a block of its own when they do not fit
+ * there, until it runs again; nothing allocates there meanwhile, since every call swaps the session
+ * in first. A session never moves: its heap's blocks do. */
+struct ta_tinyscript_invocation {
+    ta_tinyscript_executor *executor;
+    uint8_t *parked_at;
+    const ta_tinyscript_time_zone *time_zone; /* The realm request's, borrowed; NULL: UTC. */
+    uint32_t parked; /* Bytes at parked_at; 0 for a session at rest. */
+    uint32_t record_bytes;  /* This record with its slots and globals, when the allocator's. */
+    union {
+        ta_arena_spill spill; /* A heap from the allocator. */
+        struct { uint8_t *heap, *start, *end; } workspace; /* A heap in the caller's workspace, at rest. */
+    };
+    ta_session_kept kept;
+    uint32_t well_known[]; /* The module's session_well_known entries, in their order. */
+};
+
+/* A heap from the allocator opens at TA_HEAP_INITIAL; overflow blocks take what create() needs
+ * beyond it, and the first collection sizes it from its live bytes (d-heap-sizing). */
+enum { TA_HEAP_INITIAL = 1024, TA_HEAP_MINIMUM_FREE = 512, TA_HEAP_ROUND = 256 };
+/* The most a session's heap takes, its record included: a larger workspace or ceiling is used up to
+ * it, so the session record counts its heap in 32 bits. */
+static const size_t TA_HEAP_CEILING = UINT32_MAX - 4095;
+
+/* A parked session's heap is packed to its live bytes when its gap is above max(held / 4, this); a
+ * packed session's overflow blocks wait for its next park while they hold at most
+ * TA_HEAP_PACKED_OVERFLOW bytes, and that park moves only the payloads outside its pinned ones,
+ * until the pinned block's dead bytes pass max(held / 8, TA_HEAP_PINNED_DEAD_MINIMUM)
+ * (ta_pack_parked, d-pinned-main). */
+enum { TA_HEAP_PACK_MINIMUM = 256, TA_HEAP_PACKED_OVERFLOW = 16384, TA_HEAP_PINNED_DEAD_MINIMUM = 64 };
+
+/* At a safe point (no built-in holds a pointer into the heap): settle a heap from the allocator whose
+ * gap fell below its threshold or that took overflow blocks. */
+bool ta_heap_settle(ta_tinyscript_executor *state);
+static inline __attribute__((always_inline)) void ta_heap_safe_point(ta_tinyscript_executor *state)
+{
+    if (__builtin_expect(state->hot.managed.spill != NULL, 0) &&
+        state->hot.managed.capacity - state->hot.managed.used < state->collect_below)
+        ta_heap_settle(state);
+}
+
+/* The executor running `session`, which it swaps in first; NULL when the executor's current
+ * session could not park its live frames (LIMIT). ta_swap_in returns at once for the current
+ * session; ta_enter makes that compare inline, the entry points' fast path. */
+ta_tinyscript_executor *ta_swap_in(ta_tinyscript_invocation *session);
+static inline ta_tinyscript_executor *ta_enter(ta_tinyscript_invocation *session)
+{
+    ta_tinyscript_executor *executor = session->executor;
+    return executor->current == session ? executor : ta_swap_in(session);
+}
+
+/* wasm.c */
+/* A throw site (tinyscript.positions): given its function's WASM index and its instruction, the file,
+ * line and column of the entry covering it, a line of 0 when none does. False when the records are
+ * malformed. */
+typedef struct { uint32_t function, instruction; ta_bytes file; uint32_t line, column; } ta_throw_position;
+bool ta_find_position(ta_bytes records, ta_throw_position *position);
+uint8_t ta_byte(ta_input *input);
+uint32_t ta_unsigned(ta_input *input);
+ta_bytes ta_slice(ta_input *input, size_t count);
+ta_bytes ta_read_name(ta_input *input);
+
+/* wasm.c: a prepare; a linked one builds no image heap, and reports the workspace it used. */
+typedef struct {
+    const ta_tinyscript_prepare_request *request;
+    ta_tinyscript_prepare_result *result;
+    bool linked;
+    size_t used;
+} ta_prepare_call;
+ta_tinyscript_status ta_prepare_module(ta_prepare_call *call);
+
+/* linked.c (d-linked-images) */
+/* A call of a function object no program slot names, from ta_call_native: its window lies at
+ * frame, under its count's arguments, its receiver (or new.target) below it at base. */
+typedef struct { uint32_t base, frame, count; bool construct, truth_result; } ta_linked_site;
+bool ta_linked_call(ta_tinyscript_executor *state, const ta_linked_site *site);
+/* A member of the wider visitor called where the running module has none (a computed key, a value):
+ * the call runs in the library image's wider visitor, compiled at the executor's first such call. */
+typedef struct { ta_binary64 list, callback, option; uint32_t mode, base; bool truth_result, resumed; } ta_library_call;
+bool ta_linked_library(ta_tinyscript_executor *state, const ta_library_call *call);
+/* compile_source, linked_function and linked_call_frame, from the run loop. */
+bool ta_linked_intrinsic(ta_tinyscript_executor *state, uint32_t intrinsic);
+/* The compile that paused for fuel (TA_ERROR_PAUSED with no resume object), its operands still on
+ * the stack: compile_source's or a library call's (ta_linked_library); it compiles now, whatever the
+ * run's fuel. */
+bool ta_linked_resume(ta_tinyscript_executor *state);
+/* An unreachable instruction: the bridge's markers, else a trap. */
+bool ta_unreachable(ta_tinyscript_executor *state, const ta_instruction *op);
+/* Where a function of code compiled at run time threw (ta_tinyscript_read_exception): position's
+ * instruction is set; false when no live entry holds the function or its image has no position. */
+bool ta_linked_position(const ta_tinyscript_executor *state, const ta_prepared_function *function, ta_throw_position *position);
+/* function_slot and dispatch_slot of a value no program slot names. */
+bool ta_linked_slot(ta_tinyscript_executor *state, uint32_t intrinsic, ta_binary64 value);
+/* Around a collection: the cache's literal ranges given to the trace, then the session's links
+ * to code it can no longer reach dropped. */
+void ta_linked_collecting(const ta_tinyscript_executor *state, ta_heap *heap);
+void ta_linked_collected(ta_tinyscript_executor *state);
+void ta_linked_forget(ta_tinyscript_executor *executor, const ta_tinyscript_invocation *session);
+/* Gives every entry, instance and link of the executor's cache back to its allocator. */
+void ta_linked_close(ta_tinyscript_executor *executor);
+/* The program a session runs: module itself, or the program a linked instance runs beside. */
+const ta_tinyscript_module *ta_linked_program(const ta_tinyscript_module *module);
+
+/* interpreter.c */
+bool ta_start_frame(ta_tinyscript_executor *invocation, const ta_prepared_function *function);
+/* Generator.prototype.next, return and throw (method: their native id) on receiver with value. */
+typedef struct { ta_binary64 receiver, value; uint32_t method; bool truth_result; } ta_generator_call;
+bool ta_generator_resume(ta_tinyscript_executor *state, const ta_generator_call *call);
+/* Throws value from the top frame's current call, as a guest throw there would: a host's thrown
+ * reply (d-thrown-reply). False when no handler takes it (the status is then THROWN). */
+bool ta_throw_value(ta_tinyscript_executor *state, ta_binary64 value);
+bool ta_enter_export(ta_tinyscript_executor *state, const ta_prepared_function *fn);
+const ta_prepared_function *ta_find_export(const ta_tinyscript_module *module, ta_bytes name);
+bool ta_grow_memory(ta_tinyscript_executor *state, uint32_t delta);
+void ta_linear_copy(ta_tinyscript_executor *state, uint64_t address, ta_bytes data);
+bool ta_effect(ta_tinyscript_executor *invocation, uint32_t intrinsic);
+uint32_t ta_integer_binary(uint8_t opcode, uint32_t left, uint32_t right);
+
+/* prepare.c */
+uint32_t ta_return_table(const ta_prepared_function *fn);
+void ta_prepare_regions(ta_prepared_function *fn, ta_arena *arena);
+bool ta_bind_source_text(ta_tinyscript_module *module, ta_arena *arena);
+bool ta_finish_abi(ta_tinyscript_module *module);
+bool ta_prepare_layouts(ta_tinyscript_module *module, ta_arena *arena);
+
+/* realm.c */
+ta_tinyscript_status ta_executor_run(ta_tinyscript_executor *invocation, uint64_t fuel, ta_tinyscript_outcome *outcome);
+/* A value to write as CBOR, and the scratch its frames take. */
+typedef struct { ta_binary64 value; ta_buffer scratch; } ta_cbor_export;
+ta_tinyscript_status ta_export_cbor(ta_tinyscript_executor *realm, ta_cbor_export source, ta_buffer *output);
+bool ta_collect_paused(ta_tinyscript_executor *state, ta_buffer scratch, ta_tinyscript_collection *result);
+
+/* object.c */
+bool ta_text_index(ta_bytes units, const ta_key *key);
+void ta_string_key_units(ta_key *key, ta_bytes units);
+bool ta_is_native_name(const ta_key *key, unsigned id);
+bool ta_construct_literal(ta_tinyscript_executor *state, unsigned count);
+
+/* property.c */
+bool ta_enter_accessor(ta_tinyscript_executor *state, const ta_accessor_call *call);
+bool ta_call_unary(ta_tinyscript_executor *state);
+bool ta_read_getter(ta_tinyscript_executor *state, ta_binary64 receiver, uint64_t *bits);
+bool ta_read_field(ta_tinyscript_executor *state, ta_field_read *read);
+unsigned ta_member_function(const ta_tinyscript_executor *state, uint8_t kind, const ta_key *key);
+bool ta_inherited_method(const ta_tinyscript_executor *state, ta_property_reference field, ta_binary64 *value);
+bool ta_builtin_override(ta_tinyscript_executor *state);
+bool ta_vm_property_on(ta_tinyscript_executor *state, uint32_t intrinsic, const ta_binary64 *actual);
+
+/* namespace.c (d-namespace-object) */
+bool ta_module_namespace_new(ta_tinyscript_executor *state);
+const ta_namespace_entry *ta_module_namespace_find(const ta_tinyscript_executor *state, ta_binary64 receiver, const ta_key *key);
+bool ta_module_namespace_access(ta_tinyscript_executor *state, uint32_t intrinsic, const ta_binary64 *operands);
+bool ta_module_namespace_initialized(ta_tinyscript_executor *state, ta_binary64 receiver, const ta_key *key);
+
+/* own-property.c */
+bool ta_needs_own_visits(const ta_tinyscript_executor *state, ta_binary64 source);
+bool ta_object_spread(ta_tinyscript_executor *state);
+bool ta_concat_item(ta_tinyscript_executor *state);
+/* A visit of source's own properties for op (an intrinsic or TA_VISIT_*), into the array destination. */
+typedef struct { ta_binary64 source; uint32_t op, destination; } ta_own_visit;
+bool ta_start_own_driver(ta_tinyscript_executor *state, ta_own_visit visit, uint32_t keys);
+bool ta_visit_source_keys(ta_tinyscript_executor *state, ta_own_visit visit);
+/* Object.values and Object.entries by visits (op), and what the call answers: the array's handle,
+ * the array, or true (a call whose result is only tested). */
+typedef enum { TA_VALUES_HANDLE, TA_VALUES_ARRAY, TA_VALUES_TRUE } ta_values_result;
+typedef struct { uint32_t op; ta_values_result result; } ta_values_request;
+bool ta_begin_values(ta_tinyscript_executor *state, ta_binary64 source, ta_values_request request);
+bool ta_collect_own_value(ta_tinyscript_executor *state);
+bool ta_own_test(ta_tinyscript_executor *state, unsigned method, ta_property_query query);
+
+/* value.c */
+bool ta_boolean_result(ta_tinyscript_executor *state);
+bool ta_tagged_yield(const ta_tinyscript_executor *state);
+/* ToPrimitive of a record value, in place. */
+bool ta_record_primitive(ta_tinyscript_executor *state, ta_binary64 *value, ta_primitive_hint hint);
+bool ta_loose_equal(ta_tinyscript_executor *state);
+bool ta_value_relational(ta_tinyscript_executor *state);
+bool ta_value_bits(ta_tinyscript_executor *state, ta_operands operands, uint8_t opcode);
+bool ta_value_arithmetic(ta_tinyscript_executor *state);
+bool ta_value_add(ta_tinyscript_executor *state);
+bool ta_value_negate(ta_tinyscript_executor *state);
+bool ta_value_update(ta_tinyscript_executor *state);
+
+/* native.c */
+bool ta_argument_length(ta_tinyscript_executor *state, bool checked);
+/* A native call's frame: the arguments it holds (width), whether a count follows them, whether it
+ * constructs, and whether a bound receiver lies below it. */
+typedef struct { uint32_t width; bool counted, construct, has_receiver; } ta_native_frame;
+bool ta_call_native(ta_tinyscript_executor *state, ta_native_frame shape);
+/* Finishes the native that paused (hot.pending), its result pushed as its call would have, or the
+ * compile that paused without a resume object (ta_linked_resume). */
+bool ta_native_resume(ta_tinyscript_executor *state);
+
+/* Helpers only the run loop inlines. */
+
+/* A primitive passed to its own conversion function already is the result.
+ * Use the resolved function value: evaluating the argument may replace the
+ * realm binding. All other calls enter the ordinary guest dispatcher. */
+static inline bool ta_identity_conversion(ta_binary64 target, ta_binary64 arg)
+{
+    if (ta_tag_kind(target.bits) != TA_NATIVE) return false;
+    switch ((uint32_t)target.bits) {
+        case TA_NATIVE_GLOBAL_NUMBER: return ta_tag_kind(arg.bits) == TA_NUMBER;
+        case TA_NATIVE_GLOBAL_BOOLEAN: return ta_tag_kind(arg.bits) == TA_BOOLEAN;
+        case TA_NATIVE_GLOBAL_STRING: return ta_tag_kind(arg.bits) == TA_STRING;
+        case TA_NATIVE_GLOBAL_BIGINT: return ta_tag_kind(arg.bits) == TA_BIGINT;
+        default: return false;
+    }
+}
+
+static inline ta_tinyscript_status ta_cbor_write_text(ta_writer *out, ta_bytes units)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < units.length;) {
+        uint32_t cp = ta_next_codepoint(units, &i);
+        if (cp >= 0xd800 && cp <= 0xdfff) return TA_TINYSCRIPT_UNSUPPORTED;
+        unsigned width = cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+        if (width > SIZE_MAX - n) return TA_TINYSCRIPT_LIMIT;
+        n += width;
+    }
+    ta_cbor_head(out, TA_CBOR_TEXT, n);
+    if (out->failed || !ta_string_utf8(units, out->output)) return TA_TINYSCRIPT_LIMIT;
+    return TA_TINYSCRIPT_OK;
+}
+
+#endif
