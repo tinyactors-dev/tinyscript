@@ -21,6 +21,7 @@ typedef struct {
     uint32_t first_key, key_count; /* An object pattern's keys, kept for its rest. */
     bool array, has_child, filled; /* filled: an array slot since the last comma. */
     bool rest_keys; /* An object pattern with a rest keeps its keys. */
+    uint32_t cleanup; /* An array pattern's cleanup entry (ta_tree_open_cleanup) once an expression in it yields, or 0. */
 } ta_pattern_frame;
 
 typedef struct {
@@ -31,6 +32,8 @@ typedef struct {
     ta_pattern_frame frames[TA_PATTERN_DEPTH];
     uint32_t keys[TA_PATTERN_KEYS];
     uint32_t depth, key_count;
+    uint32_t taken[TA_TREE_SPARE]; /* The temporaries it took, given back when it is done. */
+    uint32_t taken_count;
 } ta_pattern_walk;
 
 /* An element: its target, where the value goes, and its initializer when it has one. */
@@ -40,9 +43,10 @@ typedef struct {
     bool has_initializer, rest;
 } ta_pattern_element;
 
-/* A member an assignment writes: its object and key evaluated before the value is read. */
+/* A member an assignment writes: its object and key evaluated before the value is read. A name no
+ * declaration binds: whether the realm had it then, in the local present - 1 (0 for any other). */
 typedef struct {
-    uint32_t object, key;
+    uint32_t object, key, present;
     bool member;
 } ta_pattern_reference;
 
@@ -51,19 +55,42 @@ static ta_grammar_symbol ta_pattern_symbol(const ta_pattern_walk *walk, const ti
     return ta_symbol(walk->lowering->syntax, (const tinyparse_tree_cursor *)node);
 }
 
-static bool ta_pattern_first_child(tinyparse_tree_cursor_storage *node)
+/* The node's first child past comments, which the parser can put first in an element. */
+static bool ta_pattern_first_child(const ta_pattern_walk *walk, tinyparse_tree_cursor_storage *node)
 {
-    return tinyparse_tree_cursor_goto_first_child((tinyparse_tree_cursor *)node);
+    return ta_tree_first_token_child(walk->lowering->syntax, (tinyparse_tree_cursor *)node);
 }
 
 /* A new frame local of the type: its slot, or UINT32_MAX when the frame is full. */
+/* A temporary of the walk: one an earlier pattern gave back when its type fits, else a new local.
+ * A pattern's temporaries live only while its statements run, which ends before the next
+ * pattern's begin, so the next one may take them. */
 static uint32_t ta_pattern_local(ta_pattern_walk *walk, uint8_t type)
 {
-    ta_function *function = walk->lowering->body->function;
-    if (function->parameter_count + function->local_count >= TA_MAX_LOCALS) return UINT32_MAX;
-    uint32_t slot = function->parameter_count + function->local_count;
-    function->local_types[function->local_count++] = type;
+    ta_tree_lowering *lowering = walk->lowering;
+    ta_function *function = lowering->body->function;
+    uint32_t slot = UINT32_MAX;
+    for (uint32_t i = 0; i < lowering->spare_count && slot == UINT32_MAX; ++i)
+        if (function->local_types[lowering->spare[i] - function->parameter_count] == type) {
+            slot = lowering->spare[i];
+            lowering->spare[i] = lowering->spare[--lowering->spare_count];
+        }
+    if (slot == UINT32_MAX) {
+        if (function->parameter_count + function->local_count >= TA_MAX_LOCALS) return UINT32_MAX;
+        slot = function->parameter_count + function->local_count;
+        function->local_types[function->local_count++] = type;
+    }
+    if (walk->taken_count < TA_TREE_SPARE) walk->taken[walk->taken_count++] = slot;
     return slot;
+}
+
+/* The walk's temporaries given back, once its statements are built. */
+static bool ta_pattern_done(ta_pattern_walk *walk, bool built)
+{
+    ta_tree_lowering *lowering = walk->lowering;
+    for (uint32_t i = 0; built && i < walk->taken_count && lowering->spare_count < TA_TREE_SPARE; ++i)
+        lowering->spare[lowering->spare_count++] = walk->taken[i];
+    return built;
 }
 
 static uint32_t ta_pattern_get(ta_pattern_walk *walk, uint32_t slot, uint8_t type)
@@ -147,13 +174,53 @@ static uint32_t ta_pattern_string(ta_pattern_walk *walk, ta_literal token)
     return ta_ir_i32_const(walk->ir, (ta_ir_i32_const_fields){.i32 = (int32_t)offset, .type = TA_STRING});
 }
 
+/* Whether a yield in node's subtree runs as part of it: nested functions' own are not. */
+static bool ta_pattern_yields(const ta_pattern_walk *walk, const tinyparse_tree_cursor_storage *node)
+{
+    tinyparse_tree_cursor_storage at = *node;
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&at;
+    uint32_t end = tinyparse_tree_cursor_end_byte(cursor);
+    for (;;) {
+        ta_grammar_symbol symbol = ta_symbol(walk->lowering->syntax, cursor);
+        if (symbol == TA_GRAMMAR_yield_expression) return true;
+        bool nested = symbol == TA_GRAMMAR_function_expression || symbol == TA_GRAMMAR_function_declaration ||
+            symbol == TA_GRAMMAR_arrow_function;
+        if (!nested && tinyparse_tree_cursor_goto_first_child(cursor)) continue;
+        while (!tinyparse_tree_cursor_goto_next_sibling(cursor) || tinyparse_tree_cursor_start_byte(cursor) >= end)
+            if (!tinyparse_tree_cursor_goto_parent(cursor) || tinyparse_tree_cursor_end_byte(cursor) >= end) return false;
+    }
+}
+
+/* Before an expression that yields inside open array patterns: a cleanup for each (made once) and
+ * a marker frame for each, the outermost first, so that a generator's return at the yield closes
+ * their iterators, the innermost first (ta_tree_jump, ta_pattern_cleanup). *pushed: the markers. */
+static bool ta_pattern_mark(ta_pattern_walk *walk, const tinyparse_tree_cursor_storage *node, uint32_t *pushed)
+{
+    *pushed = 0;
+    if (!ta_pattern_yields(walk, node)) return true;
+    ta_tree_lowering *lowering = walk->lowering;
+    for (uint32_t i = 0; i < walk->depth; ++i) {
+        ta_pattern_frame *frame = &walk->frames[i];
+        if (!frame->array) continue;
+        if (frame->cleanup == 0 && (frame->cleanup = ta_tree_open_cleanup(lowering)) == 0) return false;
+        if (lowering->frame_count == lowering->frame_capacity) return false;
+        lowering->frames[lowering->frame_count++] = (ta_tree_frame){.node = *node, .values = lowering->value_count,
+            .state = {0, 0, frame->cleanup}, .symbol = TA_GRAMMAR_array_pattern, .leaving = true};
+        ++*pushed;
+    }
+    return true;
+}
+
 /* Lowers an expression's subtree: its one value, or 0. */
 static uint32_t ta_pattern_expression(ta_pattern_walk *walk, const tinyparse_tree_cursor_storage *node)
 {
     ta_tree_lowering *lowering = walk->lowering;
+    uint32_t pushed;
+    if (!ta_pattern_mark(walk, node, &pushed)) return 0;
     uint32_t height = lowering->value_count;
-    if (!ta_tree_lower(lowering, node) || lowering->value_count != height + 1) return 0;
-    return lowering->values[--lowering->value_count];
+    bool lowered = ta_tree_lower(lowering, node) && lowering->value_count == height + 1;
+    lowering->frame_count -= pushed;
+    return lowered ? lowering->values[--lowering->value_count] : 0;
 }
 
 /* The binding the identifier at node declares or refers to, or TA_RESOLVE_NONE. */
@@ -181,6 +248,7 @@ static const ta_tree_local *ta_pattern_find_local(const ta_pattern_walk *walk, u
 typedef struct {
     tinyparse_tree_cursor_storage name;
     uint32_t value;
+    uint32_t present; /* An undeclared name's reference (ta_pattern_reference), or 0. */
     bool typed;
 } ta_pattern_name_binding;
 
@@ -201,6 +269,17 @@ static uint32_t ta_pattern_const_write(ta_pattern_walk *walk, uint32_t value)
     return ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_VOID, .body = {statements, 2}});
 }
 
+/* An assignment to a name no declaration binds: a session variable, or the realm's binding, whose
+ * write throws a ReferenceError when the realm lacks it (lower-tree-module.c). One statement, or 0. */
+static uint32_t ta_pattern_undeclared_write(ta_pattern_walk *walk, const ta_pattern_name_binding *bind)
+{
+    ta_tree_name name = ta_tree_session_name(walk->lowering, ta_tree_text(walk->lowering, &bind->name));
+    if (name.kind == TA_TREE_NAME_SESSION) return ta_tree_name_write(walk->lowering, &name, bind->value);
+    name = ta_tree_global_name(walk->lowering, &bind->name);
+    if (name.kind != TA_TREE_NAME_GLOBAL) return 0;
+    return ta_tree_global_write(walk->lowering, &(ta_tree_global_put){&name, bind->value, bind->present});
+}
+
 static uint32_t ta_pattern_bind_name(ta_pattern_walk *walk, const ta_pattern_name_binding *bind)
 {
     ta_ir *ir = walk->ir;
@@ -208,21 +287,38 @@ static uint32_t ta_pattern_bind_name(ta_pattern_walk *walk, const ta_pattern_nam
     if (ta_tree_name_is(walk->lowering, &bind->name, ta_text("eval")) ||
         ta_tree_name_is(walk->lowering, &bind->name, ta_text("arguments")))
         return (void)ta_tree_early_error(walk->lowering, &bind->name, "Unexpected eval or arguments in strict mode"), 0;
+    /* A reserved word, or one strict code reserves (12.7.2), is never a name a pattern binds or assigns. */
+    static const char *const strict_reserved[] = {
+        "implements", "interface", "package", "private", "protected", "public", "static",
+    };
+    ta_bytes text = ta_tree_text(walk->lowering, &bind->name);
+    bool reserved = ta_reserved_binding(text);
+    for (size_t i = 0; !reserved && i < sizeof strict_reserved / sizeof strict_reserved[0]; ++i)
+        reserved = ta_equal(text, ta_text(strict_reserved[i]));
+    if (reserved) return (void)ta_tree_early_error(walk->lowering, &bind->name, "Unexpected reserved word in strict mode"), 0;
     uint8_t type = ir->nodes[bind->value].type;
     if (type == TA_VOID || type == TA_IR_NEVER) return 0;
+    /* A var a catch parameter of its name shadows writes the parameter (Annex B.3.4; the resolve
+     * pass gives its identifier a reference to it). */
+    bool assigning = walk->kind == TA_TREE_BIND_ASSIGN;
+    if (walk->kind == TA_TREE_BIND_VAR) {
+        uint32_t caught = ta_pattern_binding(walk, &bind->name, false);
+        assigning = caught != TA_RESOLVE_NONE && walk->lowering->resolved->bindings[caught].kind == TA_BIND_CATCH;
+    }
     /* A module binding is a global (lower-tree-module.c): a declaration initializes it. */
-    uint32_t global = ta_pattern_binding(walk, &bind->name, walk->kind != TA_TREE_BIND_ASSIGN);
+    uint32_t global = ta_pattern_binding(walk, &bind->name, !assigning);
     if (ta_tree_module_binding(walk->lowering, global)) {
-        if (walk->kind == TA_TREE_BIND_ASSIGN) {
+        if (assigning) {
             uint8_t kind = walk->lowering->resolved->bindings[global].kind;
-            if (kind == TA_BIND_CONST) return 0;
+            /* A script's const is the realm's, whose write throws the TypeError itself. */
+            if (kind == TA_BIND_CONST && !ta_tree_script_binding(walk->lowering, global)) return 0;
         }
         return ta_tree_module_write(walk->lowering, &(ta_tree_module_store){global, bind->value,
-            ta_tree_site(walk->lowering, &bind->name), walk->kind != TA_TREE_BIND_ASSIGN});
+            ta_tree_site(walk->lowering, &bind->name), !assigning});
     }
-    if (walk->kind == TA_TREE_BIND_ASSIGN) {
+    if (assigning) {
         uint32_t binding = ta_pattern_binding(walk, &bind->name, false);
-        if (binding == TA_RESOLVE_NONE) return 0;
+        if (binding == TA_RESOLVE_NONE || ta_tree_session_var(walk->lowering, binding)) return ta_pattern_undeclared_write(walk, bind);
         uint8_t kind = walk->lowering->resolved->bindings[binding].kind;
         const ta_tree_local *local = ta_pattern_find_local(walk, binding);
         /* A const already initialized in this function (its local exists, as a read's does): the
@@ -239,6 +335,10 @@ static uint32_t ta_pattern_bind_name(ta_pattern_walk *walk, const ta_pattern_nam
     if (walk->kind == TA_TREE_BIND_VAR) {
         uint32_t binding = ta_pattern_binding(walk, &bind->name, true);
         if (binding == TA_RESOLVE_NONE) return 0;
+        if (ta_tree_session_var(walk->lowering, binding)) {
+            ta_tree_name session = ta_tree_session_name(walk->lowering, ta_tree_text(walk->lowering, &bind->name));
+            return session.kind == TA_TREE_NAME_SESSION ? ta_tree_name_write(walk->lowering, &session, bind->value) : 0;
+        }
         const ta_tree_local *local = ta_pattern_find_local(walk, binding);
         if (local != NULL && local->cell)
             return ta_tree_name_write(walk->lowering, &(ta_tree_name){TA_TREE_NAME_CELL, TA_DYNAMIC, local->slot, 0}, bind->value);
@@ -266,9 +366,27 @@ static uint32_t ta_pattern_bind_name(ta_pattern_walk *walk, const ta_pattern_nam
 static bool ta_pattern_prepare(ta_pattern_walk *walk, const tinyparse_tree_cursor_storage *target, ta_pattern_reference *reference)
 {
     *reference = (ta_pattern_reference){0};
+    if (walk->kind == TA_TREE_BIND_ASSIGN && ta_pattern_symbol(walk, target) == TA_GRAMMAR_identifier &&
+        ta_pattern_binding(walk, target, false) == TA_RESOLVE_NONE) {
+        /* An undeclared name: whether the realm has it, asked as its reference is evaluated. */
+        ta_tree_name name = ta_tree_session_name(walk->lowering, ta_tree_text(walk->lowering, target));
+        if (name.kind == TA_TREE_NAME_SESSION) return true;
+        name = ta_tree_global_name(walk->lowering, target);
+        if (name.kind != TA_TREE_NAME_GLOBAL) return true;
+        uint32_t present = ta_pattern_local(walk, TA_DYNAMIC);
+        if (present == UINT32_MAX) return false;
+        ta_ir_attach(walk->ir, walk->frames[walk->depth - 1].list,
+                     ta_pattern_set(walk, (ta_pattern_store){present, TA_DYNAMIC, ta_tree_global_present(walk->lowering, &name)}));
+        reference->present = present + 1;
+        return true;
+    }
     if (walk->kind != TA_TREE_BIND_ASSIGN || ta_pattern_symbol(walk, target) != TA_GRAMMAR_member_or_call) return true;
     ta_tree_reference member;
-    if (!ta_tree_member_reference(walk->lowering, target, &member)) return false;
+    uint32_t pushed;
+    if (!ta_pattern_mark(walk, target, &pushed)) return false;
+    bool referenced = ta_tree_member_reference(walk->lowering, target, &member);
+    walk->lowering->frame_count -= pushed;
+    if (!referenced) return false;
     reference->object = ta_pattern_local(walk, TA_DYNAMIC);
     reference->key = ta_pattern_local(walk, TA_DYNAMIC);
     if (reference->object == UINT32_MAX || reference->key == UINT32_MAX) return false;
@@ -286,12 +404,12 @@ static void ta_pattern_unwrap(const ta_pattern_walk *walk, tinyparse_tree_cursor
     for (;;) {
         ta_grammar_symbol symbol = ta_pattern_symbol(walk, target);
         if (symbol == TA_GRAMMAR_binding_target) {
-            ta_pattern_first_child(target);
+            ta_pattern_first_child(walk, target);
             continue;
         }
         if (symbol != TA_GRAMMAR_parenthesized_expression || walk->kind != TA_TREE_BIND_ASSIGN) return;
         tinyparse_tree_cursor_storage inner = *target;
-        if (!ta_pattern_first_child(&inner)) return;
+        if (!ta_pattern_first_child(walk, &inner)) return;
         while (ta_pattern_symbol(walk, &inner) == TA_GRAMMAR_TOKEN_LEFT_PARENTHESIS)
             if (!tinyparse_tree_cursor_goto_next_sibling((tinyparse_tree_cursor *)&inner)) return;
         ta_grammar_symbol within = ta_pattern_symbol(walk, &inner);
@@ -316,12 +434,12 @@ static bool ta_pattern_read_element(const ta_pattern_walk *walk, const tinyparse
     *element = (ta_pattern_element){.target = *node};
     ta_grammar_symbol symbol = ta_pattern_symbol(walk, node);
     if (symbol == TA_GRAMMAR_array_element) {
-        if (!ta_pattern_first_child(&element->target)) return false;
+        if (!ta_pattern_first_child(walk, &element->target)) return false;
         symbol = ta_pattern_symbol(walk, &element->target);
     }
     if (symbol == TA_GRAMMAR_pattern_element || symbol == TA_GRAMMAR_formal_parameter) {
         tinyparse_tree_cursor_storage first = *node;
-        if (!ta_pattern_first_child(&first)) return false;
+        if (!ta_pattern_first_child(walk, &first)) return false;
         ta_grammar_symbol head = ta_pattern_symbol(walk, &first);
         if (head == TA_GRAMMAR_rest_pattern || head == TA_GRAMMAR_rest_parameter) return ta_pattern_read_element(walk, &first, element);
         /* TypeScript's parameter puts decorators and modifiers before its pattern field. */
@@ -333,7 +451,7 @@ static bool ta_pattern_read_element(const ta_pattern_walk *walk, const tinyparse
     } else if (symbol == TA_GRAMMAR_rest_pattern || symbol == TA_GRAMMAR_rest_parameter) {
         element->rest = true;
         tinyparse_tree_cursor_storage child = *node;
-        if (!ta_pattern_first_child(&child)) return false;
+        if (!ta_pattern_first_child(walk, &child)) return false;
         while (ta_pattern_symbol(walk, &child) != TA_GRAMMAR_binding_target)
             if (!tinyparse_tree_cursor_goto_next_sibling((tinyparse_tree_cursor *)&child)) return false;
         element->target = child;
@@ -354,7 +472,33 @@ static bool ta_pattern_read_element(const ta_pattern_walk *walk, const tinyparse
     }
     ta_pattern_unwrap(walk, &element->target);
     /* A rest binds a name or, in an array, a pattern; never with a default. */
-    return !element->rest || !element->has_initializer;
+    if (element->rest && element->has_initializer)
+        return ta_tree_early_error(walk->lowering, node, "Rest element may not have a default initializer");
+    return true;
+}
+
+/* Whether a member chain has an optional link (a?.b): never an assignment target (13.15.1). */
+static bool ta_pattern_optional_chain(const ta_pattern_walk *walk, const tinyparse_tree_cursor_storage *target)
+{
+    tinyparse_tree_cursor_storage link = *target;
+    for (bool more = ta_pattern_first_child(walk, &link); more; more = tinyparse_tree_cursor_goto_next_sibling((tinyparse_tree_cursor *)&link)) {
+        if (ta_pattern_symbol(walk, &link) != TA_GRAMMAR_call_tail) continue;
+        tinyparse_tree_cursor_storage token = link;
+        if (ta_pattern_first_child(walk, &token) && ta_pattern_symbol(walk, &token) == TA_GRAMMAR_TOKEN_QUESTION_DOT) return true;
+    }
+    return false;
+}
+
+/* An element's target that is not a name, a pattern or (in an assignment) a member: an early error
+ * where the grammar says it is one (13.15.1: a parenthesized pattern or expression, an optional
+ * chain, a rest with an initializer), else a refusal. False either way. */
+static bool ta_pattern_bad_target(ta_pattern_walk *walk, const ta_pattern_element *element)
+{
+    ta_grammar_symbol target = ta_pattern_symbol(walk, &element->target);
+    bool invalid = walk->kind == TA_TREE_BIND_ASSIGN &&
+        (target == TA_GRAMMAR_parenthesized_expression || (element->rest && target == TA_GRAMMAR_assignment_expression) ||
+         (target == TA_GRAMMAR_member_or_call && ta_pattern_optional_chain(walk, &element->target)));
+    return invalid ? ta_tree_early_error(walk->lowering, &element->target, "Invalid destructuring assignment target") : false;
 }
 
 /* The value in slot replaced by the initializer's when it is undefined. */
@@ -463,7 +607,7 @@ static bool ta_pattern_push(ta_pattern_walk *walk, const tinyparse_tree_cursor_s
     ta_pattern_frame *frame = &walk->frames[walk->depth++];
     *frame = (ta_pattern_frame){.child = *node, .source = source, .first_key = walk->key_count,
         .array = symbol == TA_GRAMMAR_array_pattern || symbol == TA_GRAMMAR_array};
-    frame->has_child = ta_pattern_first_child(&frame->child);
+    frame->has_child = ta_pattern_first_child(walk, &frame->child);
     frame->list = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_VOID});
     if (!frame->array) {
         /* An object pattern with a rest keeps its keys for it. */
@@ -472,7 +616,7 @@ static bool ta_pattern_push(ta_pattern_walk *walk, const tinyparse_tree_cursor_s
         while (more) {
             tinyparse_tree_cursor_storage inner = member;
             ta_grammar_symbol kind = ta_pattern_symbol(walk, &member);
-            if ((kind == TA_GRAMMAR_pattern_property || kind == TA_GRAMMAR_object_member) && ta_pattern_first_child(&inner)) {
+            if ((kind == TA_GRAMMAR_pattern_property || kind == TA_GRAMMAR_object_member) && ta_pattern_first_child(walk, &inner)) {
                 ta_grammar_symbol first = ta_pattern_symbol(walk, &inner);
                 if (first == TA_GRAMMAR_rest_pattern || first == TA_GRAMMAR_spread_element) frame->rest_keys = true;
             }
@@ -603,13 +747,35 @@ static uint32_t ta_pattern_guard(ta_pattern_walk *walk, const ta_pattern_frame *
     return ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_VOID, .body = {statements, 2}});
 }
 
+/* An array pattern a generator's return can leave from (ta_pattern_mark): its guarded code in the
+ * cleanup's entry, the kind normal before it; after it, an exit closes the iterator when it is not
+ * done (IteratorClose of a return completion: what the close throws, or a result that is not an
+ * object, is thrown) and goes on through the dispatch. */
+static uint32_t ta_pattern_cleanup(ta_pattern_walk *walk, const ta_pattern_frame *frame, uint32_t guarded)
+{
+    ta_ir *ir = walk->ir;
+    uint32_t entry = frame->cleanup, kind = ir->nodes[entry].index;
+    uint32_t method = ta_pattern_local(walk, TA_DYNAMIC);
+    if (method == UINT32_MAX) return 0;
+    uint32_t closing = ta_pattern_return(walk, frame, method);
+    if (closing == 0) return 0;
+    ta_ir_attach(ir, entry, guarded);
+    uint32_t statements[] = {
+        ta_pattern_set(walk, (ta_pattern_store){kind, TA_BOOLEAN, ta_pattern_boolean(walk, 0)}),
+        entry,
+        ta_pattern_when(walk, ta_pattern_get(walk, kind, TA_BOOLEAN), (ta_ir_children){&closing, 1}),
+        entry + 1,
+    };
+    return ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_VOID, .body = {statements, 4}});
+}
+
 /* An object pattern's property key: a constant, or a computed key's ToPropertyKey; kept in a
  * local when the pattern has a rest. */
 static uint32_t ta_pattern_key(ta_pattern_walk *walk, ta_pattern_frame *frame, const tinyparse_tree_cursor_storage *key)
 {
     ta_ir *ir = walk->ir;
     tinyparse_tree_cursor_storage inner = *key;
-    if (ta_pattern_symbol(walk, &inner) == TA_GRAMMAR_property_key && !ta_pattern_first_child(&inner)) return 0;
+    if (ta_pattern_symbol(walk, &inner) == TA_GRAMMAR_property_key && !ta_pattern_first_child(walk, &inner)) return 0;
     ta_grammar_symbol symbol = ta_pattern_symbol(walk, &inner);
     uint32_t value;
     if (symbol == TA_GRAMMAR_identifier_name || symbol == TA_GRAMMAR_identifier) {
@@ -660,13 +826,17 @@ static bool ta_pattern_property(ta_pattern_walk *walk, const tinyparse_tree_curs
     const ta_tree_lowering *lowering = walk->lowering;
     ta_pattern_frame *frame = &walk->frames[walk->depth - 1];
     tinyparse_tree_cursor_storage inner = *member, key = *member, value = *member;
-    if (!ta_pattern_first_child(&inner)) return false;
+    if (!ta_pattern_first_child(walk, &inner)) return false;
     ta_grammar_symbol first = ta_pattern_symbol(walk, &inner);
     if (first == TA_GRAMMAR_rest_pattern || first == TA_GRAMMAR_spread_element) {
         if (!ta_pattern_read_element(walk, &inner, element)) return false;
         /* An object rest binds a name or, in an assignment, a member: never a pattern. */
-        return !ta_pattern_is_pattern(walk, &element->target);
+        if (ta_pattern_is_pattern(walk, &element->target))
+            return ta_tree_early_error(walk->lowering, &element->target, "Invalid destructuring assignment target");
+        return true;
     }
+    /* A method, getter or setter makes the object literal no pattern (13.15.1). */
+    if (first == TA_GRAMMAR_method_definition) return ta_tree_early_error(walk->lowering, member, "Invalid destructuring assignment target");
     tinyparse_tree_cursor_storage holder = *member;
     if (first == TA_GRAMMAR_pair) {
         holder = inner;
@@ -693,6 +863,7 @@ static bool ta_pattern_advance(ta_pattern_walk *walk)
     if (!frame->has_child) {
         uint32_t finished = frame->list;
         if (frame->array) finished = ta_pattern_guard(walk, frame);
+        if (finished != 0 && frame->array && frame->cleanup != 0) finished = ta_pattern_cleanup(walk, frame, finished);
         if (finished == 0) return false;
         walk->key_count = frame->first_key;
         --walk->depth;
@@ -723,7 +894,8 @@ static bool ta_pattern_advance(ta_pattern_walk *walk)
             tinyparse_tree_cursor_storage after = frame->child;
             do {
                 ta_grammar_symbol next = ta_pattern_symbol(walk, &after);
-                if (next == TA_GRAMMAR_TOKEN_COMMA || next == TA_GRAMMAR_pattern_element || next == TA_GRAMMAR_array_element) return false;
+                if (next == TA_GRAMMAR_TOKEN_COMMA || next == TA_GRAMMAR_pattern_element || next == TA_GRAMMAR_array_element)
+                    return ta_tree_early_error(walk->lowering, &node, "Rest element must be last element");
             } while (tinyparse_tree_cursor_goto_next_sibling((tinyparse_tree_cursor *)&after));
         }
     } else {
@@ -735,14 +907,17 @@ static bool ta_pattern_advance(ta_pattern_walk *walk)
             tinyparse_tree_cursor_storage after = frame->child;
             do {
                 ta_grammar_symbol next = ta_pattern_symbol(walk, &after);
-                if (next == TA_GRAMMAR_pattern_property || next == TA_GRAMMAR_object_member) return false;
+                if (next == TA_GRAMMAR_pattern_property || next == TA_GRAMMAR_object_member || next == TA_GRAMMAR_TOKEN_COMMA)
+                    return ta_tree_early_error(walk->lowering, &node, "Rest element must be last element");
             } while (tinyparse_tree_cursor_goto_next_sibling((tinyparse_tree_cursor *)&after));
         }
     }
     bool nested = ta_pattern_is_pattern(walk, &element.target);
     ta_grammar_symbol target = ta_pattern_symbol(walk, &element.target);
     if (!nested && target != TA_GRAMMAR_identifier && !(walk->kind == TA_TREE_BIND_ASSIGN && target == TA_GRAMMAR_member_or_call))
-        return false;
+        return ta_pattern_bad_target(walk, &element);
+    if (!nested && target == TA_GRAMMAR_member_or_call && ta_pattern_optional_chain(walk, &element.target))
+        return ta_pattern_bad_target(walk, &element);
     ta_pattern_reference reference;
     if (!nested && !ta_pattern_prepare(walk, &element.target, &reference)) return false;
     frame = &walk->frames[walk->depth - 1];
@@ -766,7 +941,8 @@ static bool ta_pattern_advance(ta_pattern_walk *walk)
         statement = ta_ir_drop(ir, (ta_ir_drop_fields){.value =
             ta_pattern_intrinsic(walk, (ta_pattern_call_fields){TA_INTRINSIC_PROPERTY_WRITE, TA_DYNAMIC, (ta_ir_children){written, 3}})});
     } else {
-        statement = ta_pattern_bind_name(walk, &(ta_pattern_name_binding){.name = element.target, .value = value});
+        statement = ta_pattern_bind_name(walk, &(ta_pattern_name_binding){.name = element.target, .value = value,
+            .present = reference.present});
     }
     if (statement == 0) return false;
     ta_ir_attach(ir, walk->frames[walk->depth - 1].list, statement);
@@ -814,15 +990,15 @@ bool ta_tree_bind(ta_tree_lowering *lowering, const ta_tree_bind_request *bindin
                 ta_pattern_intrinsic(&walk, (ta_pattern_call_fields){TA_INTRINSIC_PROPERTY_WRITE, TA_DYNAMIC, (ta_ir_children){written, 3}})});
         } else
             statement = ta_pattern_bind_name(&walk, &(ta_pattern_name_binding){.name = element.target,
-                .value = ta_pattern_get(&walk, slot, TA_DYNAMIC)});
+                .value = ta_pattern_get(&walk, slot, TA_DYNAMIC), .present = reference.present});
         if (statement == 0) return false;
         ta_ir_attach(ir, root, statement);
-        return ta_tree_push(lowering, root);
+        return ta_pattern_done(&walk, ta_tree_push(lowering, root));
     }
     if (!ta_pattern_push(&walk, &element.target, slot)) return false;
     while (walk.depth > 1)
         if (!ta_pattern_advance(&walk) || ir->failed) return false;
-    return ta_tree_push(lowering, root);
+    return ta_pattern_done(&walk, ta_tree_push(lowering, root));
 }
 
 /* Coverage: the walk does not enter a pattern (its caller binds it with ta_tree_bind), but every

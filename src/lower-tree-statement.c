@@ -238,8 +238,8 @@ static bool ta_tree_loop(uint16_t symbol)
     return symbol == TA_GRAMMAR_while_statement || symbol == TA_GRAMMAR_do_statement || symbol == TA_GRAMMAR_for_statement;
 }
 
-/* A cleanup: a try with a finally whose try block or catch is being walked, or a for-of whose body
- * is (IteratorClose). A branch out of it goes through its entry block: the entry (a try's state[0],
+/* A cleanup: a try with a finally whose try block or catch is being walked, a for-of whose body
+ * is (IteratorClose), or a block with using declarations (DisposeResources). A branch out of it goes through its entry block: the entry (a try's state[0],
  * a for-of's state[2]) holds, in its unused index, the first of its locals, the completion's kind
  * and then a thrown value; the dispatch is the node made right after the entry. */
 static uint32_t ta_tree_cleanup_entry(const ta_tree_lowering *lowering, uint32_t frame)
@@ -248,6 +248,9 @@ static uint32_t ta_tree_cleanup_entry(const ta_tree_lowering *lowering, uint32_t
     uint16_t above = frame + 1 < lowering->frame_count ? lowering->frames[frame + 1].symbol : 0;
     if (at->symbol == TA_GRAMMAR_try_statement) return above == TA_GRAMMAR_finally_clause ? 0 : at->state[0];
     if (at->symbol == TA_GRAMMAR_for_statement) return above == TA_GRAMMAR_for_in_of ? 0 : at->state[2];
+    if (at->symbol == TA_GRAMMAR_statement_block) return at->state[2];
+    /* An open array pattern's marker (lower-tree-pattern.c): a return closes its iterator. */
+    if (at->symbol == TA_GRAMMAR_array_pattern) return at->state[2];
     return 0;
 }
 
@@ -256,8 +259,7 @@ static bool ta_tree_cleanup(const ta_tree_lowering *lowering, uint32_t frame)
     return ta_tree_cleanup_entry(lowering, frame) != 0;
 }
 
-/* A cleanup's entry block and dispatch, made together; the kind local's slot in the entry. */
-static uint32_t ta_tree_open_cleanup(ta_tree_lowering *lowering)
+uint32_t ta_tree_open_cleanup(ta_tree_lowering *lowering)
 {
     ta_ir *ir = &lowering->ir;
     uint32_t kind = ta_tree_temporary(lowering, TA_BOOLEAN);
@@ -380,20 +382,6 @@ static bool ta_tree_branch(ta_tree_lowering *lowering, ta_tree_frame *frame)
 
 /* ---- Blocks, declarations and simple statements. */
 
-/* Whether a block between a var's declaration and its function's scope declares its name lexically,
- * an early error (ECMA-262 14.2.1). */
-static bool ta_tree_var_conflicts(const ta_resolved_source *resolved, uint32_t binding)
-{
-    const ta_resolved_binding *var = &resolved->bindings[binding];
-    uint32_t inner = TA_RESOLVE_NONE;
-    for (uint32_t scope = 0; scope < resolved->scope_count; ++scope)
-        if (resolved->scopes[scope].start <= var->start && var->start < resolved->scopes[scope].end) inner = scope;
-    for (uint32_t scope = inner; scope != TA_RESOLVE_NONE && scope != var->scope; scope = resolved->scopes[scope].parent)
-        for (uint32_t other = resolved->scopes[scope].first_binding; other != TA_RESOLVE_NONE; other = resolved->bindings[other].next)
-            if (ta_equal(resolved->bindings[other].name, var->name)) return true;
-    return false;
-}
-
 /* The function's var bindings, declared at its start and set to undefined (a fresh local holds 0
  * bits), so a use before the declaration reads them. */
 static bool ta_tree_hoist(ta_tree_lowering *lowering)
@@ -403,8 +391,6 @@ static bool ta_tree_hoist(ta_tree_lowering *lowering)
     uint32_t scope = resolved->functions[lowering->function].scope;
     for (uint32_t binding = resolved->scopes[scope].first_binding; binding != TA_RESOLVE_NONE; binding = resolved->bindings[binding].next) {
         if (resolved->bindings[binding].kind != TA_BIND_VAR) continue;
-        if (ta_tree_var_conflicts(resolved, binding))
-            return ta_tree_early_error(lowering, &lowering->frames[0].node, "a var redeclares a lexical name of an enclosing block");
         /* A captured var's cell is made by the prologue, holding undefined: that is its declaration. */
         if (resolved->bindings[binding].captured) continue;
         /* A var declared again names the same variable, which it does not set (ECMA-262 14.3.2.1). */
@@ -531,11 +517,16 @@ static bool ta_tree_declarator_enter(ta_tree_lowering *lowering, ta_tree_frame *
     return true;
 }
 
+static bool ta_tree_using_declarator(ta_tree_lowering *lowering, ta_tree_frame *frame);
+static uint32_t ta_tree_using_form(const ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node);
+static bool ta_tree_async_body(const ta_tree_lowering *lowering);
+
 static bool ta_tree_declarator_leave(ta_tree_lowering *lowering, ta_tree_frame *frame)
 {
     ta_ir_children values = ta_tree_values(lowering, frame);
     if (values.count > 1) return false;
     tinyparse_tree_cursor_storage kind = lowering->frames[lowering->frame_count - 2].node;
+    if (ta_tree_using_form(lowering, &kind) != 0) return ta_tree_using_declarator(lowering, frame);
     if (!ta_tree_child(lowering, TA_GRAMMAR_FIELD_kind, &kind)) return false;
     ta_grammar_symbol symbol = ta_symbol(lowering->syntax, (tinyparse_tree_cursor *)&kind);
     /* A var without an initializer does nothing here: its local was declared at the function's
@@ -711,6 +702,12 @@ static bool ta_tree_for_head(ta_tree_lowering *lowering, ta_tree_frame *frame)
 /* A labeled statement: a block a break to its label leaves. */
 static bool ta_tree_labeled_enter(ta_tree_lowering *lowering, ta_tree_frame *frame)
 {
+    /* A label inside a statement of the same label is an early error (14.13.1, ContainsDuplicateLabels). */
+    ta_bytes name = ta_tree_label(lowering, &frame->node);
+    for (uint32_t at = 0; at + 1 < lowering->frame_count; ++at)
+        if (lowering->frames[at].symbol == TA_GRAMMAR_labeled_statement &&
+            ta_equal(ta_tree_label(lowering, &lowering->frames[at].node), name))
+            return ta_tree_early_error(lowering, &frame->node, "a label inside a statement of the same label");
     frame->state[0] = ta_ir_block(&lowering->ir, (ta_ir_block_fields){.type = TA_VOID});
     frame->visit = TA_TREE_FIELD;
     frame->field = TA_GRAMMAR_FIELD_body;
@@ -979,7 +976,15 @@ static bool ta_tree_try(ta_tree_lowering *lowering, ta_tree_frame *frame)
         ta_ir_attach(ir, done, values.nodes[1]);
         inner = done;
     }
-    if (frame->state[0] == 0) return ta_tree_push(lowering, inner);
+    if (frame->state[0] == 0) {
+        /* Neither the block nor the handler completes (each returns, throws or branches out): nor does
+         * the statement, which a typed function's last statement may then be. */
+        if (caught && ir->nodes[values.nodes[0]].type == TA_IR_NEVER && ir->nodes[values.nodes[1]].type == TA_IR_NEVER) {
+            uint32_t never = ta_ir_unreachable(ir, (ta_ir_unreachable_fields){0});
+            inner = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_IR_NEVER, .body = {(uint32_t[]){inner, never}, 2}});
+        }
+        return ta_tree_push(lowering, inner);
+    }
     uint32_t entry = frame->state[0], dispatch = entry + 1;
     uint32_t kind = ir->nodes[entry].index, thrown = kind + 1;
     uint32_t normal = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_IR_NEVER, .body = {(uint32_t[]){
@@ -1027,8 +1032,19 @@ static bool ta_tree_for_in(const ta_tree_lowering *lowering, const tinyparse_tre
         ta_symbol(lowering->syntax, (tinyparse_tree_cursor *)&operator) == TA_GRAMMAR_kw_in;
 }
 
-/* A for statement's head, the for_in_of or for_classic child; false for for await, which only an
- * async function has. */
+/* Whether a for statement is a for await (14.7.5): its await keyword before the head. */
+static bool ta_tree_for_awaits(const ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node)
+{
+    tinyparse_tree_cursor_storage child = *node;
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&child;
+    if (!tinyparse_tree_cursor_goto_first_child(cursor)) return false;
+    do if (ta_symbol(lowering->syntax, cursor) == TA_GRAMMAR_kw_await) return true;
+    while (tinyparse_tree_cursor_goto_next_sibling(cursor));
+    return false;
+}
+
+/* A for statement's head, the for_in_of or for_classic child; false for a for await outside an
+ * async body (its await yields the body's generator). */
 static bool ta_tree_for_head_of(const ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node, tinyparse_tree_cursor_storage *head)
 {
     *head = *node;
@@ -1036,7 +1052,7 @@ static bool ta_tree_for_head_of(const ta_tree_lowering *lowering, const tinypars
     if (!tinyparse_tree_cursor_goto_first_child(cursor)) return false;
     do {
         ta_grammar_symbol symbol = ta_symbol(lowering->syntax, cursor);
-        if (symbol == TA_GRAMMAR_kw_await) return false;
+        if (symbol == TA_GRAMMAR_kw_await && lowering->body->generator == 0) return false;
         if (symbol == TA_GRAMMAR_for_in_of || symbol == TA_GRAMMAR_for_classic) return true;
     } while (tinyparse_tree_cursor_goto_next_sibling(cursor));
     return false;
@@ -1067,16 +1083,18 @@ static uint32_t ta_tree_set(ta_ir *ir, uint32_t slot, uint32_t value)
 }
 
 /* IteratorClose for a completion that is not a throw: the iterator's return method, when it has
- * one, called with no arguments and its result required to be an object. */
-static uint32_t ta_tree_close(ta_tree_lowering *lowering, uint32_t base)
+ * one, called with no arguments and its result required to be an object; a for await's
+ * (AsyncIteratorClose, 7.4.13) awaits the result first. */
+static uint32_t ta_tree_close(ta_tree_lowering *lowering, uint32_t base, bool awaits)
 {
     ta_ir *ir = &lowering->ir;
     uint32_t iterator = base + TA_TREE_OF_ITERATOR, method = base + TA_TREE_OF_METHOD, offset;
     if (!ta_intern_string((ta_emitter){lowering->place, lowering->body}, (ta_string_request){.literal = (ta_literal){.kind = TA_WORD, .text = ta_text("return")}}, &offset)) return 0;
     uint32_t key = ta_ir_box(ir, ta_tree_constant(ir, (int32_t)offset, TA_STRING), 0);
     uint32_t read = ta_tree_call(ir, TA_INTRINSIC_PROPERTY_READ, (ta_ir_children){(uint32_t[]){ta_tree_get(ir, iterator, TA_DYNAMIC), key}, 2});
-    uint32_t call = ta_tree_call(ir, TA_INTRINSIC_REQUIRE_OBJECT, (ta_ir_children){(uint32_t[]){
-        ta_ir_dispatch_none(ir, (ta_ir_dispatch_none_parameters){.receiver = iterator, .method = method, .padding = lowering->program->arity})}, 1});
+    uint32_t returned = ta_ir_dispatch_none(ir, (ta_ir_dispatch_none_parameters){.receiver = iterator, .method = method, .padding = lowering->program->arity});
+    if (awaits) returned = ta_tree_await(lowering, returned, 0);
+    uint32_t call = ta_tree_call(ir, TA_INTRINSIC_REQUIRE_OBJECT, (ta_ir_children){&returned, 1});
     uint32_t dropped = ta_ir_drop(ir, (ta_ir_drop_fields){.value = call});
     uint32_t has = ta_ir_unary(ir, (ta_ir_unary_fields){.opcode = TA_OP_I32_EQZ, .type = TA_BOOLEAN,
         .operand = ta_ir_nullish_local(ir, (ta_ir_nullish_local_parameters){.slot = method})});
@@ -1138,6 +1156,49 @@ static bool ta_tree_of_parts(ta_tree_lowering *lowering, const ta_tree_loop_head
         ta_tree_set(ir, value, ta_tree_call(ir, TA_INTRINSIC_ITER_STEP, (ta_ir_children){(uint32_t[]){ta_tree_get(ir, cursor, TA_ITERATOR)}, 1})),
         ta_tree_when(ir, end, (ta_ir_children){ended, 7})}, 2}});
     return ta_tree_push(lowering, start) && ta_tree_push(lowering, step);
+}
+
+/* A for await's first step and each step (14.7.5.6, 7.4.3 GetIterator(obj, async)): at the first,
+ * the iterator from @@asyncIterator, or else from @@iterator, whose results the loop then takes as
+ * CreateAsyncFromSyncIterator gives them (27.1.6): each next result awaited unless the iterator is
+ * sync, each value awaited when it is. The sync flag is the local after the for-of's. */
+static bool ta_tree_of_await_parts(ta_tree_lowering *lowering, const ta_tree_loop_head *head)
+{
+    ta_ir *ir = &lowering->ir;
+    uint32_t base = head->base, source = base + TA_TREE_OF_SOURCE, cursor = base + TA_TREE_OF_CURSOR;
+    uint32_t iterator = base + TA_TREE_OF_ITERATOR, method = base + TA_TREE_OF_METHOD, value = base + TA_TREE_OF_VALUE;
+    uint32_t sync = base + TA_TREE_OF_LOCALS, arity = lowering->program->arity;
+    uint32_t start = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_VOID, .body = {(uint32_t[]){
+        ta_tree_set(ir, source, ta_ir_box(ir, head->right, 0)),
+        ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = cursor, .variable = TA_ITERATOR, .value = ta_tree_constant(ir, 0, TA_ITERATOR)})}, 2}});
+    uint32_t from_sync = ta_tree_set(ir, method, ta_ir_protocol_read(ir, (ta_ir_protocol_read_parameters){.receiver = source, .kind = TA_SYMBOL,
+        .key = TA_WELL_KNOWN_ITERATOR}));
+    uint32_t open[] = {
+        ta_tree_set(ir, method, ta_ir_protocol_read(ir, (ta_ir_protocol_read_parameters){.receiver = source, .kind = TA_SYMBOL,
+            .key = TA_WELL_KNOWN_ASYNCITERATOR})),
+        ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = sync, .variable = TA_BOOLEAN, .value = ta_ir_nullish_local(ir,
+            (ta_ir_nullish_local_parameters){.slot = method})}),
+        ta_tree_when(ir, ta_tree_get(ir, sync, TA_BOOLEAN), (ta_ir_children){&from_sync, 1}),
+        ta_tree_set(ir, iterator, ta_tree_call(ir, TA_INTRINSIC_REQUIRE_OBJECT, (ta_ir_children){(uint32_t[]){
+            ta_ir_dispatch_none(ir, (ta_ir_dispatch_none_parameters){.receiver = source, .method = method, .padding = arity})}, 1})),
+        ta_tree_set(ir, method, ta_ir_protocol_read(ir, (ta_ir_protocol_read_parameters){.receiver = iterator, .kind = TA_STRING, .key = TA_FIELD_NEXT}))};
+    uint32_t result = ta_ir_dispatch_none(ir, (ta_ir_dispatch_none_parameters){.receiver = iterator, .method = method, .padding = arity});
+    uint32_t awaited = ta_tree_set(ir, value, ta_tree_await(lowering, ta_tree_get(ir, value, TA_DYNAMIC), 0));
+    uint32_t value_awaited = ta_tree_set(ir, value, ta_tree_await(lowering, ta_tree_get(ir, value, TA_DYNAMIC), 0));
+    uint32_t not_sync = ta_ir_unary(ir, (ta_ir_unary_fields){.opcode = TA_OP_I32_EQZ, .type = TA_BOOLEAN, .operand = ta_tree_get(ir, sync, TA_BOOLEAN)});
+    uint32_t done = ta_tree_truth(lowering, ta_ir_protocol_read(ir, (ta_ir_protocol_read_parameters){.receiver = value, .kind = TA_STRING, .key = TA_FIELD_DONE}), 0);
+    uint32_t steps[] = {
+        ta_tree_when(ir, ta_tree_is(ir, cursor, 0), (ta_ir_children){open, 5}),
+        ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = cursor, .variable = TA_ITERATOR, .value = ta_tree_constant(ir, TA_TREE_OF_STEPPING, TA_ITERATOR)}),
+        ta_tree_set(ir, value, result),
+        ta_tree_when(ir, not_sync, (ta_ir_children){&awaited, 1}),
+        ta_tree_set(ir, value, ta_tree_call(ir, TA_INTRINSIC_REQUIRE_OBJECT, (ta_ir_children){(uint32_t[]){ta_tree_get(ir, value, TA_DYNAMIC)}, 1})),
+        ta_ir_br_if(ir, (ta_ir_br_if_fields){.label = head->exit, .condition = done}),
+        ta_tree_set(ir, value, ta_ir_protocol_read(ir, (ta_ir_protocol_read_parameters){.receiver = value, .kind = TA_STRING, .key = TA_FIELD_VALUE})),
+        ta_tree_when(ir, ta_tree_get(ir, sync, TA_BOOLEAN), (ta_ir_children){&value_awaited, 1}),
+        ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = cursor, .variable = TA_ITERATOR, .value = ta_tree_constant(ir, TA_TREE_OF_INSIDE, TA_ITERATOR)})};
+    uint32_t step = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_VOID, .body = {steps, sizeof steps / sizeof steps[0]}});
+    return !ir->failed && ta_tree_push(lowering, start) && ta_tree_push(lowering, step);
 }
 
 /* A for-in's locals: the value, the object whose names are being listed, its names, the next one's
@@ -1208,12 +1269,95 @@ static bool ta_tree_in_parts(ta_tree_lowering *lowering, const ta_tree_loop_head
     return ta_tree_push(lowering, start) && ta_tree_push(lowering, step);
 }
 
+/* Whether a for-in's or for-of's left side, with no declaration, may be assigned to (ECMA-262
+ * 13.15.1, 14.7.5.1): a name, a member (not a call, an optional chain or a tagged template), a
+ * parenthesized one, or a pattern of them. False only for a form known to be invalid. */
+static bool ta_tree_assignable(const ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node)
+{
+    const ta_syntax *syntax = lowering->syntax;
+    tinyparse_tree_cursor_storage child = *node;
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&child;
+    switch (ta_symbol(syntax, (const tinyparse_tree_cursor *)node)) {
+    case TA_GRAMMAR_identifier: case TA_GRAMMAR_array_pattern: case TA_GRAMMAR_object_pattern: case TA_GRAMMAR_binding_target:
+        return true;
+    case TA_GRAMMAR_member_or_call: {
+        bool member = false;
+        if (!tinyparse_tree_cursor_goto_first_child(cursor)) return true;
+        do {
+            if (ta_symbol(syntax, cursor) != TA_GRAMMAR_call_tail) continue;
+            tinyparse_tree_cursor_storage part = child;
+            if (!tinyparse_tree_cursor_goto_first_child((tinyparse_tree_cursor *)&part)) continue;
+            /* An optional step anywhere makes the chain no target. */
+            if (ta_symbol(syntax, (tinyparse_tree_cursor *)&part) == TA_GRAMMAR_TOKEN_QUESTION_DOT) return false;
+            tinyparse_tree_cursor_storage field = child;
+            member = ta_goto_field(syntax, (tinyparse_tree_cursor *)&field, TA_GRAMMAR_FIELD_property) ||
+                ta_symbol(syntax, (tinyparse_tree_cursor *)&part) == TA_GRAMMAR_TOKEN_LEFT_BRACKET;
+        } while (tinyparse_tree_cursor_goto_next_sibling(cursor));
+        return member;
+    }
+    case TA_GRAMMAR_parenthesized_expression: {
+        if (!tinyparse_tree_cursor_goto_first_child(cursor)) return true;
+        while (ta_symbol(syntax, cursor) == TA_GRAMMAR_TOKEN_LEFT_PARENTHESIS)
+            if (!tinyparse_tree_cursor_goto_next_sibling(cursor)) return true;
+        ta_grammar_symbol inner = ta_symbol(syntax, cursor);
+        if (inner != TA_GRAMMAR_identifier && inner != TA_GRAMMAR_member_or_call && inner != TA_GRAMMAR_parenthesized_expression) return false;
+        return ta_tree_assignable(lowering, &child);
+    }
+    case TA_GRAMMAR_array: case TA_GRAMMAR_object:
+        if (!tinyparse_tree_cursor_goto_first_child(cursor)) return true;
+        do {
+            ta_grammar_symbol symbol = ta_symbol(syntax, cursor);
+            if (symbol != TA_GRAMMAR_array_element && symbol != TA_GRAMMAR_object_member) continue;
+            tinyparse_tree_cursor_storage target = child, value;
+            if (!tinyparse_tree_cursor_goto_first_child((tinyparse_tree_cursor *)&target)) continue;
+            symbol = ta_symbol(syntax, (tinyparse_tree_cursor *)&target);
+            if (symbol == TA_GRAMMAR_pair || symbol == TA_GRAMMAR_spread_element) {
+                value = target;
+                if (!ta_goto_field(syntax, (tinyparse_tree_cursor *)&value, TA_GRAMMAR_FIELD_value)) continue;
+                target = value;
+            }
+            if (ta_symbol(syntax, (tinyparse_tree_cursor *)&target) == TA_GRAMMAR_assignment_expression) {
+                value = target;
+                if (!ta_goto_field(syntax, (tinyparse_tree_cursor *)&value, TA_GRAMMAR_FIELD_left)) continue;
+                target = value;
+            }
+            if (!ta_tree_assignable(lowering, &target)) return false;
+        } while (tinyparse_tree_cursor_goto_next_sibling(cursor));
+        return true;
+    case TA_GRAMMAR_kw_this: case TA_GRAMMAR_number: case TA_GRAMMAR_string: case TA_GRAMMAR_expression_sequence:
+        return false;
+    default:
+        return true;
+    }
+}
+
 /* The step's binding of the value to the head's left side: a declaration's names, or targets
  * that exist (ta_tree_bind). An initializer (for (var x = 1 in o), Annex B.3.5) is refused. */
 static bool ta_tree_head_bind(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *head, uint32_t value)
 {
-    tinyparse_tree_cursor_storage kind = *head, left = *head, init = *head;
-    if (ta_tree_child(lowering, TA_GRAMMAR_FIELD_init, &init) || !ta_tree_child(lowering, TA_GRAMMAR_FIELD_left, &left)) return false;
+    /* An initializer is Annex B.3.5's, for a var of a for-in in sloppy code only (14.7.5.1). */
+    tinyparse_tree_cursor_storage init = *head;
+    if (ta_tree_child(lowering, TA_GRAMMAR_FIELD_init, &init))
+        return ta_tree_early_error(lowering, &init, "a for-in or for-of declaration with an initializer");
+    uint32_t using = ta_tree_using_form(lowering, head);
+    /* for (using x of e) and for (await using x of e) with a block for their body: x a constant,
+     * the body's first resource (ta_tree_scope_enter). Neither is allowed in a for-in (14.7.5.1). */
+    if (using && ta_tree_for_in(lowering, head)) return ta_tree_early_error(lowering, head, "using in a for-in head");
+    if (using) {
+        const ta_tree_frame *loop = &lowering->frames[lowering->frame_count - 2];
+        tinyparse_tree_cursor_storage body = loop->node, left = *head;
+        if (!ta_tree_child(lowering, TA_GRAMMAR_FIELD_body, &body) ||
+            ta_symbol(lowering->syntax, (tinyparse_tree_cursor *)&body) != TA_GRAMMAR_statement_block)
+            return ta_tree_unsupported(lowering, head, "using in a for-of head whose body is not a block");
+        if (using == 2 && !ta_tree_async_body(lowering)) return ta_tree_unsupported(lowering, head, "await using outside an async function");
+        if (!ta_tree_child(lowering, TA_GRAMMAR_FIELD_left, &left)) return false;
+        return ta_tree_bind(lowering, &(ta_tree_bind_request){.target = left, .value = value, .kind = TA_TREE_BIND_CONST});
+    }
+    tinyparse_tree_cursor_storage kind = *head, left = *head;
+    if (!ta_tree_child(lowering, TA_GRAMMAR_FIELD_left, &left)) return false;
+    if (!ta_tree_child(lowering, TA_GRAMMAR_FIELD_kind, &kind) && !ta_tree_assignable(lowering, &left))
+        return ta_tree_early_error(lowering, &left, "invalid assignment target in a for-in or for-of head");
+    kind = *head;
     uint8_t binds = TA_TREE_BIND_ASSIGN;
     if (ta_tree_child(lowering, TA_GRAMMAR_FIELD_kind, &kind)) {
         ta_grammar_symbol symbol = ta_symbol(lowering->syntax, (tinyparse_tree_cursor *)&kind);
@@ -1225,6 +1369,35 @@ static bool ta_tree_head_bind(ta_tree_lowering *lowering, const tinyparse_tree_c
     return ta_tree_bind(lowering, &(ta_tree_bind_request){.target = left, .value = value, .kind = binds});
 }
 
+/* The reads, in a for-in's or for-of's expression, of the names its let, const or using head
+ * declares: in their dead zone (14.7.5.6, TDZnames), each a ReferenceError when it runs. A closure
+ * there that reads one is refused. */
+static bool ta_tree_head_dead_zone(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *head)
+{
+    tinyparse_tree_cursor_storage left = *head, right = *head;
+    if (!ta_tree_child(lowering, TA_GRAMMAR_FIELD_left, &left) || !ta_tree_child(lowering, TA_GRAMMAR_FIELD_right, &right)) return true;
+    const ta_resolved_source *resolved = lowering->resolved;
+    uint32_t from = tinyparse_tree_cursor_start_byte((tinyparse_tree_cursor *)&left), to = tinyparse_tree_cursor_end_byte((tinyparse_tree_cursor *)&left);
+    uint32_t start = tinyparse_tree_cursor_start_byte((tinyparse_tree_cursor *)&right), end = tinyparse_tree_cursor_end_byte((tinyparse_tree_cursor *)&right);
+    uint32_t low = 0, high = resolved->reference_count;
+    while (low < high) {
+        uint32_t mid = low + (high - low) / 2;
+        if (resolved->references[mid].start < start) low = mid + 1;
+        else high = mid;
+    }
+    for (uint32_t i = low; i < resolved->reference_count && resolved->references[i].start < end; ++i) {
+        uint32_t binding = resolved->references[i].binding;
+        if (binding == TA_RESOLVE_NONE) continue;
+        const ta_resolved_binding *entry = &resolved->bindings[binding];
+        if (!entry->for_head || entry->kind == TA_BIND_VAR || entry->start < from || entry->start >= to) continue;
+        if (resolved->references[i].function != lowering->function)
+            return ta_tree_unsupported(lowering, &right, "a closure in a for-in or for-of head's expression that reads the head's binding");
+        if (lowering->dead_read_count == TA_TREE_DEAD_READS) return ta_tree_unsupported(lowering, &right, "too many reads in a dead zone");
+        lowering->dead_reads[lowering->dead_read_count++] = resolved->references[i].start;
+    }
+    return true;
+}
+
 /* for_in_of: the right-hand side, once, then the loop's start and its step, which ends with the
  * binding. The walk enters nothing else of the head. */
 static bool ta_tree_in_of(ta_tree_lowering *lowering, ta_tree_frame *frame)
@@ -1234,6 +1407,16 @@ static bool ta_tree_in_of(ta_tree_lowering *lowering, ta_tree_frame *frame)
     frame->visit = TA_TREE_NONE;
     tinyparse_tree_cursor_storage right = frame->node;
     uint32_t mark = lowering->value_count;
+    /* A for-of's right side is one AssignmentExpression; a for-in's, an Expression (14.7.5). */
+    if (ta_tree_child(lowering, TA_GRAMMAR_FIELD_right, &right) && !ta_tree_for_in(lowering, &frame->node) &&
+        ta_symbol(lowering->syntax, (tinyparse_tree_cursor *)&right) == TA_GRAMMAR_expression_sequence)
+        return ta_tree_early_error(lowering, &right, "a comma expression after of");
+    /* An initializer in the head (for (var x = y in z)) is Annex B's, for sloppy code only (B.3.5). */
+    tinyparse_tree_cursor_storage init = frame->node;
+    if (ta_tree_child(lowering, TA_GRAMMAR_FIELD_init, &init))
+        return ta_tree_early_error(lowering, &init, "a for-in or for-of head may not have an initializer");
+    right = frame->node;
+    if (!ta_tree_head_dead_zone(lowering, &frame->node)) return false;
     if (!ta_tree_child(lowering, TA_GRAMMAR_FIELD_right, &right) || !ta_tree_lower(lowering, &right) ||
         lowering->value_count != mark + 1) return false;
     uint32_t value = lowering->values[--lowering->value_count];
@@ -1248,7 +1431,9 @@ static bool ta_tree_in_of(ta_tree_lowering *lowering, ta_tree_frame *frame)
         bound += TA_TREE_IN_KEY;
     } else {
         uint32_t base = ir->nodes[owner->state[2]].index;
-        if (!ta_tree_of_parts(lowering, &(ta_tree_loop_head){.base = base, .exit = owner->state[0], .right = value})) return false;
+        ta_tree_loop_head loop = {.base = base, .exit = owner->state[0], .right = value};
+        if (!(ta_tree_for_awaits(lowering, &owner->node) ? ta_tree_of_await_parts(lowering, &loop) : ta_tree_of_parts(lowering, &loop)))
+            return false;
         bound = base + TA_TREE_OF_VALUE;
     }
     /* The binding joins the step. */
@@ -1260,14 +1445,14 @@ static bool ta_tree_in_of(ta_tree_lowering *lowering, ta_tree_frame *frame)
 
 /* After a for-of's loop: IteratorClose when the body was left (cursor -2) by break, return, throw
  * or an outer loop's exit; a throw discards the errors of closing, and is thrown again. */
-static uint32_t ta_tree_of_end(ta_tree_lowering *lowering, uint32_t entry)
+static uint32_t ta_tree_of_end(ta_tree_lowering *lowering, uint32_t entry, bool awaits)
 {
     ta_ir *ir = &lowering->ir;
     uint32_t base = ir->nodes[entry].index, kind = base, thrown = base + 1;
     uint32_t quiet = ta_ir_block(ir, (ta_ir_block_fields){.type = TA_VOID});
-    ta_ir_attach(ir, quiet, ta_ir_drop(ir, (ta_ir_drop_fields){.value = ta_tree_guard(ir, ta_tree_close(lowering, base),
+    ta_ir_attach(ir, quiet, ta_ir_drop(ir, (ta_ir_drop_fields){.value = ta_tree_guard(ir, ta_tree_close(lowering, base, awaits),
         ta_ir_br(ir, (ta_ir_br_fields){.label = quiet}))}));
-    uint32_t loud = ta_tree_close(lowering, base);
+    uint32_t loud = ta_tree_close(lowering, base, awaits);
     uint32_t closing = ta_ir_if(ir, (ta_ir_if_fields){.type = TA_VOID, .condition = ta_tree_is(ir, kind, TA_TREE_THROWN),
         .consequent = ta_ir_then(ir, (ta_ir_then_fields){.body = {&quiet, 1}}), .alternative = ta_ir_else(ir, (ta_ir_else_fields){.body = {&loud, 1}})});
     uint32_t rethrow = ta_ir_throw(ir, (ta_ir_throw_fields){.tag = 0, .values = {(uint32_t[]){ta_tree_get(ir, thrown, TA_DYNAMIC)}, 1}});
@@ -1288,6 +1473,8 @@ static bool ta_tree_for_enter(ta_tree_lowering *lowering, ta_tree_frame *frame)
     uint32_t base = lowering->ir.nodes[entry].index;
     for (uint32_t i = 0; i < TA_TREE_OF_LOCALS - TA_TREE_OF_SOURCE; ++i)
         if (ta_tree_temporary(lowering, types[i]) != base + TA_TREE_OF_SOURCE + i) return false;
+    /* A for await's flag: its iterator came from @@iterator. */
+    if (ta_tree_for_awaits(lowering, &frame->node) && ta_tree_temporary(lowering, TA_BOOLEAN) != base + TA_TREE_OF_LOCALS) return false;
     frame->state[2] = entry;
     return true;
 }
@@ -1318,7 +1505,7 @@ static bool ta_tree_for(ta_tree_lowering *lowering, ta_tree_frame *frame)
         ta_ir_attach(ir, entry, ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = thrown, .variable = TA_DYNAMIC, .value = ta_tree_guard(ir, loop, normal)}));
         ta_ir_attach(ir, entry, ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = kind, .variable = TA_BOOLEAN, .value = ta_tree_integer(ir, TA_TREE_THROWN)}));
         ta_ir_attach(ir, exit, entry);
-        ta_ir_attach(ir, exit, ta_tree_of_end(lowering, entry));
+        ta_ir_attach(ir, exit, ta_tree_of_end(lowering, entry, ta_tree_for_awaits(lowering, &frame->node)));
         ta_ir_attach(ir, exit, entry + 1);
         loop = exit;
     }
@@ -1332,8 +1519,331 @@ static bool ta_tree_with(ta_tree_lowering *lowering, ta_tree_frame *frame)
     return ta_tree_early_error(lowering, &frame->node, "Strict mode code may not include a with statement");
 }
 
+/* An import or export declaration below a module's top level (16.2.1, ModuleItem): an early error.
+ * The module walk takes the top level's own (lower-tree-module.c); a case reaches only nested ones. */
+static bool ta_tree_nested_module_item(ta_tree_lowering *lowering, ta_tree_frame *frame)
+{
+    return ta_tree_early_error(lowering, &frame->node, "import and export declarations belong at a module's top level");
+}
+
+/* ---- using and await using (ECMA-262 14.3.1, explicit resource management). A block with using
+ * declarations among its statements is a cleanup, as a try with a finally is. Its locals, from
+ * frame state[0]: a scratch value, DisposeResources' needsAwait and hasAwaited, then three per
+ * declarator: its resource's value, its dispose method (undefined until the declaration runs, and
+ * for null or undefined) and its hint. state[1] counts the declarators lowered, state[2] is the
+ * cleanup's entry. However the block is left, its resources are disposed of in reverse order (an
+ * await using's result awaited); a disposal that throws replaces the completion with its error, or
+ * with a SuppressedError of its error and the error being thrown. */
+enum { TA_TREE_USING_SCRATCH, TA_TREE_USING_NEEDS, TA_TREE_USING_AWAITED, TA_TREE_USING_FIRST };
+
+/* A resource's hint: a using's, an await using's whose method is Symbol.asyncDispose, one whose
+ * method is Symbol.dispose (its result discarded, undefined awaited), one of null or undefined
+ * (nothing to call, an await still owed). */
+enum { TA_TREE_DISPOSE_SYNC, TA_TREE_DISPOSE_ASYNC, TA_TREE_DISPOSE_WRAPPED, TA_TREE_DISPOSE_NONE };
+
+/* How a declaration or a for-of head declares: 0 not with using, 1 using, 2 await using (whose
+ * kind the tree gives no field: its first child is await). */
+static uint32_t ta_tree_using_form(const ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node)
+{
+    tinyparse_tree_cursor_storage child = *node;
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&child;
+    if (!tinyparse_tree_cursor_goto_first_child(cursor)) return 0;
+    bool waits = false;
+    do {
+        ta_grammar_symbol symbol = ta_symbol(lowering->syntax, cursor);
+        if (symbol == TA_GRAMMAR_kw_using) return waits ? 2 : 1;
+        if (symbol == TA_GRAMMAR_kw_await) waits = true;
+        else if (symbol != TA_GRAMMAR_Space && symbol != TA_GRAMMAR_line_comment && symbol != TA_GRAMMAR_block_comment) return 0;
+    } while (tinyparse_tree_cursor_goto_next_sibling(cursor));
+    return 0;
+}
+
+static bool ta_tree_async_body(const ta_tree_lowering *lowering)
+{
+    const ta_body *body = lowering->body;
+    const ta_function *source = body->generic_source ? body->generic_source : body->function;
+    return body->generator != 0 && source->async;
+}
+
+/* The declarators of the block's using and await using declarations (*awaits set when one is an
+ * await using); 0 for none. */
+static uint32_t ta_tree_using_count(const ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *block, bool *awaits)
+{
+    tinyparse_tree_cursor_storage child = *block;
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&child;
+    uint32_t count = 0;
+    if (!tinyparse_tree_cursor_goto_first_child(cursor)) return 0;
+    do {
+        if (ta_symbol(lowering->syntax, cursor) != TA_GRAMMAR_lexical_declaration) continue;
+        uint32_t form = ta_tree_using_form(lowering, &child);
+        tinyparse_tree_cursor_storage part = child;
+        if (form == 0 || !tinyparse_tree_cursor_goto_first_child((tinyparse_tree_cursor *)&part)) continue;
+        if (form == 2) *awaits = true;
+        do count += ta_symbol(lowering->syntax, (tinyparse_tree_cursor *)&part) == TA_GRAMMAR_variable_declarator;
+        while (tinyparse_tree_cursor_goto_next_sibling((tinyparse_tree_cursor *)&part));
+    } while (tinyparse_tree_cursor_goto_next_sibling(cursor));
+    return count;
+}
+
+/* Whether the block is the body of a for-of whose head declares with using or await using: the
+ * head's form, its value the block's first resource, disposed of at the end of each turn; else 0. */
+static uint32_t ta_tree_using_head(const ta_tree_lowering *lowering, const ta_tree_frame *frame)
+{
+    if (lowering->frame_count < 2) return 0;
+    const ta_tree_frame *loop = &lowering->frames[lowering->frame_count - 2];
+    tinyparse_tree_cursor_storage head, body = loop->node;
+    if (loop->symbol != TA_GRAMMAR_for_statement || loop->state[2] == 0 ||
+        !ta_tree_child(lowering, TA_GRAMMAR_FIELD_body, &body) ||
+        tinyparse_tree_cursor_start_byte((tinyparse_tree_cursor *)&body) != tinyparse_tree_cursor_start_byte((const tinyparse_tree_cursor *)&frame->node) ||
+        !ta_tree_for_head_of(lowering, &loop->node, &head)) return 0;
+    return ta_tree_using_form(lowering, &head);
+}
+
+static uint32_t ta_tree_using_slot(const ta_tree_frame *frame, uint32_t index)
+{
+    return frame->state[0] + TA_TREE_USING_FIRST + 3 * index;
+}
+
+/* The next resource of the block at frame (AddDisposableResource): value (a tagged local) kept, and
+ * when it is neither null nor undefined its dispose method, a TypeError unless it is an object
+ * whose method is callable: Symbol.dispose for a using; for an await using Symbol.asyncDispose,
+ * else Symbol.dispose. One statement, or 0. */
+static uint32_t ta_tree_using_add(ta_tree_lowering *lowering, ta_tree_frame *frame, const ta_ir_local_set_fields *value)
+{
+    ta_ir *ir = &lowering->ir;
+    bool awaits = value->variable != 0;
+    uint32_t kept = ta_tree_using_slot(frame, frame->state[1]++), method = kept + 1, hint = kept + 2;
+    uint32_t scratch = frame->state[0] + TA_TREE_USING_SCRATCH;
+    uint32_t read = ta_ir_protocol_read(ir, (ta_ir_protocol_read_parameters){.receiver = kept, .kind = TA_SYMBOL,
+        .key = awaits ? TA_WELL_KNOWN_ASYNCDISPOSE : TA_WELL_KNOWN_DISPOSE});
+    uint32_t hinted = ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = hint, .variable = TA_BOOLEAN,
+        .value = ta_tree_integer(ir, awaits ? TA_TREE_DISPOSE_ASYNC : TA_TREE_DISPOSE_SYNC)});
+    uint32_t fallback = 0;
+    if (awaits) {
+        uint32_t wrapped[] = {
+            ta_tree_set(ir, scratch, ta_ir_protocol_read(ir, (ta_ir_protocol_read_parameters){.receiver = kept, .kind = TA_SYMBOL,
+                .key = TA_WELL_KNOWN_DISPOSE})),
+            ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = hint, .variable = TA_BOOLEAN, .value = ta_tree_integer(ir, TA_TREE_DISPOSE_WRAPPED)})};
+        fallback = ta_tree_when(ir, ta_ir_nullish_local(ir, (ta_ir_nullish_local_parameters){.slot = scratch}), (ta_ir_children){wrapped, 2});
+    }
+    uint32_t checks[] = {
+        ta_ir_drop(ir, (ta_ir_drop_fields){.value = ta_tree_call(ir, TA_INTRINSIC_REQUIRE_OBJECT,
+            (ta_ir_children){(uint32_t[]){ta_tree_get(ir, kept, TA_DYNAMIC)}, 1})}),
+        ta_tree_set(ir, scratch, read), hinted, awaits ? fallback : ta_tree_nothing(ir),
+        ta_ir_drop(ir, (ta_ir_drop_fields){.value = ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){
+            .intrinsic = TA_INTRINSIC_DISPATCH_SLOT, .type = TA_BOOLEAN,
+            .arguments = {(uint32_t[]){ta_tree_get(ir, scratch, TA_DYNAMIC)}, 1}})}),
+        ta_tree_set(ir, method, ta_tree_get(ir, scratch, TA_DYNAMIC))};
+    uint32_t none = ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = hint, .variable = TA_BOOLEAN,
+        .value = ta_tree_integer(ir, awaits ? TA_TREE_DISPOSE_NONE : TA_TREE_DISPOSE_SYNC)});
+    uint32_t present = ta_ir_if(ir, (ta_ir_if_fields){.type = TA_VOID,
+        .condition = ta_ir_nullish_local(ir, (ta_ir_nullish_local_parameters){.slot = kept}),
+        .consequent = ta_ir_then(ir, (ta_ir_then_fields){.body = {&none, 1}}),
+        .alternative = ta_ir_else(ir, (ta_ir_else_fields){.body = {checks, 6}})});
+    return ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_VOID, .body = {(uint32_t[]){
+        ta_tree_set(ir, kept, value->value), present}, 2}});
+}
+
+/* A block: a cleanup and its resources' locals when it has using declarations, the methods
+ * undefined at its start (a turn of a loop enters it again). A for-of's body whose head declares
+ * with using adds the head's value first. await using is refused outside an async function. */
+static bool ta_tree_scope_enter(ta_tree_lowering *lowering, ta_tree_frame *frame)
+{
+    if (!ta_tree_block_enter(lowering, frame)) return false;
+    uint32_t head = ta_tree_using_head(lowering, frame);
+    bool awaits = head == 2;
+    uint32_t count = ta_tree_using_count(lowering, &frame->node, &awaits) + (head ? 1u : 0u);
+    if (count == 0) return true;
+    if (awaits && !ta_tree_async_body(lowering))
+        return ta_tree_unsupported(lowering, &frame->node, "await using outside an async function");
+    ta_ir *ir = &lowering->ir;
+    uint32_t entry = ta_tree_open_cleanup(lowering);
+    if (entry == 0) return false;
+    uint32_t base = ta_tree_temporary(lowering, TA_DYNAMIC);
+    if (base == UINT32_MAX || ta_tree_temporary(lowering, TA_BOOLEAN) != base + 1 || ta_tree_temporary(lowering, TA_BOOLEAN) != base + 2)
+        return false;
+    for (uint32_t i = 0; i < count; ++i)
+        if (ta_tree_temporary(lowering, TA_DYNAMIC) != base + TA_TREE_USING_FIRST + 3 * i ||
+            ta_tree_temporary(lowering, TA_DYNAMIC) != base + TA_TREE_USING_FIRST + 3 * i + 1 ||
+            ta_tree_temporary(lowering, TA_BOOLEAN) != base + TA_TREE_USING_FIRST + 3 * i + 2) return false;
+    frame->state[0] = base;
+    frame->state[1] = 0;
+    frame->state[2] = entry;
+    for (uint32_t i = 0; i < count; ++i)
+        if (!ta_tree_push(lowering, ta_tree_set(ir, ta_tree_using_slot(frame, i) + 1, ta_tree_undefined(ir)))) return false;
+    if (head == 0) return true;
+    const ta_tree_frame *loop = &lowering->frames[lowering->frame_count - 2];
+    uint32_t value = ir->nodes[loop->state[2]].index + TA_TREE_OF_VALUE;
+    return ta_tree_push(lowering, ta_tree_using_add(lowering, frame, &(ta_ir_local_set_fields){
+        .value = ta_tree_get(ir, value, TA_DYNAMIC), .variable = head == 2}));
+}
+
+/* using x = v and await using x = v: v the block's next resource, then x, a constant, bound to v. */
+static bool ta_tree_using_declarator(ta_tree_lowering *lowering, ta_tree_frame *frame)
+{
+    ta_ir *ir = &lowering->ir;
+    ta_ir_children values = ta_tree_values(lowering, frame);
+    ta_tree_frame *owner = lowering->frame_count >= 3 ? &lowering->frames[lowering->frame_count - 3] : NULL;
+    if (owner == NULL || owner->symbol != TA_GRAMMAR_statement_block || owner->state[2] == 0)
+        return ta_tree_unsupported(lowering, &frame->node, "a using declaration outside a block");
+    if (values.count != 1) return false;
+    bool awaits = ta_tree_using_form(lowering, &lowering->frames[lowering->frame_count - 2].node) == 2;
+    uint32_t site = ta_tree_site(lowering, &frame->node);
+    uint32_t kept = ta_tree_using_slot(owner, owner->state[1]);
+    uint32_t added = ta_tree_using_add(lowering, owner, &(ta_ir_local_set_fields){.value = ta_ir_box(ir, values.nodes[0], site), .variable = awaits});
+    tinyparse_tree_cursor_storage name = frame->node;
+    if (added == 0 || !ta_tree_child(lowering, TA_GRAMMAR_FIELD_name, &name) ||
+        !ta_tree_bind(lowering, &(ta_tree_bind_request){.target = name, .value = ta_tree_get(ir, kept, TA_DYNAMIC),
+            .kind = TA_TREE_BIND_CONST})) return false;
+    uint32_t bound = lowering->values[--lowering->value_count];
+    return ta_tree_push(lowering, ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_VOID, .body = {(uint32_t[]){added, bound}, 2}}));
+}
+
+/* new SuppressedError(error, suppressed), through the constructor the realm starts with. */
+static uint32_t ta_tree_suppressed(ta_tree_lowering *lowering, uint32_t error, uint32_t suppressed)
+{
+    ta_ir *ir = &lowering->ir;
+    uint32_t arity = lowering->program->arity;
+    if (arity < 2 || arity + 3 > TA_MAX_LOCALS) return 0;
+    uint32_t target = ta_tree_temporary(lowering, TA_DYNAMIC);
+    if (target == UINT32_MAX) return 0;
+    uint32_t arguments[TA_MAX_LOCALS + 3];
+    arguments[0] = ta_ir_local_tee(ir, (ta_ir_local_tee_fields){.local = target, .variable = TA_DYNAMIC,
+        .value = ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_READ_INTRINSIC_BINDING,
+            .type = TA_DYNAMIC, .arguments = {(uint32_t[]){ta_tree_integer(ir, TA_NATIVE_GLOBAL_SUPPRESSEDERROR)}, 1}})});
+    arguments[1] = ta_tree_get(ir, target, TA_DYNAMIC);
+    arguments[2] = ta_tree_get(ir, error, TA_DYNAMIC);
+    arguments[3] = ta_tree_get(ir, suppressed, TA_DYNAMIC);
+    for (uint32_t i = 2; i < arity; ++i) arguments[2 + i] = ta_tree_undefined(ir);
+    arguments[2 + arity] = ta_tree_integer(ir, 2);
+    return ta_ir_call_definition(ir, (ta_ir_call_definition_fields){.definition = UINT32_MAX, .type = TA_DYNAMIC,
+        .arguments = {arguments, arity + 3}});
+}
+
+static uint32_t ta_tree_flag(ta_ir *ir, uint32_t slot, int32_t value)
+{
+    return ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = slot, .variable = TA_BOOLEAN, .value = ta_tree_integer(ir, value)});
+}
+
+/* Await(undefined), its value dropped; hasAwaited set. */
+static uint32_t ta_tree_await_nothing(ta_tree_lowering *lowering, uint32_t awaited)
+{
+    ta_ir *ir = &lowering->ir;
+    uint32_t value = ta_tree_await(lowering, ta_tree_undefined(ir), 0);
+    if (value == 0) return 0;
+    return ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_VOID, .body = {(uint32_t[]){
+        ta_tree_flag(ir, awaited, 1), ta_ir_drop(ir, (ta_ir_drop_fields){.value = value})}, 2}});
+}
+
+/* The block's resources disposed of, the last first (DisposeResources): each method called on its
+ * value, an await using's result awaited (undefined after a Symbol.dispose); an error becomes the
+ * thrown value, suppressing the one before it. With await using, needsAwait and hasAwaited give
+ * the await a null resource owes, before the next using's disposal or at the end. */
+static uint32_t ta_tree_dispose(ta_tree_lowering *lowering, const ta_tree_frame *frame, bool awaits)
+{
+    ta_ir *ir = &lowering->ir;
+    uint32_t base = frame->state[0], count = frame->state[1], kind = ir->nodes[frame->state[2]].index, thrown = kind + 1;
+    uint32_t scratch = base + TA_TREE_USING_SCRATCH, needs = base + TA_TREE_USING_NEEDS, awaited = base + TA_TREE_USING_AWAITED;
+    uint32_t list = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_VOID});
+    if (awaits) {
+        ta_ir_attach(ir, list, ta_tree_flag(ir, needs, 0));
+        ta_ir_attach(ir, list, ta_tree_flag(ir, awaited, 0));
+    }
+    for (uint32_t i = count; i-- > 0;) {
+        uint32_t value = ta_tree_using_slot(frame, i), method = value + 1, hint = value + 2;
+        uint32_t result = ta_ir_dispatch_none(ir, (ta_ir_dispatch_none_parameters){
+            .receiver = value, .method = method, .padding = lowering->program->arity});
+        uint32_t call;
+        if (awaits) {
+            uint32_t settled = ta_tree_await(lowering, ta_tree_get(ir, scratch, TA_DYNAMIC), 0);
+            uint32_t nothing = ta_tree_await_nothing(lowering, awaited);
+            if (settled == 0 || nothing == 0) return 0;
+            uint32_t asynchronous[] = {ta_tree_flag(ir, awaited, 1), ta_ir_drop(ir, (ta_ir_drop_fields){.value = settled})};
+            call = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_VOID, .body = {(uint32_t[]){
+                ta_tree_set(ir, scratch, result),
+                ta_tree_when(ir, ta_tree_is(ir, hint, TA_TREE_DISPOSE_ASYNC), (ta_ir_children){asynchronous, 2}),
+                ta_tree_when(ir, ta_tree_is(ir, hint, TA_TREE_DISPOSE_WRAPPED), (ta_ir_children){&nothing, 1})}, 3}});
+        } else call = ta_ir_drop(ir, (ta_ir_drop_fields){.value = result});
+        uint32_t done = ta_ir_block(ir, (ta_ir_block_fields){.type = TA_VOID});
+        uint32_t suppressed = ta_tree_suppressed(lowering, scratch, thrown);
+        if (suppressed == 0) return 0;
+        uint32_t replaced = ta_tree_set(ir, thrown, suppressed);
+        uint32_t first[] = {ta_tree_set(ir, thrown, ta_tree_get(ir, scratch, TA_DYNAMIC)),
+            ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = kind, .variable = TA_BOOLEAN, .value = ta_tree_integer(ir, TA_TREE_THROWN)})};
+        ta_ir_attach(ir, done, ta_tree_set(ir, scratch, ta_tree_guard(ir, call, ta_ir_br(ir, (ta_ir_br_fields){.label = done}))));
+        if (awaits) {
+            /* A Symbol.dispose that threw: its wrapper's promise rejected, awaited all the same. */
+            uint32_t error = ta_tree_temporary(lowering, TA_DYNAMIC);
+            uint32_t nothing = ta_tree_await_nothing(lowering, awaited);
+            if (error == UINT32_MAX || nothing == 0) return 0;
+            uint32_t late[] = {ta_tree_set(ir, error, ta_tree_get(ir, scratch, TA_DYNAMIC)), nothing,
+                ta_tree_set(ir, scratch, ta_tree_get(ir, error, TA_DYNAMIC))};
+            ta_ir_attach(ir, done, ta_tree_when(ir, ta_tree_is(ir, hint, TA_TREE_DISPOSE_WRAPPED), (ta_ir_children){late, 3}));
+        }
+        ta_ir_attach(ir, done, ta_ir_if(ir, (ta_ir_if_fields){.type = TA_VOID, .condition = ta_tree_is(ir, kind, TA_TREE_THROWN),
+            .consequent = ta_ir_then(ir, (ta_ir_then_fields){.body = {&replaced, 1}}),
+            .alternative = ta_ir_else(ir, (ta_ir_else_fields){.body = {first, 2}})}));
+        uint32_t present = ta_ir_unary(ir, (ta_ir_unary_fields){.opcode = TA_OP_I32_EQZ, .type = TA_BOOLEAN,
+            .operand = ta_ir_nullish_local(ir, (ta_ir_nullish_local_parameters){.slot = method})});
+        if (!awaits) {
+            ta_ir_attach(ir, list, ta_tree_when(ir, present, (ta_ir_children){&done, 1}));
+            continue;
+        }
+        /* A using's disposal after a null await using's: the await it owes first. */
+        uint32_t owed = ta_tree_await_nothing(lowering, awaited);
+        if (owed == 0) return 0;
+        uint32_t paid[] = {owed, ta_tree_flag(ir, needs, 0)};
+        uint32_t due = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_I32_AND, .type = TA_BOOLEAN,
+            .left = ta_tree_is(ir, hint, TA_TREE_DISPOSE_SYNC), .right = ta_ir_binary(ir, (ta_ir_binary_fields){
+                .opcode = TA_OP_I32_GT_S, .type = TA_BOOLEAN, .left = ta_tree_get(ir, needs, TA_BOOLEAN), .right = ta_tree_get(ir, awaited, TA_BOOLEAN)})});
+        uint32_t owes = ta_tree_flag(ir, needs, 1);
+        ta_ir_attach(ir, list, ta_tree_when(ir, due, (ta_ir_children){paid, 2}));
+        ta_ir_attach(ir, list, ta_ir_if(ir, (ta_ir_if_fields){.type = TA_VOID, .condition = present,
+            .consequent = ta_ir_then(ir, (ta_ir_then_fields){.body = {&done, 1}}),
+            .alternative = ta_ir_else(ir, (ta_ir_else_fields){.body = {(uint32_t[]){
+                ta_tree_when(ir, ta_tree_is(ir, hint, TA_TREE_DISPOSE_NONE), (ta_ir_children){&owes, 1})}, 1}})}));
+    }
+    if (awaits) {
+        uint32_t owed = ta_tree_await_nothing(lowering, awaited);
+        if (owed == 0) return 0;
+        uint32_t due = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_I32_GT_S, .type = TA_BOOLEAN,
+            .left = ta_tree_get(ir, needs, TA_BOOLEAN), .right = ta_tree_get(ir, awaited, TA_BOOLEAN)});
+        ta_ir_attach(ir, list, ta_tree_when(ir, due, (ta_ir_children){&owed, 1}));
+    }
+    return list;
+}
+
+/* A block's statements; with using declarations, in the cleanup's guard, then the disposal, a
+ * thrown value thrown again, and each exit that came through. */
+static bool ta_tree_scope(ta_tree_lowering *lowering, ta_tree_frame *frame)
+{
+    if (frame->state[2] == 0) return ta_tree_block(lowering, frame);
+    ta_ir *ir = &lowering->ir;
+    uint32_t inner = ta_tree_statements(lowering, ta_tree_values(lowering, frame));
+    uint32_t entry = frame->state[2], dispatch = entry + 1;
+    uint32_t kind = ir->nodes[entry].index, thrown = kind + 1;
+    uint32_t normal = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_IR_NEVER, .body = {(uint32_t[]){
+        ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = kind, .variable = TA_BOOLEAN, .value = ta_tree_integer(ir, TA_TREE_NORMAL)}),
+        ta_ir_br(ir, (ta_ir_br_fields){.label = entry})}, 2}});
+    ta_ir_attach(ir, entry, ta_tree_set(ir, thrown, ta_tree_guard(ir, inner, normal)));
+    ta_ir_attach(ir, entry, ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = kind, .variable = TA_BOOLEAN, .value = ta_tree_integer(ir, TA_TREE_THROWN)}));
+    bool awaits = false;
+    uint32_t head = ta_tree_using_head(lowering, frame);
+    (void)ta_tree_using_count(lowering, &frame->node, &awaits);
+    uint32_t disposal = ta_tree_dispose(lowering, frame, awaits || head == 2);
+    if (disposal == 0) return false;
+    uint32_t rethrow = ta_ir_throw(ir, (ta_ir_throw_fields){.tag = 0, .values = {(uint32_t[]){ta_tree_get(ir, thrown, TA_DYNAMIC)}, 1}});
+    uint32_t again = ta_tree_when(ir, ta_tree_is(ir, kind, TA_TREE_THROWN), (ta_ir_children){&rethrow, 1});
+    return !ir->failed && ta_tree_push(lowering, ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_VOID, .body = {(uint32_t[]){
+        entry, disposal, again, dispatch}, 4}}));
+}
+
 static const ta_tree_case ta_tree_statement_rows[] = {
-    {TA_GRAMMAR_statement_block, TA_TREE_WALKED, ta_tree_block_enter, ta_tree_block},
+    {TA_GRAMMAR_import_statement, TA_TREE_OPAQUE, ta_tree_nested_module_item, NULL},
+    {TA_GRAMMAR_export_statement, TA_TREE_OPAQUE, ta_tree_nested_module_item, NULL},
+    {TA_GRAMMAR_statement_block, TA_TREE_WALKED, ta_tree_scope_enter, ta_tree_scope},
+    {TA_GRAMMAR_kw_using, TA_TREE_WALKED, NULL, NULL},
+    {TA_GRAMMAR_expression_no_in, TA_TREE_WALKED, NULL, NULL}, /* A for-in head's initializer: an early error. */
     {TA_GRAMMAR_expression_statement, TA_TREE_WALKED, ta_tree_semicolon, ta_tree_expression_statement},
     {TA_GRAMMAR_empty_statement, TA_TREE_WALKED, ta_tree_empty, NULL},
     {TA_GRAMMAR_debugger_statement, TA_TREE_WALKED, ta_tree_empty, NULL},
@@ -1367,7 +1877,6 @@ static const ta_tree_case ta_tree_statement_rows[] = {
     {TA_GRAMMAR_try_statement, TA_TREE_WALKED, ta_tree_try_enter, ta_tree_try},
     {TA_GRAMMAR_catch_clause, TA_TREE_WALKED, ta_tree_catch_enter, ta_tree_block},
     {TA_GRAMMAR_finally_clause, TA_TREE_WALKED, ta_tree_finally_enter, NULL},
-    {TA_GRAMMAR_parenthesized_expression, TA_TREE_WALKED, NULL, NULL},
     {TA_GRAMMAR_semi, TA_TREE_WALKED, NULL, NULL},
     {TA_GRAMMAR_kw_return, TA_TREE_WALKED, NULL, NULL},
     {TA_GRAMMAR_kw_let, TA_TREE_WALKED, NULL, NULL},

@@ -45,8 +45,28 @@ bool ta_unicode_identifier(uint32_t point, bool start)
     return kind == TA_ID_START || (!start && kind == TA_ID_CONTINUE);
 }
 
+/* The names strict code reserves (ECMA-262 13.1.1, 12.7.2) that the std grammars read as
+ * identifiers: an IdentifierReference, BindingIdentifier or LabelIdentifier spelled so is a
+ * SyntaxError (Tinyscript compiles strict code only, d-strict). */
+static const char *const ta_strict_reserved[] = {
+    "implements", "interface", "let", "package", "private", "protected", "public", "static", "yield"
+};
+
+static bool ta_strict_reserved_name(ta_bytes raw)
+{
+    for (size_t i = 0; i < sizeof ta_strict_reserved / sizeof ta_strict_reserved[0]; ++i)
+        if (ta_equal(raw, ta_text(ta_strict_reserved[i]))) return true;
+    return false;
+}
+
+static bool ta_name_byte(uint8_t byte)
+{
+    return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') ||
+        byte == '_' || byte == '$';
+}
+
 typedef struct {
-    bool names;     /* A `\u` escape or a non-ASCII character: names to check at their leaves. */
+    bool names;     /* A `\u` escape, a non-ASCII character or a strict reserved word: names to check at their leaves. */
     size_t invalid; /* The offset of invalid UTF-8, or SIZE_MAX. */
 } ta_lexical_view;
 
@@ -62,6 +82,13 @@ static tinyparse_result ta_push_source(tinyparse_parser *parser, ta_bytes text, 
         uint8_t byte = text.data[pos];
         if (byte < 0x80) {
             if (byte == '\\' && pos + 1 < text.length && text.data[pos + 1] == 'u') view->names = true;
+            if (!view->names && ta_name_byte(byte) && (pos == 0 || !ta_name_byte(text.data[pos - 1]))) {
+                size_t end = pos;
+                while (end < text.length && ta_name_byte(text.data[end])) ++end;
+                view->names = ta_strict_reserved_name((ta_bytes){text.data + pos, end - pos});
+                pos = end;
+                continue;
+            }
             ++pos;
             continue;
         }
@@ -90,8 +117,6 @@ static bool ta_valid_name(ta_bytes raw, bool binding)
         "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for",
         "function", "if", "import", "in", "instanceof", "new", "null", "return", "super",
         "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with",
-        /* Reserved in strict code, the only code Tinyscript compiles (d-strict). */
-        "implements", "interface", "let", "package", "private", "protected", "public", "static", "yield"
     };
     uint8_t spelling[10];
     size_t count = 0, pos = raw.length && raw.data[0] == '#' ? 1u : 0u;
@@ -103,9 +128,11 @@ static bool ta_valid_name(ta_bytes raw, bool binding)
         if (count < sizeof spelling) spelling[count] = point < 0x80 ? (uint8_t)point : 0;
         ++count;
     }
-    if (binding && count <= sizeof spelling)
+    if (binding && count <= sizeof spelling) {
         for (size_t i = 0; i < sizeof reserved / sizeof reserved[0]; ++i)
             if (ta_equal((ta_bytes){spelling, count}, ta_text(reserved[i]))) return false;
+        if (ta_strict_reserved_name((ta_bytes){spelling, count})) return false;
+    }
     return count != 0;
 }
 
@@ -130,7 +157,8 @@ static uint32_t ta_invalid_name(const ta_syntax *syntax, ta_bytes source, bool e
                 uint32_t end = tinyparse_tree_cursor_end_byte(cur) - (expression ? 1u : 0u);
                 if (start > end || end > source.length) return 0;
                 ta_bytes raw = {source.data + start, end - start};
-                if (ta_unchecked_name(raw) && !ta_valid_name(raw, symbol == TA_GRAMMAR_identifier))
+                if (ta_unchecked_name(raw) ? !ta_valid_name(raw, symbol == TA_GRAMMAR_identifier) :
+                    symbol == TA_GRAMMAR_identifier && ta_strict_reserved_name(raw))
                     return start;
             }
             while (!tinyparse_tree_cursor_goto_next_sibling(cur))
@@ -221,13 +249,33 @@ static ta_tinyscript_status ta_parse_source(ta_tinyscript_compiler *scanner, ta_
 }
 
 tinyparse_parser *ta_tree_parse(ta_tinyscript_compiler *scanner, const ta_tinyscript_source *source,
-                                const ta_grammar_table **grammar)
+                                ta_tree_parsed *parsed)
 {
     tinyparse_parser *parser = NULL;
-    ta_tinyscript_diagnostic diagnostic;
-    if (ta_parse_source(scanner, (ta_parse_request){.source = source}, (ta_parse_output){&parser, &diagnostic}) != TA_TINYSCRIPT_OK) return NULL;
-    *grammar = ta_typescript_source(source) ? &ta_typescript_grammar : &ta_javascript_grammar;
+    parsed->status = ta_parse_source(scanner, (ta_parse_request){.source = source}, (ta_parse_output){&parser, &parsed->diagnostic});
+    if (parsed->status != TA_TINYSCRIPT_OK) return NULL;
+    parsed->grammar = ta_typescript_source(source) ? &ta_typescript_grammar : &ta_javascript_grammar;
     return parser;
+}
+
+/* The start of a return statement outside every function (a Script's or a Module's top level, or a
+ * class static block: ECMA-262 15.7.1 and 16.1.1, an early error), or UINT32_MAX for none. */
+static uint32_t ta_misplaced_return(const ta_syntax *syntax)
+{
+    tinyparse_tree_cursor_storage storage;
+    tinyparse_tree_cursor_init(&storage, syntax->tree);
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&storage;
+    for (;;) {
+        ta_grammar_symbol symbol = ta_symbol(syntax, cursor);
+        /* A function's body may return; its parameters hold no statement. */
+        bool function = symbol == TA_GRAMMAR_function_declaration || symbol == TA_GRAMMAR_function_expression ||
+            symbol == TA_GRAMMAR_arrow_function || symbol == TA_GRAMMAR_method_definition;
+        if (symbol == TA_GRAMMAR_return_statement) return tinyparse_tree_cursor_start_byte(cursor);
+        if (function || !tinyparse_tree_cursor_goto_first_child(cursor)) {
+            while (!tinyparse_tree_cursor_goto_next_sibling(cursor))
+                if (!tinyparse_tree_cursor_goto_parent(cursor)) return UINT32_MAX;
+        }
+    }
 }
 
 ta_tinyscript_status ta_tinyscript_check_syntax(ta_tinyscript_compiler *compiler,
@@ -245,6 +293,14 @@ ta_tinyscript_status ta_tinyscript_check_syntax(ta_tinyscript_compiler *compiler
     if (source->text.length > UINT32_MAX - (expression ? 3u : 0u)) return TA_TINYSCRIPT_LIMIT;
     tinyparse_parser *parser = NULL;
     ta_tinyscript_status status = ta_parse_source(compiler, (ta_parse_request){source, expression}, (ta_parse_output){&parser, diagnostic});
+    if (status == TA_TINYSCRIPT_OK && !expression) {
+        const ta_grammar_table *tables = ta_typescript_source(source) ? &ta_typescript_grammar : &ta_javascript_grammar;
+        uint32_t misplaced = ta_misplaced_return(&(ta_syntax){tinyparse_parser_tree(parser), tables});
+        if (misplaced != UINT32_MAX) {
+            *diagnostic = (ta_tinyscript_diagnostic){"return outside a function", 0, misplaced};
+            status = TA_TINYSCRIPT_INVALID;
+        }
+    }
     if (parser) tinyparse_parser_free(parser);
     return status;
 }

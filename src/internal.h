@@ -49,6 +49,7 @@ enum {
     TA_DOMEXCEPTION = 257, /* Method owner of DOMException.prototype's getters (builtin-web.c). */
     TA_TEXTENCODER = 258, /* Method owners of TextEncoder.prototype's and TextDecoder.prototype's */
     TA_TEXTDECODER = 259, /* methods (builtin-encoding.c). */
+    TA_ARRAYBUFFER = 260, /* Method owner of ArrayBuffer.prototype's methods (builtin-typedarray.c). */
     TA_REGEXPSTRING = 21, /* Iterator source only: a RegExp String Iterator. */
     TA_NAMESPACE = 22, /* A module namespace object (d-namespace-object). */
     TA_FIRST_GUEST_SLOT = 6, /* Image table references are independent of built-in IDs. */
@@ -93,6 +94,8 @@ enum { TA_ENV_READ, TA_ENV_OPTIONAL, TA_ENV_PRESENT, TA_ENV_CHECK_VAR, TA_ENV_CH
 /* TA_ITER_PROTOCOL: the built-in iterator of a string, an array, a collection or an iterator,
  * else handle 0, which a for-of hands to the iteration protocol; ITER_STEP on 0, -1 or -2 ends. */
 enum { TA_ITER_DEFAULT, TA_ITER_KEYS, TA_ITER_VALUES, TA_ITER_ENTRIES, TA_ITER_OPTIONAL, TA_ITER_PROTOCOL };
+/* What a generated import() body is (ta_function.evaluator): none, a module's evaluator, or the refusal that traps. */
+enum { TA_EVALUATOR_NONE, TA_EVALUATOR_MODULE, TA_EVALUATOR_REFUSAL };
 
 unsigned ta_type_name(uint8_t kind);
 ta_bytes ta_type_name_units(unsigned index);
@@ -225,6 +228,7 @@ typedef struct {
     bool async_generator; /* Also async: a generator body whose requests the async generator driver queues (27.6). */
     bool script;
     bool declarations_only; /* A script's declare entry: its declarations, none of its statements. */
+    uint8_t evaluator; /* A generated body of import(): TA_EVALUATOR_MODULE evaluates its source, _REFUSAL traps. */
     uint8_t callable_kind, source_arity;
     uint32_t name_offset;
     ta_literal inferred_name; /* The name it gets where it is defined (named evaluation); empty for none. */

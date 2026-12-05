@@ -157,6 +157,174 @@ static uint32_t ta_key_code_point(ta_bytes text, size_t *at)
     return value < 0x80 ? value : value | UINT32_C(0x80000000);
 }
 
+static void ta_put(ta_buffer *text, ta_bytes bytes);
+
+/* ---- JSON modules (import ... with { type: "json" }; ECMA-262 16.2.1.7.1, ParseJSONModule). */
+
+/* JSON's whitespace (ECMA-404). */
+static void ta_json_space(ta_bytes text, size_t *at)
+{
+    while (*at < text.length && (text.data[*at] == ' ' || text.data[*at] == '\t' || text.data[*at] == '\n' || text.data[*at] == '\r'))
+        ++*at;
+}
+
+static bool ta_json_digits(ta_bytes text, size_t *at)
+{
+    size_t start = *at;
+    while (*at < text.length && text.data[*at] >= '0' && text.data[*at] <= '9') ++*at;
+    return *at > start;
+}
+
+/* A JSON string at *at (its opening quote), past its closing quote. */
+static bool ta_json_string(ta_bytes text, size_t *at)
+{
+    if (*at >= text.length || text.data[*at] != '"') return false;
+    for (++*at; *at < text.length; ++*at) {
+        uint8_t byte = text.data[*at];
+        if (byte == '"') { ++*at; return true; }
+        if (byte < 0x20) return false;
+        if (byte != '\\') continue;
+        if (++*at >= text.length) return false;
+        byte = text.data[*at];
+        if (byte == 'u') {
+            for (int i = 0; i < 4; ++i) {
+                uint8_t digit = ++*at < text.length ? (uint8_t)(text.data[*at] | 0x20) : 0;
+                if (!((digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f'))) return false;
+            }
+        } else if (byte != '"' && byte != '\\' && byte != '/' && byte != 'b' && byte != 'f' && byte != 'n' && byte != 'r' && byte != 't')
+            return false;
+    }
+    return false;
+}
+
+/* A number, true, false or null at *at. */
+static bool ta_json_scalar(ta_bytes text, size_t *at)
+{
+    static const char *const words[] = {"true", "false", "null"};
+    for (size_t i = 0; i < sizeof words / sizeof words[0]; ++i) {
+        ta_bytes word = ta_text(words[i]);
+        if (text.length - *at >= word.length && ta_equal((ta_bytes){text.data + *at, word.length}, word)) {
+            *at += word.length;
+            return true;
+        }
+    }
+    if (*at < text.length && text.data[*at] == '-') ++*at;
+    if (*at < text.length && text.data[*at] == '0') ++*at;
+    else if (!ta_json_digits(text, at)) return false;
+    if (*at < text.length && text.data[*at] == '.' && (++*at, !ta_json_digits(text, at))) return false;
+    if (*at < text.length && (text.data[*at] | 0x20) == 'e') {
+        ++*at;
+        if (*at < text.length && (text.data[*at] == '+' || text.data[*at] == '-')) ++*at;
+        if (!ta_json_digits(text, at)) return false;
+    }
+    return true;
+}
+
+/* An object's key and its colon, at *at after a brace or a comma. */
+static bool ta_json_key(ta_bytes text, size_t *at)
+{
+    ta_json_space(text, at);
+    if (!ta_json_string(text, at)) return false;
+    ta_json_space(text, at);
+    if (*at >= text.length || text.data[*at] != ':') return false;
+    ++*at;
+    return true;
+}
+
+/* Whether text is one JSON text (ECMA-404): what JSON.parse accepts, its nesting kept on a stack
+ * of open containers. A nesting deeper than the stack is TA_TINYSCRIPT_LIMIT. */
+static ta_tinyscript_status ta_json_text(ta_bytes text)
+{
+    uint8_t open[256];
+    size_t depth = 0, at = 0;
+    for (;;) {
+        /* A value. */
+        ta_json_space(text, &at);
+        if (at >= text.length) return TA_TINYSCRIPT_INVALID;
+        uint8_t byte = text.data[at];
+        if (byte == '{' || byte == '[') {
+            if (depth == sizeof open) return TA_TINYSCRIPT_LIMIT;
+            open[depth++] = byte;
+            ++at;
+            ta_json_space(text, &at);
+            if (at < text.length && text.data[at] == (byte == '{' ? '}' : ']')) { --depth; ++at; }
+            else if (byte == '[' || ta_json_key(text, &at)) continue;
+            else return TA_TINYSCRIPT_INVALID;
+        } else if (!(byte == '"' ? ta_json_string(text, &at) : ta_json_scalar(text, &at))) return TA_TINYSCRIPT_INVALID;
+        /* After a value: the end, a comma, or a container's close. */
+        for (;;) {
+            ta_json_space(text, &at);
+            if (depth == 0) return at == text.length ? TA_TINYSCRIPT_OK : TA_TINYSCRIPT_INVALID;
+            if (at >= text.length) return TA_TINYSCRIPT_INVALID;
+            byte = text.data[at++];
+            if (byte == ',') {
+                if (open[depth - 1] == '{' && !ta_json_key(text, &at)) return TA_TINYSCRIPT_INVALID;
+                break;
+            }
+            if (byte != (open[depth - 1] == '{' ? '}' : ']')) return TA_TINYSCRIPT_INVALID;
+            --depth;
+        }
+    }
+}
+
+/* The generated module of a JSON module: its one export, default, is the value JSON.parse makes of
+ * its text, which the module holds as a string literal. */
+static void ta_write_json_module(ta_buffer *text, ta_bytes json)
+{
+    ta_put(text, ta_text("export default JSON.parse(\""));
+    for (size_t i = 0; i < json.length; ++i) {
+        uint8_t byte = json.data[i];
+        if (byte == '"' || byte == '\\') ta_put(text, byte == '"' ? ta_text("\\\"") : ta_text("\\\\"));
+        else if (byte == '\n' || byte == '\r') ta_put(text, byte == '\n' ? ta_text("\\n") : ta_text("\\r"));
+        /* U+2028 and U+2029, which a string literal may hold, escaped all the same. */
+        else if (byte == 0xE2 && i + 2 < json.length && json.data[i + 1] == 0x80 && (json.data[i + 2] == 0xA8 || json.data[i + 2] == 0xA9)) {
+            ta_put(text, json.data[i + 2] == 0xA8 ? ta_text("\\u2028") : ta_text("\\u2029"));
+            i += 2;
+        } else ta_put(text, (ta_bytes){&json.data[i], 1});
+    }
+    ta_put(text, ta_text("\");\n"));
+}
+
+/* The generated module ("<name>#json") of the JSON source an import names with type "json"; made
+ * once per source. Text that is no JSON text is the SyntaxError ParseJSONModule throws, at the
+ * import's specifier. UINT32_MAX fails the compilation. */
+static uint32_t ta_json_module(const ta_module_reader *reader, uint32_t source, uint32_t offset)
+{
+    ta_compilation *compilation = reader->compilation;
+    ta_program *program = reader->program;
+    ta_place place = ta_reader_place(reader, offset);
+    ta_bytes name = compilation->sources[source].name, json = compilation->sources[source].text;
+    static const char suffix[] = "#json";
+    for (uint32_t i = 0; i < compilation->source_count; ++i) {
+        ta_bytes other = compilation->sources[i].name;
+        if (other.length == name.length + sizeof suffix - 1 && ta_equal((ta_bytes){other.data, name.length}, name) &&
+            ta_equal((ta_bytes){other.data + name.length, sizeof suffix - 1}, ta_text(suffix))) return i;
+    }
+    ta_tinyscript_status valid = ta_json_text(json);
+    if (valid == TA_TINYSCRIPT_LIMIT) return ta_error(&place, "a JSON module nests deeper than 256"), UINT32_MAX;
+    if (valid != TA_TINYSCRIPT_OK) return ta_early_error(&place, "a JSON module's source is not JSON text"), UINT32_MAX;
+    ta_buffer text = {0};
+    ta_write_json_module(&text, json);
+    text.capacity = text.length;
+    text.data = ta_allocate(&compilation->arena, text.capacity, 1);
+    text.length = 0;
+    uint8_t *spelled = ta_allocate(&compilation->arena, name.length + sizeof suffix - 1, 1);
+    if (!text.data || !spelled || !ta_reserve_sources(compilation, program, compilation->source_count + 1))
+        return ta_error(&place, "too many modules"), UINT32_MAX;
+    ta_write_json_module(&text, json);
+    ta_copy(spelled, name.data, name.length);
+    ta_copy(spelled + name.length, suffix, sizeof suffix - 1);
+    uint32_t module = compilation->source_count++;
+    compilation->sources[module] = (ta_tinyscript_source){{spelled, name.length + sizeof suffix - 1}, {text.data, text.length}};
+    return module;
+}
+
+/* Whether a source's name ends in .json. */
+static bool ta_json_name(ta_bytes name)
+{
+    return name.length >= 5 && ta_equal((ta_bytes){name.data + name.length - 5, 5}, ta_text(".json"));
+}
+
 /* Two attribute keys name one key when their values agree, whether written
  * as identifiers or strings, escaped or not. Non-ASCII text compares by its
  * bytes and an escape past ASCII by its value, so the two never meet. */
@@ -181,9 +349,12 @@ static bool ta_key_text(const ta_module_reader *reader, const ta_syntax_node *pa
     return true;
 }
 
-/* Import attributes, with { type: "json" }, are checked and skipped: each
- * key once (ECMA-262 16.2.2.1, WithClause). */
-static bool ta_attributes(const ta_module_reader *reader, const ta_syntax_node *attributes)
+/* What an import's attributes ask for: the type attribute's value, if any. */
+typedef struct { ta_bytes type; bool typed; uint32_t offset; } ta_module_request;
+
+/* Import attributes, with { type: "json" }: each key once (ECMA-262 16.2.2.1, WithClause); the
+ * type's value goes to request, other keys are skipped. */
+static bool ta_attributes(const ta_module_reader *reader, const ta_syntax_node *attributes, ta_module_request *request)
 {
     ta_syntax_node pair = *attributes;
     for (bool more = ta_node_first(&pair); more; more = ta_node_next(&pair)) {
@@ -203,8 +374,26 @@ static bool ta_attributes(const ta_module_reader *reader, const ta_syntax_node *
             place.offset = ta_node_start(&value);
             return ta_error(&place, "an import attribute value is a string");
         }
+        if (!ta_same_key(key, ta_text("type"))) continue;
+        ta_bytes text = ta_node_text(reader->tree, &value);
+        request->type = (ta_bytes){text.data + 1, text.length - 2};
+        request->typed = true;
+        for (size_t i = 0; i < request->type.length; ++i)
+            if (request->type.data[i] == '\\') return ta_error(&place, "an escaped import attribute type is not supported");
     }
     return true;
+}
+
+/* The module a request loads: the source it names, or for type "json" the JSON module made of it.
+ * Another type, or a .json source without type "json", is refused. UINT32_MAX fails. */
+static uint32_t ta_requested_module(const ta_module_reader *reader, uint32_t source, const ta_module_request *request)
+{
+    ta_place place = ta_reader_place(reader, request->offset);
+    if (request->typed && ta_equal(request->type, ta_text("json"))) return ta_json_module(reader, source, request->offset);
+    if (request->typed) return ta_error(&place, "an import attribute type other than json is not supported"), UINT32_MAX;
+    if (ta_json_name(reader->compilation->sources[source].name))
+        return ta_error(&place, "a .json source is imported with { type: \"json\" }"), UINT32_MAX;
+    return source;
 }
 
 static bool ta_add_dependency(const ta_module_reader *reader, uint32_t source)
@@ -287,7 +476,7 @@ static ta_import *ta_new_import(const ta_module_reader *reader, uint32_t offset)
         return NULL;
     }
     ta_import *item = &program->imports[program->import_count++];
-    *item = (ta_import){.source = reader->tree->source};
+    *item = (ta_import){.source = reader->tree->source, .offset = offset};
     return item;
 }
 
@@ -313,7 +502,7 @@ static bool ta_named_import(const ta_module_reader *reader, const ta_syntax_node
     bool type = ta_node_first(&child) && ta_node_symbol(&child) == TA_GRAMMAR_kw_type;
     ta_place place = ta_reader_place(reader, ta_node_start(specifier));
     if (!ta_node_field(&name, TA_GRAMMAR_FIELD_name)) return ta_error(&place, "unexpected token in supported syntax");
-    ta_import item = {.source = reader->tree->source};
+    ta_import item = {.source = reader->tree->source, .offset = ta_node_start(specifier)};
     if (!ta_export_name(reader, &name, &item.original)) return false;
     if (ta_node_field(&alias, TA_GRAMMAR_FIELD_alias)) {
         if (!ta_import_binding(reader, &alias, &item.name)) return false;
@@ -328,6 +517,158 @@ static bool ta_named_import(const ta_module_reader *reader, const ta_syntax_node
     return true;
 }
 
+/* ---- import() (ECMA-262 13.3.10): the module it names is read with the program, and evaluated
+ * only when an import() of it runs, in a job: dynamicImport, a generated module's function, calls
+ * the namespace module's evaluator (ta_plan_dynamic_imports) from a reaction. An evaluation that
+ * threw throws again for its own module; after it, any other import() refuses (traps), since a
+ * module it shares may be left half evaluated. */
+static const char ta_import_helper_name[] = "tinyscript:import.ts";
+static const char ta_import_helper_text[] =
+    "export function dynamicImport(evaluate: any, refuse: any, options: any, expected: any): any {\n"
+    "  if (options !== undefined) {\n"
+    "    let type: any = undefined;\n"
+    "    try {\n"
+    "      if ((typeof options !== \"object\" && typeof options !== \"function\") || options === null)\n"
+    "        throw new TypeError(\"import() options are not an object\");\n"
+    "      const attributes = options.with;\n"
+    "      if (attributes !== undefined) {\n"
+    "        if ((typeof attributes !== \"object\" && typeof attributes !== \"function\") || attributes === null)\n"
+    "          throw new TypeError(\"import() options' with is not an object\");\n"
+    "        const keys = [];\n"
+    "        for (const [key, value] of Object.entries(attributes)) {\n"
+    "          if (typeof value !== \"string\") throw new TypeError(\"an import attribute's value is not a string\");\n"
+    "          keys.push(key);\n"
+    "          if (key === \"type\") type = value;\n"
+    "        }\n"
+    "        for (const key of keys)\n"
+    "          if (key !== \"type\") throw new TypeError(\"the import attribute \" + key + \" is not supported\");\n"
+    "      }\n"
+    "    } catch (error) {\n"
+    "      return Promise.reject(error);\n"
+    "    }\n"
+    "    if ((type === undefined ? 0 : type === \"json\" ? 1 : -1) !== expected) refuse();\n"
+    "  } else if (expected !== 0) refuse();\n"
+    "  return Promise.resolve().then(() => {\n"
+    "    if (evaluate.failed) throw evaluate.error;\n"
+    "    if (dynamicImport.failed) refuse();\n"
+    "    try {\n"
+    "      return evaluate();\n"
+    "    } catch (error) {\n"
+    "      evaluate.failed = true;\n"
+    "      evaluate.error = error;\n"
+    "      dynamicImport.failed = true;\n"
+    "      throw error;\n"
+    "    }\n"
+    "  });\n"
+    "}\n";
+
+/* The helper module, made the first time an import() is read. */
+static bool ta_import_helper(const ta_module_reader *reader)
+{
+    ta_compilation *compilation = reader->compilation;
+    ta_program *program = reader->program;
+    if (program->import_helper) return true;
+    ta_place place = ta_reader_place(reader, reader->offset);
+    if (!ta_reserve_sources(compilation, program, compilation->source_count + 1)) return ta_error(&place, "too many modules");
+    uint32_t index = compilation->source_count++;
+    compilation->sources[index] = (ta_tinyscript_source){ta_text(ta_import_helper_name),
+        {(const uint8_t *)ta_import_helper_text, sizeof ta_import_helper_text - 1}};
+    program->import_helper = index + 1;
+    ta_include_module(program, index);
+    return true;
+}
+
+/* A pair's value whose key is name (an identifier or a string without escapes), in an object node. */
+/* Which pair a search wants: the reader of its tree, and the key. */
+typedef struct { const ta_module_reader *reader; const char *name; } ta_pair_query;
+
+static bool ta_literal_pair(const ta_pair_query *query, const ta_syntax_node *object, ta_syntax_node *value)
+{
+    const ta_module_reader *reader = query->reader;
+    const char *name = query->name;
+    ta_syntax_node pair = *object;
+    for (bool more = ta_node_first(&pair); more; more = ta_node_next(&pair)) {
+        ta_syntax_node member = pair;
+        if (ta_node_symbol(&member) == TA_GRAMMAR_object_member && !ta_node_first(&member)) continue;
+        if (ta_node_symbol(&member) != TA_GRAMMAR_pair) continue;
+        ta_bytes key;
+        if (!ta_key_text(reader, &member, &key) || !ta_equal(key, ta_text(name))) continue;
+        *value = member;
+        return ta_node_field(value, TA_GRAMMAR_FIELD_value);
+    }
+    return false;
+}
+
+/* import(specifier, { with: { type: "..." } }): the type a literal names; nothing for other options. */
+static void ta_literal_import_type(const ta_module_reader *reader, const ta_syntax_node *arguments, ta_module_request *request)
+{
+    ta_syntax_node options = *arguments, with, type;
+    uint32_t seen = 0;
+    for (bool more = ta_node_first(&options); more; more = ta_node_next(&options)) {
+        ta_grammar_symbol symbol = ta_node_symbol(&options);
+        if (symbol == TA_GRAMMAR_TOKEN_LEFT_PARENTHESIS || symbol == TA_GRAMMAR_TOKEN_RIGHT_PARENTHESIS ||
+            symbol == TA_GRAMMAR_TOKEN_COMMA || ta_trivia_symbol(symbol)) continue;
+        if (++seen == 2) break;
+    }
+    if (seen != 2 || ta_node_symbol(&options) != TA_GRAMMAR_object || !ta_literal_pair(&(ta_pair_query){reader, "with"}, &options, &with) ||
+        ta_node_symbol(&with) != TA_GRAMMAR_object || !ta_literal_pair(&(ta_pair_query){reader, "type"}, &with, &type) ||
+        ta_node_symbol(&type) != TA_GRAMMAR_string) return;
+    ta_bytes text = ta_node_text(reader->tree, &type);
+    for (size_t i = 1; i + 1 < text.length; ++i) if (text.data[i] == '\\') return;
+    request->type = (ta_bytes){text.data + 1, text.length - 2};
+    request->typed = true;
+}
+
+bool ta_read_dynamic_import(const ta_module_reader *reader, const ta_syntax_node *node)
+{
+    ta_program *program = reader->program;
+    ta_place place = ta_reader_place(reader, ta_node_start(node));
+    ta_syntax_node phase = *node, arguments = *node;
+    bool phased = ta_node_field(&phase, TA_GRAMMAR_FIELD_phase);
+    if (!ta_node_field(&arguments, TA_GRAMMAR_FIELD_arguments)) return ta_error(&place, "expected import() arguments");
+    ta_syntax_node argument = arguments, specifier = arguments;
+    bool spread = false;
+    uint32_t count = 0;
+    for (bool more = ta_node_first(&argument); more; more = ta_node_next(&argument)) {
+        ta_grammar_symbol symbol = ta_node_symbol(&argument);
+        if (symbol == TA_GRAMMAR_TOKEN_LEFT_PARENTHESIS || symbol == TA_GRAMMAR_TOKEN_RIGHT_PARENTHESIS ||
+            symbol == TA_GRAMMAR_TOKEN_COMMA || ta_trivia_symbol(symbol)) continue;
+        if (!count++) specifier = argument;
+        spread = spread || symbol == TA_GRAMMAR_spread_element;
+    }
+    /* ImportCall (13.3.10): one AssignmentExpression and an optional second, no spread; an import
+     * phase's call takes exactly one. */
+    if (spread || count == 0 || count > (phased ? 1u : 2u))
+        return ta_early_error(&place, phased ? "import.defer() and import.source() take one argument" :
+            "import() takes a specifier and an optional options argument");
+    if (phased) return ta_error(&place, "import.defer() and import.source() are not supported");
+    if (ta_node_symbol(&specifier) != TA_GRAMMAR_string) {
+        place.offset = ta_node_start(&specifier);
+        return ta_error(&place, "import() of a specifier other than a string literal is not supported");
+    }
+    uint32_t source = ta_import_source(reader, &specifier);
+    place.offset = ta_node_start(&specifier);
+    if (source == UINT32_MAX) return ta_error(&place, "import() must name a supplied relative JS or TS file");
+    /* The type the options name, when they are an object literal whose with is one with a string
+     * type: the module the compilation reads; the helper checks the options at run time and refuses
+     * a type that differs. */
+    ta_module_request request = {.offset = place.offset};
+    if (count > 1) ta_literal_import_type(reader, &arguments, &request);
+    source = ta_requested_module(reader, source, &request);
+    if (source == UINT32_MAX || !ta_import_helper(reader)) return false;
+    uint32_t namespace = ta_namespace_module(reader, source);
+    ta_dynamic_import *entry = ta_allocate(program->scratch, sizeof *entry, _Alignof(ta_dynamic_import));
+    if (namespace == UINT32_MAX || !entry) return namespace != UINT32_MAX ? ta_error(&place, "imports exceed compilation workspace") : false;
+    ta_include_module(program, source);
+    ta_include_module(program, namespace);
+    *entry = (ta_dynamic_import){program->dynamic_imports, reader->tree->source, ta_node_start(node), namespace,
+        request.typed && ta_equal(request.type, ta_text("json"))};
+    program->dynamic_imports = entry;
+    program->evaluate_modules = true;
+    return true;
+}
+
+
 bool ta_imports(const ta_module_reader *reader, const ta_syntax_node *statement)
 {
     ta_program *program = reader->program;
@@ -339,7 +680,11 @@ bool ta_imports(const ta_module_reader *reader, const ta_syntax_node *statement)
     for (bool more = ta_node_first(&child); more; more = ta_node_next(&child)) {
         ta_grammar_symbol symbol = ta_node_symbol(&child);
         if (symbol == TA_GRAMMAR_kw_type) type_only = true;
-        else if (symbol == TA_GRAMMAR_import_attributes) {
+        /* An import phase (import defer, import source): its deferred or source-only evaluation is not built. */
+        else if (symbol == TA_GRAMMAR_kw_defer || symbol == TA_GRAMMAR_kw_source) {
+            ta_place place = ta_reader_place(reader, ta_node_start(&child));
+            return ta_error(&place, "import defer and import source are not supported");
+        } else if (symbol == TA_GRAMMAR_import_attributes) {
             attributes = child;
             has_attributes = true;
         } else if (symbol == TA_GRAMMAR_import_clause) {
@@ -372,7 +717,8 @@ bool ta_imports(const ta_module_reader *reader, const ta_syntax_node *statement)
     has_source = ta_node_field(&specifier, TA_GRAMMAR_FIELD_source);
     ta_place place = ta_reader_place(reader, ta_node_start(statement));
     if (!has_source) return ta_error(&place, "expected a module specifier");
-    if (has_attributes && !ta_attributes(reader, &attributes)) return false;
+    ta_module_request request = {.offset = ta_node_start(&specifier)};
+    if (has_attributes && !ta_attributes(reader, &attributes, &request)) return false;
     /* An import of types only is erased with its module, as TypeScript
      * erases it: import type, and braces whose every specifier is a type. */
     if (type_only || (bindings && program->import_count == start)) {
@@ -382,7 +728,8 @@ bool ta_imports(const ta_module_reader *reader, const ta_syntax_node *statement)
     uint32_t source = ta_import_source(reader, &specifier);
     place.offset = ta_node_start(&specifier);
     if (source == UINT32_MAX) return ta_error(&place, "import must name a supplied relative JS or TS file");
-    if (!ta_add_dependency(reader, source)) return false;
+    source = ta_requested_module(reader, source, &request);
+    if (source == UINT32_MAX || !ta_add_dependency(reader, source)) return false;
     uint32_t namespace = source;
     if (namespace_import != UINT32_MAX) {
         namespace = ta_namespace_module(reader, source);
@@ -403,6 +750,7 @@ bool ta_add_export(const ta_module_reader *reader, ta_export_entry entry)
     }
     *copy = entry;
     copy->next = NULL;
+    if (!copy->offset) copy->offset = reader->offset;
     copy->source = reader->tree->source;
     if (program->last_export) program->last_export->next = copy;
     else program->exports = copy;
@@ -485,7 +833,7 @@ bool ta_exports(const ta_module_reader *reader, const ta_syntax_node *statement,
             if (count == TA_MAX_LOCALS) return ta_error(&place, "too many names in one export");
             ta_syntax_node first = item, name = item, alias = item;
             bool type = ta_node_first(&first) && ta_node_symbol(&first) == TA_GRAMMAR_kw_type;
-            ta_export_entry entry = {.target = UINT32_MAX, .type = type || type_only};
+            ta_export_entry entry = {.target = UINT32_MAX, .offset = ta_node_start(&item), .type = type || type_only};
             if (!ta_node_field(&name, TA_GRAMMAR_FIELD_name)) return ta_error(&place, "unexpected token in supported syntax");
             if (!ta_export_name(reader, &name, &entry.local)) return false;
             entry.name = entry.local;
@@ -502,9 +850,13 @@ bool ta_exports(const ta_module_reader *reader, const ta_syntax_node *statement,
             source = ta_import_source(reader, &specifier);
             place.offset = ta_node_start(&specifier);
             if (source == UINT32_MAX) return ta_error(&place, "export must name a supplied relative JS or TS file");
-            if (!ta_add_dependency(reader, source)) return false;
         }
-        if (has_attributes && !ta_attributes(reader, &attributes)) return false;
+        ta_module_request request = {.offset = ta_node_start(&specifier)};
+        if (has_attributes && !ta_attributes(reader, &attributes, &request)) return false;
+        if (!type_only) {
+            source = ta_requested_module(reader, source, &request);
+            if (source == UINT32_MAX || !ta_add_dependency(reader, source)) return false;
+        }
     } else if (star) return ta_early_error(&place, "export * requires from");
     if (type_only && star) return true;
     if (namespace_export) {
@@ -899,31 +1251,60 @@ static bool ta_exported_twice(const ta_program *program, const ta_export_entry *
     return function != UINT32_MAX && program->functions[function].exported;
 }
 
+/* Whether the entry's imports reach source: the start evaluates it, and links it before anything
+ * runs. A module only an import() reaches links when that import() runs. */
+bool ta_statically_reached(const ta_program *program, uint32_t entry, uint32_t source)
+{
+    uint32_t sources = program->source_capacity;
+    bool *seen = ta_allocate(program->scratch, (size_t)sources + 1, _Alignof(bool));
+    uint32_t *work = ta_allocate(program->scratch, ((size_t)sources + 1) * sizeof *work, _Alignof(uint32_t));
+    if (!seen || !work) return true;
+    ta_zero(seen, sources);
+    uint32_t pending = 0;
+    work[pending++] = entry;
+    seen[entry] = true;
+    while (pending) {
+        uint32_t at = work[--pending];
+        if (at == source) return true;
+        for (const ta_dependency *d = program->plans[at].dependency; d; d = d->next)
+            if (!seen[d->source]) { seen[d->source] = true; work[pending++] = d->source; }
+    }
+    return false;
+}
+
+/* A link error (16.2.1.6.3): a SyntaxError of the program in a module the start links; in a module
+ * only an import() reaches, the rejection of that import(), which is not built: refused. */
+static bool ta_link_error(const ta_program *program, const ta_place *at, const char *message)
+{
+    if (ta_statically_reached(program, at->compilation->request->entry_source, at->source_index)) return ta_early_error(at, message);
+    return ta_error(at, "an import()ed module that does not link rejects its import(), which is not supported");
+}
+
 bool ta_link_exports(ta_place *reader, ta_program *program)
 {
     for (const ta_export_entry *e = program->exports; e; e = e->next) {
         if (e->type || !e->name.length) continue;
-        ta_place at = {reader->compilation, program->sources[e->source], e->source, 0};
+        ta_place at = {reader->compilation, program->sources[e->source], e->source, e->offset};
         if (ta_exported_twice(program, e)) return ta_early_error(&at, "duplicate export name");
         if (e->target == UINT32_MAX) continue;
         /* An indirect export must resolve, as an import of it would. */
         ta_resolution resolved = ta_resolve_export(program, e->source, e->name);
-        if (resolved.kind == TA_RESOLVED_AMBIGUOUS) return ta_error(&at, "export names an ambiguous export");
-        if (resolved.kind == TA_RESOLVED_NONE) return ta_error(&at, "export does not name an exported binding");
+        if (resolved.kind == TA_RESOLVED_AMBIGUOUS) return ta_link_error(program, &at, "export names an ambiguous export");
+        if (resolved.kind == TA_RESOLVED_NONE) return ta_link_error(program, &at, "export does not name an exported binding");
     }
     for (uint32_t index = 0; index < program->import_count; ++index) {
         ta_import *item = &program->imports[index];
-        ta_place at = {reader->compilation, program->sources[item->source], item->source, 0};
+        ta_place at = {reader->compilation, program->sources[item->source], item->source, item->offset};
         item->resolved = ta_resolve_export(program, item->target, item->original);
-        if (item->resolved.kind == TA_RESOLVED_AMBIGUOUS) return ta_error(&at, "import names an ambiguous export");
-        if (item->resolved.kind == TA_RESOLVED_NONE) return ta_error(&at, "import does not name an exported binding");
+        if (item->resolved.kind == TA_RESOLVED_AMBIGUOUS) return ta_link_error(program, &at, "import names an ambiguous export");
+        if (item->resolved.kind == TA_RESOLVED_NONE) return ta_link_error(program, &at, "import does not name an exported binding");
     }
     for (ta_export_entry *e = program->exports; e; e = e->next) {
         if (e->type || e->target != UINT32_MAX) continue;
-        ta_place at = {reader->compilation, program->sources[e->source], e->source, 0};
+        ta_place at = {reader->compilation, program->sources[e->source], e->source, e->offset};
         ta_export_request next = {UINT32_MAX, {0}};
         ta_resolution local = ta_resolve_local(program, (ta_export_request){e->source, e->local}, &next);
-        if (local.kind == TA_RESOLVED_NONE && next.source == UINT32_MAX) return ta_error(&at, "export does not name a binding");
+        if (local.kind == TA_RESOLVED_NONE && next.source == UINT32_MAX) return ta_link_error(program, &at, "export does not name a binding");
         if (!ta_equal(e->name, e->local)) continue;
         if (local.function != UINT32_MAX) program->functions[local.function].exported = true;
         else if (local.binding) ((ta_module_binding *)local.binding)->exported = true;

@@ -138,8 +138,10 @@ static uint8_t ta_declares(ta_resolve_walk *walk, const ta_node_view *view, uint
 {
     const ta_resolve_frame *frame = &walk->frames[walk->depth];
     *scope = walk->scope;
+    /* A using declarator's name is an identifier, not a binding target. */
     if (view->parent == TA_GRAMMAR_binding_target ||
-        (view->field == TA_GRAMMAR_FIELD_shorthand && view->parent == TA_GRAMMAR_pattern_property)) {
+        (view->field == TA_GRAMMAR_FIELD_shorthand && view->parent == TA_GRAMMAR_pattern_property) ||
+        (view->field == TA_GRAMMAR_FIELD_name && view->parent == TA_GRAMMAR_variable_declarator)) {
         if (frame->context == TA_CONTEXT_NONE) return TA_CONTEXT_NONE;
         if (frame->context == 1 + TA_BIND_VAR) *scope = ta_variable_scope(walk, walk->scope);
         return frame->context;
@@ -266,6 +268,11 @@ static ta_inferred ta_inferred_name(const ta_resolve_walk *walk, ta_grammar_symb
         if (!tinyparse_tree_cursor_goto_parent(cursor)) return (ta_inferred){0};
         ta_grammar_symbol owner = ta_symbol(syntax, cursor);
         if (owner == TA_GRAMMAR_parenthesized_expression) continue;
+        /* The node the parser keeps around an expression a comment precedes, = /\* c *\/ () => 0: an
+         * assignment with no operator, which names nothing itself. */
+        tinyparse_tree_cursor_storage operator = storage;
+        if (owner == TA_GRAMMAR_assignment_expression && !ta_goto_field(syntax, (tinyparse_tree_cursor *)&operator, TA_GRAMMAR_FIELD_operator))
+            continue;
         if (role != TA_GRAMMAR_FIELD_value && !(owner == TA_GRAMMAR_assignment_expression && role == TA_GRAMMAR_FIELD_right))
             return (ta_inferred){0};
         if (owner == TA_GRAMMAR_variable_declarator) key = TA_GRAMMAR_FIELD_name;
@@ -279,6 +286,13 @@ static ta_inferred ta_inferred_name(const ta_resolve_walk *walk, ta_grammar_symb
     if (key != TA_GRAMMAR_NO_FIELD ? !ta_goto_field(syntax, cursor, key) : !tinyparse_tree_cursor_goto_first_child(cursor))
         return (ta_inferred){0};
     return ta_key_name(walk, cursor, key == TA_GRAMMAR_FIELD_key || key == TA_GRAMMAR_FIELD_property);
+}
+
+static uint32_t ta_field_end(const ta_resolve_walk *walk, ta_grammar_field field)
+{
+    tinyparse_tree_cursor_storage storage = walk->storage;
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&storage;
+    return ta_goto_field(walk->request->syntax, cursor, field) ? tinyparse_tree_cursor_end_byte(cursor) : 0;
 }
 
 static uint32_t ta_field_start(const ta_resolve_walk *walk, ta_grammar_field field)
@@ -787,6 +801,9 @@ static void ta_enter_context(ta_resolve_walk *walk, const ta_node_view *view)
         if (ta_goto_field(walk->request->syntax, (tinyparse_tree_cursor *)&storage, TA_GRAMMAR_FIELD_kind))
             frame->declaration = walk->text.data[kind] == 'v' ? 1 + TA_BIND_VAR :
                 walk->text.data[kind] == 'l' ? 1 + TA_BIND_LET : 1 + TA_BIND_CONST;
+        else if (tinyparse_tree_cursor_goto_first_child((tinyparse_tree_cursor *)&storage) &&
+                 ta_symbol(walk->request->syntax, (tinyparse_tree_cursor *)&storage) == TA_GRAMMAR_kw_await)
+            frame->declaration = 1 + TA_BIND_CONST; /* await using, which the tree gives no kind field. */
     } else if (parent) frame->declaration = parent->declaration;
     if (view->parent == TA_GRAMMAR_variable_declarator) {
         frame->context = view->field == TA_GRAMMAR_FIELD_name ? parent->declaration : TA_CONTEXT_NONE;
@@ -824,6 +841,7 @@ static bool ta_open(ta_resolve_walk *walk, const ta_node_view *view)
                 view->symbol == TA_GRAMMAR_method_definition ? TA_FORM_METHOD : TA_FORM_NONE;
             *fn = (ta_resolved_function){.start = view->start, .end = view->end, .symbol = (uint16_t)view->symbol,
                 .form = form, .parameters = ta_field_start(walk, TA_GRAMMAR_FIELD_parameters),
+                .parameters_end = ta_field_end(walk, TA_GRAMMAR_FIELD_parameters),
                 .inferred_name = name.start, .computed_name = name.computed, .has_inferred_name = name.found,
                 .parent = walk->function, .scope = out->scope_count};
         } else index = walk->functions_seen++;
@@ -874,13 +892,21 @@ bool ta_resolve_same_name(ta_bytes left, ta_bytes right)
     return left_at == left.length && right_at == right.length;
 }
 
-/* The binding a name finds from the current scope outward, or TA_RESOLVE_NONE. */
-static uint32_t ta_lookup(const ta_resolve_walk *walk, ta_bytes name)
+/* The binding a name at offset finds from the current scope outward, or TA_RESOLVE_NONE. In a
+ * function's formal parameters only its parameters (and its own name) are in its scope: its body's
+ * declarations are in environments the parameter list does not see (10.2.11 steps 27 and 28). */
+static uint32_t ta_lookup(const ta_resolve_walk *walk, ta_bytes name, uint32_t at)
 {
     const ta_resolved_source *out = walk->out;
-    for (uint32_t scope = walk->scope; scope != TA_RESOLVE_NONE; scope = out->scopes[scope].parent)
-        for (uint32_t b = out->scopes[scope].first_binding; b != TA_RESOLVE_NONE; b = out->bindings[b].next)
-            if (ta_resolve_same_name(out->bindings[b].name, name)) return b;
+    for (uint32_t scope = walk->scope; scope != TA_RESOLVE_NONE; scope = out->scopes[scope].parent) {
+        const ta_resolved_scope *entry = &out->scopes[scope];
+        bool in_parameters = entry->kind == TA_SCOPE_FUNCTION && entry->function != TA_RESOLVE_NONE &&
+            out->functions[entry->function].scope == scope && out->functions[entry->function].parameters != 0 &&
+            at >= out->functions[entry->function].parameters && at < out->functions[entry->function].parameters_end;
+        for (uint32_t b = entry->first_binding; b != TA_RESOLVE_NONE; b = out->bindings[b].next)
+            if (ta_resolve_same_name(out->bindings[b].name, name) &&
+                (!in_parameters || out->bindings[b].kind == TA_BIND_PARAMETER || out->bindings[b].kind == TA_BIND_SELF)) return b;
+    }
     return TA_RESOLVE_NONE;
 }
 
@@ -948,12 +974,24 @@ static void ta_visit_private(ta_resolve_walk *walk, const ta_node_view *view)
         return;
     }
     /* The declaring key; a second accessor's key refers to the name its pair declared. */
-    uint32_t binding = ta_lookup(walk, name);
+    uint32_t binding = ta_lookup(walk, name, view->start);
     if (key && binding != TA_RESOLVE_NONE && out->bindings[binding].start == view->start) return;
     uint32_t index = out->reference_count++;
     out->references[index] = (ta_resolved_reference){.start = view->start, .binding = binding, .function = walk->function};
     if (binding != TA_RESOLVE_NONE && out->scopes[out->bindings[binding].scope].function != walk->function)
         out->bindings[binding].captured = true;
+}
+
+/* undefined, which the grammar keeps as a keyword, refers to a binding of that name when one is in
+ * scope (function f(undefined), let undefined): a reference like an identifier's. Otherwise it is
+ * the global's constant and no reference. */
+static void ta_visit_undefined(ta_resolve_walk *walk, const ta_node_view *view)
+{
+    ta_resolved_source *out = walk->out;
+    uint32_t binding = ta_lookup(walk, ta_text("undefined"), view->start);
+    if (binding == TA_RESOLVE_NONE) return;
+    out->references[out->reference_count++] = (ta_resolved_reference){.start = view->start, .binding = binding, .function = walk->function};
+    if (out->scopes[out->bindings[binding].scope].function != walk->function) out->bindings[binding].captured = true;
 }
 
 static void ta_visit_identifier(ta_resolve_walk *walk, const ta_node_view *view)
@@ -978,8 +1016,17 @@ static void ta_visit_identifier(ta_resolve_walk *walk, const ta_node_view *view)
         }
         return;
     }
+    /* A var a catch clause's parameter shadows (Annex B.3.4, catch (e) { var e = 1; }): the
+     * declaration names the function's variable, but its initializer and a for-in's or for-of's
+     * turns write the parameter, which the identifier refers to as well. */
+    if (declared == 1 + TA_BIND_VAR) {
+        uint32_t caught = ta_lookup(walk, ta_node_text(walk, view), view->start);
+        if (caught != TA_RESOLVE_NONE && out->bindings[caught].kind == TA_BIND_CATCH && !out->bindings[caught].pattern)
+            out->references[out->reference_count++] = (ta_resolved_reference){.start = view->start, .binding = caught, .function = walk->function};
+        return;
+    }
     if (declared != TA_CONTEXT_NONE || view->symbol != TA_GRAMMAR_identifier || ta_label(view)) return;
-    uint32_t binding = ta_lookup(walk, ta_node_text(walk, view));
+    uint32_t binding = ta_lookup(walk, ta_node_text(walk, view), view->start);
     uint32_t index = out->reference_count++;
     out->references[index] = (ta_resolved_reference){.start = view->start, .binding = binding, .function = walk->function};
     if (binding != TA_RESOLVE_NONE && out->scopes[out->bindings[binding].scope].function != walk->function)
@@ -997,7 +1044,8 @@ static void ta_declare_type(ta_resolve_walk *walk, const ta_node_view *view)
         {view->start, (uint16_t)view->symbol}};
 }
 
-/* Whether the function node under the cursor is async: a kw_async among its children before its parameters. */
+/* Whether the function node under the cursor is async: a kw_async among its children before its
+ * parameters, or among its method_head's (a method's async comes before its name there). */
 static bool ta_async_function(const ta_syntax *syntax, tinyparse_tree_cursor_storage node)
 {
     tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&node;
@@ -1005,20 +1053,31 @@ static bool ta_async_function(const ta_syntax *syntax, tinyparse_tree_cursor_sto
         ta_grammar_symbol symbol = ta_symbol(syntax, cursor);
         if (symbol == TA_GRAMMAR_kw_async) return true;
         if (symbol == TA_GRAMMAR_formal_parameters || symbol == TA_GRAMMAR_statement_block) return false;
+        if (symbol == TA_GRAMMAR_method_head) {
+            tinyparse_tree_cursor_storage head = node;
+            tinyparse_tree_cursor *part = (tinyparse_tree_cursor *)&head;
+            for (bool inner = tinyparse_tree_cursor_goto_first_child(part); inner; inner = tinyparse_tree_cursor_goto_next_sibling(part))
+                if (ta_symbol(syntax, part) == TA_GRAMMAR_kw_async) return true;
+        }
     }
     return false;
 }
 
 /* Whether code at the cursor reserves await: an async function's parameters and body, or a class
- * static block's statements (15.7.1), arrows inherit both; any other function ends the search. */
+ * static block's statements (15.7.1), arrows inherit both; any other function ends the search. An
+ * arrow's body inside a static block does not: ConciseBody is ~Await, and the static block's early
+ * error does not cross function boundaries (15.7.1, ContainsAwait); its parameters still do. */
 static bool ta_await_reserved_here(const ta_resolve_walk *walk)
 {
     const ta_syntax *syntax = walk->request->syntax;
     tinyparse_tree_cursor_storage storage = walk->storage;
     tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&storage;
-    while (tinyparse_tree_cursor_goto_parent(cursor)) {
+    bool arrow_body = false;
+    for (ta_grammar_symbol from = ta_symbol(syntax, cursor); tinyparse_tree_cursor_goto_parent(cursor);) {
         ta_grammar_symbol symbol = ta_symbol(syntax, cursor);
-        if (symbol == TA_GRAMMAR_class_static_block) return true;
+        arrow_body = arrow_body || (symbol == TA_GRAMMAR_arrow_function && from == TA_GRAMMAR_arrow_body);
+        from = symbol;
+        if (symbol == TA_GRAMMAR_class_static_block) return !arrow_body;
         bool function = symbol == TA_GRAMMAR_function_declaration || symbol == TA_GRAMMAR_function_expression ||
             symbol == TA_GRAMMAR_method_definition || symbol == TA_GRAMMAR_arrow_function;
         if (!function) continue;
@@ -1050,6 +1109,7 @@ static bool ta_enter(ta_resolve_walk *walk)
     ta_enter_context(walk, &view);
     if (!ta_open(walk, &view)) return false;
     if (ta_identifier_node(view.symbol)) ta_visit_identifier(walk, &view);
+    else if (view.symbol == TA_GRAMMAR_kw_undefined && walk->phase != TA_WALK_DECLARE) ta_visit_undefined(walk, &view);
     else if (walk->phase == TA_WALK_DECLARE &&
              (view.symbol == TA_GRAMMAR_type_alias_declaration || view.symbol == TA_GRAMMAR_interface_declaration))
         ta_declare_type(walk, &view);
@@ -1185,4 +1245,75 @@ uint32_t ta_resolve_find(ta_resolve_table table, uint32_t start)
     uint32_t at;
     ta_copy(&at, bytes + (size_t)low * size, sizeof at);
     return at == start ? low : TA_RESOLVE_NONE;
+}
+
+/* Whether a binding is lexical where it is declared: let, const, class and a catch parameter, and
+ * a function declared in a block (strict code; at a function's or the top level it is var-like). */
+static bool ta_resolve_lexical(const ta_resolved_source *resolved, const ta_resolved_binding *binding)
+{
+    switch (binding->kind) {
+    case TA_BIND_LET: case TA_BIND_CONST: case TA_BIND_CLASS: case TA_BIND_CATCH: return true;
+    case TA_BIND_FUNCTION: {
+        uint8_t kind = resolved->scopes[binding->scope].kind;
+        return kind == TA_SCOPE_BLOCK || kind == TA_SCOPE_CATCH;
+    }
+    default: return false;
+    }
+}
+
+/* Two declarations of one name in a scope where one is lexical (ECMA-262 14.2.1, 15.2.1, 16.1.1):
+ * the later one's start, or TA_RESOLVE_NONE. Two function declarations in a block are one too (strict
+ * code has no Annex B.3.2.4); a class's own name and an import are left to their own checks. */
+static uint32_t ta_resolve_duplicate(const ta_resolved_source *resolved, uint32_t scope)
+{
+    if (resolved->scopes[scope].kind == TA_SCOPE_CLASS) return TA_RESOLVE_NONE;
+    for (uint32_t one = resolved->scopes[scope].first_binding; one != TA_RESOLVE_NONE; one = resolved->bindings[one].next) {
+        const ta_resolved_binding *first = &resolved->bindings[one];
+        if (!ta_resolve_lexical(resolved, first)) continue;
+        for (uint32_t two = resolved->scopes[scope].first_binding; two != TA_RESOLVE_NONE; two = resolved->bindings[two].next) {
+            const ta_resolved_binding *second = &resolved->bindings[two];
+            if (two == one || second->kind == TA_BIND_SELF || second->kind == TA_BIND_IMPORT ||
+                !ta_resolve_same_name(first->name, second->name)) continue;
+            return first->start > second->start ? first->start : second->start;
+        }
+    }
+    return TA_RESOLVE_NONE;
+}
+
+/* A var whose name a scope between it and its function's (or the top level's) declares lexically
+ * (14.2.1): its start, or TA_RESOLVE_NONE. A catch clause's parameter that is a name may be
+ * redeclared by a var (Annex B.3.4). */
+static uint32_t ta_resolve_var_conflict(const ta_resolved_source *resolved, uint32_t var)
+{
+    const ta_resolved_binding *binding = &resolved->bindings[var];
+    /* The innermost scope around the var: scopes are in document order, an enclosing one first. */
+    uint32_t low = 0, high = resolved->scope_count;
+    while (low < high) {
+        uint32_t mid = low + (high - low) / 2;
+        if (resolved->scopes[mid].start <= binding->start) low = mid + 1;
+        else high = mid;
+    }
+    uint32_t scope = low == 0 ? TA_RESOLVE_NONE : low - 1;
+    while (scope != TA_RESOLVE_NONE && binding->start >= resolved->scopes[scope].end) scope = resolved->scopes[scope].parent;
+    for (; scope != TA_RESOLVE_NONE && scope != binding->scope; scope = resolved->scopes[scope].parent)
+        for (uint32_t other = resolved->scopes[scope].first_binding; other != TA_RESOLVE_NONE; other = resolved->bindings[other].next) {
+            const ta_resolved_binding *entry = &resolved->bindings[other];
+            if (entry->kind == TA_BIND_SELF || (entry->kind == TA_BIND_CATCH && !entry->pattern)) continue;
+            if (ta_resolve_same_name(entry->name, binding->name)) return binding->start;
+        }
+    return TA_RESOLVE_NONE;
+}
+
+uint32_t ta_resolve_redeclared(const ta_resolved_source *resolved, const char **message)
+{
+    for (uint32_t scope = 0; scope < resolved->scope_count; ++scope) {
+        uint32_t start = ta_resolve_duplicate(resolved, scope);
+        if (start != TA_RESOLVE_NONE) return *message = "a lexical name declared again in its scope", start;
+    }
+    for (uint32_t var = 0; var < resolved->binding_count; ++var) {
+        if (resolved->bindings[var].kind != TA_BIND_VAR) continue;
+        uint32_t start = ta_resolve_var_conflict(resolved, var);
+        if (start != TA_RESOLVE_NONE) return *message = "a var redeclares a lexical name of an enclosing block", start;
+    }
+    return TA_RESOLVE_NONE;
 }

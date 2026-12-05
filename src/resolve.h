@@ -91,6 +91,7 @@ typedef struct {
     uint16_t symbol;
     uint8_t form; /* TA_FORM_FUNCTION, _ARROW, _DECLARATION, _METHOD; TA_FORM_NONE for a class field or static block. */
     uint32_t parameters; /* Start byte of the formal parameters, 0 for none. */
+    uint32_t parameters_end; /* End byte of the formal parameters, 0 for none. */
     uint32_t inferred_name; /* Start byte of the name it gets from where it is assigned (named evaluation), */
     bool computed_name;     /* or a key evaluated at run time; neither: no inferred name. */
     bool has_inferred_name;
@@ -183,6 +184,12 @@ uint32_t ta_resolve_find(ta_resolve_table table, uint32_t start);
 /* Whether two identifiers' texts are the same name: the same code points once their escapes are
  * read (ECMA-262 12.7.1), so b\u{63} is bc. Text without a backslash is compared as bytes. */
 bool ta_resolve_same_name(ta_bytes left, ta_bytes right);
+
+/* The first redeclaration early error of a resolved source: two declarations of a name in one
+ * scope where one is lexical, or a var under a block that declares its name lexically (ECMA-262
+ * 14.2.1, Annex B.3.4). The start of the declaring identifier at fault, with *message set; or
+ * TA_RESOLVE_NONE. */
+uint32_t ta_resolve_redeclared(const ta_resolved_source *resolved, const char **message);
 
 
 #endif

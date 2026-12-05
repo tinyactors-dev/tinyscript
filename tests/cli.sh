@@ -104,6 +104,27 @@ early_error 'export function main() { with ({}) {} return 0; }' 'Strict mode cod
 early_error 'export function main() { L: { for (;;) { continue L; } } return 0; }' 'continue to a label that names no loop'
 early_error 'export function main() { const a; return 0; }' 'missing initializer in const declaration'
 early_error 'export function main() { { let x = 1; { var x = 2; } } return 0; }' 'a var redeclares a lexical name'
+early_error 'export function main() { for (let x in {}) { var x; } return 0; }' 'a var redeclares a lexical name'
+early_error 'export function main() { for (const [x, x] of []) ; return 0; }' 'a lexical name declared again'
+early_error 'export function main() { try {} catch ([e]) { var e; } return 0; }' 'a var redeclares a lexical name'
+early_error 'export function main() { { function g() {} function g() {} } return 0; }' 'a lexical name declared again'
+early_error 'export function main() { for (this of []) ; return 0; }' 'invalid assignment target'
+early_error 'export function main() { let x, y; for ([(x, y)] of []) ; return 0; }' 'invalid assignment target'
+early_error 'export function main() { for (let x = 1 of []) ; return 0; }' 'a for-in or for-of declaration with an initializer'
+early_error 'export function main() { let x; for (x of [], []) ; return 0; }' 'a comma expression after of'
+# A let redeclared by a var in a block of a script's top level (no function to hoist it to).
+printf '{ let f; var f; }\n' > "$scratch/redeclared.js"
+if "$binary" run --script "$scratch/redeclared.js" > "$scratch/error" 2>&1; then exit 1; fi
+grep -q 'syntax error: a var redeclares a lexical name' "$scratch/error"
+# A var a catch parameter of its name shadows writes the parameter (Annex B.3.4).
+cat > "$scratch/caught.js" <<'JS'
+export function main() {
+    let r = "";
+    try { throw "ex"; } catch (e) { r += e; for (var e in { pn: 1 }) r += e; var e = "in"; r += e; }
+    return r + String(e);
+}
+JS
+test "$("$binary" run "$scratch/caught.js")" = expninundefined
 early_error 'export function main() { throw
 1 }' 'line break after throw'
 test "$("$binary" run tests/tree-classes.js)" = 0
@@ -184,6 +205,25 @@ restored 40,15'
 # for await, over a sync and an async iterable (p2-async).
 test "$("$binary" run tests/for-await.js)" = '10,20,30,order-1,order-2,order-1,closed,caught declined,settled'
 test "$("$binary" run tests/async-generators.js)" = 'c1-1a,c1-1b,c1-2a,c1-2b,released c1,c2-1a/c2-1b,released c2,{"value":"stop","done":true},{"done":true},retry timeout,rejected early,[object AsyncGenerator],true,done'
+test "$("$binary" run tests/spread-calls.js)" = '12 23 0 bx a @ 7
+order o1: 3 lines 3/4/5 pen,ink,pad
+3 callee,iterated
+5 42 2
+5 refund  7 USD refund 9 GBP a+b'
+test "$("$binary" run tests/try-returns.ts)" = '5 -1 2'
+"$binary" compile --out "$scratch/build/" tests/function-text.js
+for program in tests/function-text.js "$scratch/build/function-text.wasm"; do
+    test "$("$binary" run "$program")" = 'function settle(order) { return order.total; } (order) => -order.total record(entry) { return entry; } open() { return new Ledger(); }
+get size() { return 0; } function () { [native code] }'
+done
+test "$("$binary" run tests/async-arrows.js)" = 'value 5
+param 42
+caught no
+total 6
+awaited 6'
+test "$("$binary" run tests/function-tags.js)" = '[object AsyncFunction] [object GeneratorFunction] [object AsyncGeneratorFunction] [object Function] [object AsyncFunction] [object Function]'
+test "$("$binary" run tests/async-generator-methods.js)" = 'inbox closed
+a,b,0,2,4,msg-3,msg-2,{"value":0,"done":false},{"value":9,"done":true},{"done":true}'
 test "$("$binary" run tests/async-yield-star.js)" = 'north got note 1,closed north,north done,north-1 north-2 manual-1 manual-2,closed south,south failed: offline,feed done,closed north,{"value":"cancelled","done":true},1+2,TypeError'
 # A built-in's refusal carries its reason too.
 echo 'export function main() { const Collection = Map; const entries = { [Symbol.iterator]() { return [[1, 2]][Symbol.iterator](); } }; return new Collection(entries).size; }' > "$scratch/collection.js"
@@ -234,6 +274,7 @@ done
 # Date (d-date-policy); a subclass constructed with no arguments is refused, naming why.
 test "$("$binary" run tests/date.js)" = 0
 test "$("$binary" run tests/uint8array.js)" = 0
+test "$("$binary" run tests/arraybuffer.js)" = 0
 # Patched Date.now, JSON and Reflect statics are read live, called and as values (d-patched-builtins).
 test "$("$binary" run tests/patched-builtins.js)" = 0
 test "$("$binary" run tests/web.js)" = 0
@@ -405,8 +446,45 @@ test "$("$binary" run tests/destructuring-parameters.js)" = 0
 test "$("$binary" run tests/arguments-object.js)" = 0
 test "$("$binary" run tests/assignment-patterns.js)" = 0
 test "$("$binary" run tests/pattern-object-defaults.js)" = 0
+test "$("$binary" run tests/parameter-pattern-closures.js)" = 0
+test "$("$binary" run tests/undeclared-writes.js)" = 0
+early_error 'export function main() { const f = function ([...x, y]) { return x; }; return f([]); }' 'Rest element must be last element'
+early_error 'export function main() { let a, b; [...a, b] = []; return 0; }' 'Rest element must be last element'
+early_error 'export function main() { let a, b; ({...a, b} = {}); return 0; }' 'Rest element must be last element'
+early_error 'export function main() { let a; ({...a,} = {}); return 0; }' 'Rest element must be last element'
+early_error 'export function main() { let a; [...a = 1] = []; return 0; }' 'Invalid destructuring assignment target'
+early_error 'export function main() { let a, b; [[(a, b)]] = [[]]; return 0; }' 'Invalid destructuring assignment target'
+early_error 'export function main() { const o = {}; [o?.total] = [1]; return 0; }' 'Invalid destructuring assignment target'
+early_error 'export function main() { const { static: rate, yield } = {}; return rate; }' '.'
+early_error 'export function main() { ({ let } = {}); return 0; }' '.'
+test "$("$binary" run --script tests/script-pattern-const.js)" = ok
+test "$("$binary" run tests/pattern-generator-return.js)" = 0
+early_error 'export function main() { let total; ({ total = yield } = {}); return total; }' 'yield is a reserved word outside a generator'
+early_error 'export function* lines() { const each = () => yield; return each; }' 'yield is a reserved word outside a generator'
+early_error 'export function main() { for (const [sku] = [1] of []) {} return 0; }' 'a for-in or for-of head may not have an initializer'
+early_error 'export function main() { [{ get total() { return 1; } }] = [{}]; return 0; }' 'Invalid destructuring assignment target'
+early_error 'export function main() { let rest; ({...{ rest }} = {}); return 0; }' 'Invalid destructuring assignment target'
+# In a class static block, an arrow's body may bind await (ConciseBody is ~Await); its parameters may not.
+printf '%s\n' 'class Ledger { static { (() => { var [await] = [1]; }); } }' 'console.log("ok");' > "$scratch/static-await.js"
+test "$("$binary" run --script "$scratch/static-await.js")" = ok
+printf '%s\n' 'class Ledger { static { ((await) => 0); } }' > "$scratch/static-await-parameter.js"
+if "$binary" run --script "$scratch/static-await-parameter.js" > "$scratch/error" 2>&1; then exit 1; fi
+grep -q 'syntax error: ' "$scratch/error"
 test "$("$binary" run tests/spread.js)" = 0
 test "$("$binary" run tests/for-heads.js)" = 0
+test "$("$binary" run tests/using.js)" = 0
+test "$("$binary" run tests/using-for-of.js)" = "b1d1b-b2d2|dyd3dyd4|d0d1t11|trued5d6|56"
+test "$("$binary" run tests/await-using.js)" = "bs3s2a1|trueaebody|ta5tts6|true"
+# A case clause's let read from a later clause the switch entered directly is in its dead zone.
+cat > "$scratch/case-zone.js" <<'JS'
+function read(k) { switch (k) { case 0: let c = "set"; case 1: return c; } }
+export function main() {
+    let r = read(0);
+    try { read(1); r += " no"; } catch (e) { r += " " + e.name; }
+    return r;
+}
+JS
+test "$("$binary" run "$scratch/case-zone.js")" = "set ReferenceError"
 test "$("$binary" run tests/iterator-close.js)" = 0
 test "$("$binary" run tests/block-shadowing.ts)" = 0
 "$binary" compile --out "$scratch/build/" tests/block-shadowing.ts
@@ -417,7 +495,12 @@ test "$("$binary" run tests/function-properties.js)" = 0
 test "$("$binary" run tests/function-invocation.js)" = 0
 test "$("$binary" run tests/array-visitor-identities.js)" = 0
 test "$("$binary" run tests/array-species.js)" = 0
-test "$("$binary" run tests/function-source.js)" = 10
+# A function after a comment, with another between async and function (the parser attaches the
+# second before the function among its parent's children).
+printf 'let f = /* b */async /* a */ function F() { };\nconsole.log(String(f));\n' > "$scratch/async-comments.js"
+test "$("$binary" run "$scratch/async-comments.js")" = 'async /* a */ function F() { }'
+# Source text in every image (d-tostring-sources), from source and from an image compiled with -g.
+test "$("$binary" run tests/function-source.js)" = 0
 "$binary" compile -g --out "$scratch/build/" tests/function-source.js
 test "$("$binary" run "$scratch/build/function-source.wasm")" = 0
 # A function compiled at run time reads, calls, constructs, compares and prints as the same function
@@ -489,7 +572,64 @@ grep -q 'unsupported runtime operation: a module namespace object as a prototype
 test "$("$binary" run tests/enumerability.js)" = 0
 test "$("$binary" run tests/own-properties.js)" = 0
 test "$("$binary" run tests/descriptors.js)" = 0
+# declare and abstract fields define nothing; an abstract class runs as a class; an index
+# signature is erased (TypeScript's class members that have no run-time effect).
+cat > "$scratch/ambient-fields.ts" <<'SOURCE'
+abstract class Order {
+  declare total: number;
+  declare static region: string;
+  abstract status: string;
+  [key: string]: unknown;
+  lines = 1;
+  count() { return this.lines + 1; }
+}
+class Refund extends Order { status = "open"; }
+class Base { amount = 5; }
+class Payment extends Base { declare amount: number; }
+const refund = new Refund();
+console.log(Object.keys(refund).join(), "total" in refund, "region" in Order, refund.count(), new Payment().amount);
+SOURCE
+test "$("$binary" run "$scratch/ambient-fields.ts")" = 'lines,status false false 2 5'
+# Overload signatures and abstract methods define nothing; the implementation is the method.
+cat > "$scratch/method-signatures.ts" <<'SOURCE'
+abstract class Shape {
+  abstract area(): number;
+  describe(): string { return "area " + this.area(); }
+}
+class Square extends Shape {
+  side: number;
+  constructor(side: string);
+  constructor(side: number);
+  constructor(side: any) { super(); this.side = Number(side); }
+  area() { return this.side * this.side; }
+  scale(by: number): Square;
+  scale(by: any) { return new Square(this.side * Number(by)); }
+}
+const square = new Square("3");
+console.log(square.describe(), square.scale(2).area(), Object.getOwnPropertyNames(Square.prototype).join());
+SOURCE
+test "$("$binary" run "$scratch/method-signatures.ts")" = 'area 9 36 constructor,area,scale'
+# A parameter property is refused by name (outside erasable TypeScript); a parameter named readonly is a name.
+echo 'class Order { constructor(private readonly total: number) {} }' > "$scratch/parameter-property.ts"
+if "$binary" run "$scratch/parameter-property.ts" 2> "$scratch/parameter-property.err"; then exit 1; fi
+grep -q 'parameter properties are not supported: assign the field in the constructor' "$scratch/parameter-property.err"
+echo 'function total(readonly: number) { return readonly + 1; } console.log(total(2));' > "$scratch/readonly-name.ts"
+test "$("$binary" run "$scratch/readonly-name.ts")" = 3
+# An anonymous function or class exported by default is named "default", inside parentheses too;
+# a comma sequence names nothing.
+mkdir -p "$scratch/default-name"
+echo 'import order from "./order.js"; import refund from "./refund.js"; import total from "./total.js"; console.log(order.name, refund.name, JSON.stringify(total.name));' > "$scratch/default-name/main.js"
+echo 'export default (function () { return 1; });' > "$scratch/default-name/order.js"
+echo 'export default ( /* refund */ class {} );' > "$scratch/default-name/refund.js"
+echo 'export default (0, function () {});' > "$scratch/default-name/total.js"
+test "$("$binary" run "$scratch/default-name/main.js")" = 'default default ""'
 test "$("$binary" run tests/define-property.js)" = 0
+# using and await using at a module's top parse and are refused by name; `using` is still a name.
+echo 'await using session = null;' > "$scratch/await-using.js"
+if "$binary" run "$scratch/await-using.js" 2> "$scratch/await-using.err"; then exit 1; fi
+grep -q 'using and await using declarations are not supported' "$scratch/await-using.err"
+echo 'let using = 4; console.log(using);' > "$scratch/using-name.js"
+test "$("$binary" run "$scratch/using-name.js")" = 4
 test "$("$binary" run tests/object-assign.js)" = "writing first
 0"
 test "$("$binary" run tests/define-properties.js)" = "reading bag
@@ -746,12 +886,12 @@ cmp "$scratch/expected-bigint" "$scratch/actual-bigint"
 # Covers signed zero, NaN, empty folds and source-order evaluation of extra arguments.
 cat > "$scratch/expected-math" <<'OUTPUT'
 0
--inf
--inf
-inf
--inf
-inf
--inf
+-Infinity
+-Infinity
+Infinity
+-Infinity
+Infinity
+-Infinity
 1
 -12
 4503599627370495
@@ -783,7 +923,7 @@ printf '🪲🪲🪲\n�x�\nABq\na\000b\010\013\014\n' > "$scratch/expected-s
 "$binary" compile --out "$scratch/build/" "$scratch/strings.js"
 "$binary" run "$scratch/build/strings.wasm" > "$scratch/actual-strings"
 cmp "$scratch/expected-strings" "$scratch/actual-strings"
-printf '🪲\n2\n1\n1\n1\n0\n1\n2\nfirst\n�\n0\nABC\nABD\nAB\nABCABC\n6\n1\nABD\n🪲\n1\n55358\n57010\n55358\nnan\n0\n1\n9\nB\nempty\n' > "$scratch/expected-strings"
+printf '🪲\n2\n1\n1\n1\n0\n1\n2\nfirst\n�\n0\nABC\nABD\nAB\nABCABC\n6\n1\nABD\n🪲\n1\n55358\n57010\n55358\nNaN\n0\n1\n9\nB\nempty\n' > "$scratch/expected-strings"
 "$binary" compile --out "$scratch/build/" tests/strings.ts
 "$binary" run "$scratch/build/strings.wasm" > "$scratch/actual-strings"
 cmp "$scratch/expected-strings" "$scratch/actual-strings"
@@ -798,7 +938,7 @@ cat > "$scratch/expected-choices" <<'OUTPUT'
 2
 3
 3
--inf
+-Infinity
 -6
 -1
 5
@@ -817,12 +957,12 @@ cat > "$scratch/expected-choices" <<'OUTPUT'
 10
 0
 0
-nan
+NaN
 0
 3
 0
 5
--inf
+-Infinity
 OUTPUT
 "$binary" compile --out "$scratch/build/" tests/conditionals.js
 "$binary" run "$scratch/build/conditionals.wasm" > "$scratch/actual-choices"
@@ -954,7 +1094,8 @@ done
 # await is an identifier in a Script outside async code, reserved in a module, an async
 # function's parameters and a class static block.
 test "$("$binary" run --script tests/await-script.js)" = 4
-for source in 'let await = 1;' 'async function f(await) {}' 'class C { static { let await; } }'; do
+for source in 'let await = 1;' 'async function f(await) {}' 'class C { static { let await; } }' \
+    'var o = { async m() { await: ; } };' 'class C { async m() { var await; } }' 'var o = { async *m() { await: ; } };'; do
     printf '%s\n' "$source" > "$scratch/await-binding.js"
     if "$binary" run --script "$scratch/await-binding.js" > "$scratch/error" 2>&1 && test "$source" != 'let await = 1;'; then exit 1; fi
     if "$binary" run "$scratch/await-binding.js" > "$scratch/error" 2>&1; then exit 1; fi
@@ -964,6 +1105,77 @@ done
 printf '%s\n' 'function f() {' '  console.log(1);' '  undeclared = 3;' '}' 'f();' > "$scratch/global-write.js"
 if "$binary" run --script "$scratch/global-write.js" > "$scratch/error" 2>&1; then exit 1; fi
 grep -q '^    at global-write.js:3:3$' "$scratch/error"
+# A module's namespace object (import * as), a module function used as an object, and an
+# import or export below the top level (an early error).
+mkdir -p "$scratch/namespace"
+printf '%s\n' 'export const a = 1;' 'export function b() { return 2; }' > "$scratch/namespace/lib.js"
+printf '%s\n' 'import * as ns from "./lib.js";' 'function f(v) { return f.helper(v); }' \
+    'f.helper = function (v) { return v + ns.a + ns.b(); };' \
+    'console.log(f(1), Object.keys(ns).join(), f.name);' > "$scratch/namespace/index.js"
+test "$("$binary" run "$scratch/namespace/index.js")" = '4 a,b f'
+printf '%s\n' 'export function main() {' '  { export const x = 1; }' '}' > "$scratch/nested-export.js"
+if "$binary" run "$scratch/nested-export.js" > "$scratch/error" 2>&1; then exit 1; fi
+grep -q '^tinyscript: nested-export.js:2:5: syntax error: ' "$scratch/error"
+# A JSON module (with { type: "json" }), export * as a name, and an import of a missing export
+# (a SyntaxError at its specifier).
+printf '%s\n' '{"total": 41, "items": ["a\"b"]}' > "$scratch/namespace/order.json"
+printf '%s\n' 'import order from "./order.json" with { type: "json" };' 'export * as lib from "./lib.js";' \
+    'import { lib } from "./json.js";' 'console.log(order.total + lib.a, order.items[0]);' > "$scratch/namespace/json.js"
+test "$("$binary" run "$scratch/namespace/json.js")" = '42 a"b'
+printf '%s\n' '{total: 1}' > "$scratch/namespace/bad.json"
+printf '%s\n' 'import bad from "./bad.json" with { type: "json" };' > "$scratch/namespace/bad-json.js"
+if "$binary" run "$scratch/namespace/bad-json.js" > "$scratch/error" 2>&1; then exit 1; fi
+grep -q '^tinyscript: bad-json.js:1:17: syntax error: ' "$scratch/error"
+printf '%s\n' 'import { missing } from "./lib.js";' > "$scratch/namespace/missing.js"
+if "$binary" run "$scratch/namespace/missing.js" > "$scratch/error" 2>&1; then exit 1; fi
+grep -q '^tinyscript: missing.js:1:10: syntax error: import does not name an exported binding$' "$scratch/error"
+# import(): the module is evaluated when the import() runs, in a job, its dependencies first and once;
+# an evaluation that threw rejects again with its error. export default name, and a default
+# anonymous function named default.
+mkdir -p "$scratch/dynamic"
+printf '%s\n' 'console.log("ledger");' 'export let entries = 0;' 'export function post() { return ++entries; }' > "$scratch/dynamic/ledger.js"
+printf '%s\n' 'import { post } from "./ledger.js";' 'console.log("invoice", post());' 'const total = 42;' \
+    'export default total;' 'export const render = (function () { return 1; });' > "$scratch/dynamic/invoice.js"
+printf '%s\n' 'console.log("refund");' 'throw new Error("refund declined");' > "$scratch/dynamic/refund.js"
+printf '%s\n' 'export default (function () {});' > "$scratch/dynamic/handler.js"
+cat > "$scratch/dynamic/index.js" <<'JS'
+console.log("start");
+const first = import("./invoice.js");
+console.log("end");
+first.then((invoice) => import("./invoice.js").then((again) => {
+  console.log(invoice === again, invoice.default, invoice.render());
+  return import("./handler.js");
+})).then((handler) => {
+  console.log(handler.default.name);
+  return import("./refund.js");
+}).catch((error) => {
+  console.log(error.message);
+  return import("./refund.js");
+}).catch((error) => console.log("again", error.message));
+JS
+test "$("$binary" run "$scratch/dynamic/index.js")" = 'start
+end
+ledger
+invoice 1
+true 42 1
+default
+refund
+refund declined
+again refund declined'
+test "$("$binary" run --script "$scratch/dynamic/index.js")" = "$("$binary" run "$scratch/dynamic/index.js")"
+# import()'s options: { with: { type: "json" } } loads a JSON module; options that are no object, a
+# with that is none, a value that is no string or an unsupported key reject with a TypeError.
+printf '%s\n' '{"currency": "EUR"}' > "$scratch/dynamic/settings.json"
+cat > "$scratch/dynamic/options.js" <<'JS'
+const rejected = (options) => import("./ledger.js", options).then(() => "fulfilled", (error) => error.name);
+Promise.all([rejected(3), rejected({ with: 1 }), rejected({ with: { region: 1 } }), rejected({ with: { region: "eu" } }),
+  import("./settings.json", { with: { type: "json" } }).then((settings) => settings.default.currency)])
+  .then((results) => console.log(results.join()));
+JS
+test "$("$binary" run "$scratch/dynamic/options.js")" = 'TypeError,TypeError,TypeError,TypeError,EUR'
+printf '%s\n' 'import();' > "$scratch/dynamic/empty.js"
+if "$binary" run "$scratch/dynamic/empty.js" > "$scratch/error" 2>&1; then exit 1; fi
+grep -q '^tinyscript: empty.js:1:1: syntax error: ' "$scratch/error"
 printf '%s\n' 'export default null;' > "$scratch/script-export.js"
 if "$binary" run --script "$scratch/script-export.js" > "$scratch/error" 2>&1; then exit 1; fi
 grep -q 'script-export.js:1:1: syntax error: ' "$scratch/error"
@@ -996,6 +1208,23 @@ SOURCE
 "$binary" compile --out "$scratch/build/host.wasm" "$scratch/host.js"
 test "$("$binary" run "$scratch/build/host.wasm")" = "queue ready
 number"
+# An async main's promise (ta_tinyscript_read_settled): a fulfilled primitive is printed, a
+# rejection is an uncaught exception, one that never settles fails; any other object is said.
+printf 'export async function main() { console.log("charged"); return 0; }\n' > "$scratch/async-main.js"
+test "$("$binary" run "$scratch/async-main.js")" = "charged
+0"
+printf 'export async function main() { await null; throw new RangeError("declined"); }\n' > "$scratch/async-rejected.js"
+if "$binary" run "$scratch/async-rejected.js" 2> "$scratch/error"; then exit 1; fi
+grep -qx "tinyscript: uncaught exception in main's promise: RangeError: declined" "$scratch/error"
+printf 'export function main() { return new Promise(() => {}); }\n' > "$scratch/async-pending.js"
+if "$binary" run "$scratch/async-pending.js" 2> "$scratch/error"; then exit 1; fi
+grep -qx "tinyscript: main's promise did not settle" "$scratch/error"
+printf 'export function main() { return {total: 3}; }\n' > "$scratch/object-main.js"
+test -z "$("$binary" run "$scratch/object-main.js" 2> "$scratch/error")"
+grep -qx 'tinyscript: main returned an object; the CLI prints only primitive results' "$scratch/error"
+# A function compiled at run time from tinyscript:compiler is called.
+printf 'import {compile} from "tinyscript:compiler";\nconst rate = compile("price, quantity", "return price * quantity;");\nconsole.log(rate(21, 2));\n' > "$scratch/compiled.js"
+test "$("$binary" run "$scratch/compiled.js")" = 42
 test "$("$binary" run tests/switch.js)" = 0
 "$binary" compile --out "$scratch/build/switch.wasm" tests/switch.js
 "$binary" disassemble "$scratch/build/switch.wasm" > "$scratch/assembly"
@@ -1060,9 +1289,217 @@ test "$("$binary" run tests/parameter-closures.js)" = 0
 printf '%s\n' 'function f(a = 1) { "use strict"; return a; }' > "$scratch/strict-defaults.js"
 if "$binary" run --script "$scratch/strict-defaults.js" > "$scratch/error" 2>&1; then exit 1; fi
 grep -q 'strict-defaults.js:1:[0-9]*: syntax error: "use strict" in a function with non-simple parameters' "$scratch/error"
-for source in 'function f(x, g = () => x) { var x = 2; return g(); }' 'function f(g = () => y) { var y = 1; return g(); }' \
-    'function f(a = b, b) { return a; }' 'function f({ p = p }) { return p; }'; do
-    printf '%s\n' "$source" > "$scratch/parameter-scope.js"
-    if "$binary" run --script "$scratch/parameter-scope.js" > "$scratch/error" 2>&1; then exit 1; fi
-    grep -q 'outside the supported profile: a ' "$scratch/error"
+# The parameters' scope: the body's declarations are not visible from it; a body var of a parameter's
+# name is a second binding starting with its value.
+cat > "$scratch/parameter-scope.js" <<'SOURCE'
+let rate = "outer";
+function price(read = () => rate) { var rate = 1; return read(); }
+function total(amount, read = () => amount, write = (value) => { amount = value; }) {
+    var amount;
+    const before = amount;
+    write(5);
+    amount = 7;
+    return [before, amount, read()].join();
+}
+console.log(price(), total(1));
+SOURCE
+test "$("$binary" run --script "$scratch/parameter-scope.js")" = 'outer 1,7,5'
+# ++ and -- through parentheses and assertions; a computed key converted once for a read and a
+# write of one reference (o[k]++, o[k] += v, o[k] ||= v), after a null base throws; an update of
+# this, a call or eval is a SyntaxError (p1-lower-expressions).
+cat > "$scratch/update-targets.js" <<'SOURCE'
+let quantity = 1;
+(quantity)++;
+((quantity))--;
+++(quantity);
+const cart = { total: 1 }, line = { toString() { conversions++; return "sku"; } };
+let conversions = 0;
+(cart.total)++;
+cart[line]++;
+cart[line] += 1;
+cart[line] ||= 9;
+let declined = "no";
+try { const missing = null; missing[line]++; } catch (error) { declined = error.constructor.name; }
+console.log(quantity, cart.total, conversions, cart.sku, declined);
+SOURCE
+test "$("$binary" run --script "$scratch/update-targets.js")" = '2 2 3 9 TypeError'
+for target in 'this' 'eval' 'arguments' 'total()' 'cart?.total' '(new.target)'; do
+    echo "function f() { $target++; }" > "$scratch/update-invalid.js"
+    if "$binary" run --script "$scratch/update-invalid.js" 2> /dev/null; then exit 1; fi
 done
+# An assignment's target: parentheses looked through; undefined's write throws at run time; a
+# literal, a call, an optional chain, this or a parenthesized pattern is a SyntaxError.
+cat > "$scratch/assignment-targets.js" <<'SOURCE'
+let total = 1, tax = 2;
+const order = { total: 1 }, declined = [];
+(total) = 5;
+((order.total)) = 6;
+(order["total"]) += 1;
+[total, tax] = [tax, total];
+try { undefined = 1; } catch (error) { declined.push(error.name); }
+try { undefined++; } catch (error) { declined.push(error.name); }
+console.log(total, tax, order.total, declined.join());
+SOURCE
+test "$("$binary" run --script "$scratch/assignment-targets.js")" = '2 5 7 TypeError,TypeError'
+for target in '(1) += 1' 'total() = 2' 'order?.total = 2' 'this = 2' '([total]) = [2]' '[total] += 2'; do
+    echo "function f() { $target; }" > "$scratch/assignment-invalid.js"
+    if "$binary" run --script "$scratch/assignment-invalid.js" 2> "$scratch/assignment-invalid.err"; then exit 1; fi
+    grep -q 'syntax error' "$scratch/assignment-invalid.err"
+done
+# delete super.name and delete super[key] throw a ReferenceError after evaluating the key, which
+# is not converted (p1-lower-expressions).
+cat > "$scratch/delete-super.js" <<'SOURCE'
+class Ledger { total() { return 1; } }
+let evaluated = 0;
+class Invoice extends Ledger {
+    total() { try { delete super.total; } catch (error) { return error.constructor.name; } }
+    void(key) { try { delete super[(evaluated++, key)]; } catch (error) { return error.constructor.name; } }
+}
+const invoice = new Invoice();
+console.log(invoice.total(), invoice.void({ toString() { throw new Error("converted"); } }), evaluated);
+SOURCE
+test "$("$binary" run --script "$scratch/delete-super.js")" = 'ReferenceError ReferenceError 1'
+# super.p = v, super[k] op= v and super.p++ write through the super base with this as the receiver;
+# a refused write throws (p1-lower-expressions).
+cat > "$scratch/super-writes.js" <<'SOURCE'
+class Ledger { get balance() { return 10; } set balance(value) { this.recorded = value; } }
+class Account extends Ledger {
+    settle() { super.balance = 3; super["balance"] += 5; const before = super.balance++; return [this.recorded, before]; }
+    freeze() { Object.freeze(this); try { super.closed = true; } catch (error) { return error.constructor.name; } }
+}
+const account = new Account();
+console.log(account.settle().join(), account.freeze());
+SOURCE
+test "$("$binary" run --script "$scratch/super-writes.js")" = '11,10 TypeError'
+# super.p ||= v, &&= v, ??= v read the base once and evaluate v only when they assign; super[k]
+# evaluates k before it reads the base (p1-lower-expressions).
+cat > "$scratch/super-logical.js" <<'SOURCE'
+class Ledger {}
+Object.assign(Ledger.prototype, { discount: 0, total: 1, note: null });
+let fees = 0;
+const fee = () => (++fees, 7);
+const replacement = { mark() { return "replaced"; } };
+class Invoice extends Ledger {
+    settle() { return [super.discount ||= fee(), super.total ||= fee(), super.total &&= fee(), super.note ??= fee(), fees]; }
+    read(key) { return super[key()](); }
+}
+const invoice = new Invoice();
+console.log(invoice.settle().join(), invoice.read(() => { Object.setPrototypeOf(Invoice.prototype, replacement); return "mark"; }));
+const prices = new Map([["sku", 3]]);
+console.log(prices.get?.("sku"), prices.missing?.("sku"));
+SOURCE
+test "$("$binary" run --script "$scratch/super-logical.js")" = '7,1,7,7,3 replaced
+3 undefined'
+# `accessor x` is an auto-accessor field, refused until it is lowered; `accessor` alone is a field's
+# name, and a block comment ends at a `*/` after other stars (p1-grammar-census).
+printf 'class Order { accessor total = 1; }\n' > "$scratch/auto-accessor.js"
+if "$binary" run "$scratch/auto-accessor.js" 2> "$scratch/auto-accessor.err"; then exit 1; fi
+grep -q 'accessor class fields are not supported' "$scratch/auto-accessor.err"
+printf '/*\n**/\nclass Order { accessor = 2; static accessor; }\nconsole.log(new Order().accessor, Order.accessor);\n' > "$scratch/accessor-name.js"
+test "$("$binary" run "$scratch/accessor-name.js")" = '2 undefined'
+# An arrow's arguments is its function's object.
+test "$("$binary" run tests/arrow-arguments.js)" = 0
+# An arrow's super is its method's.
+test "$("$binary" run tests/arrow-super.js)" = 0
+# An import phase is refused, not imported eagerly; `import defer from` is a default import (p1-grammar-census).
+mkdir -p "$scratch/phases"
+echo 'export default 7;' > "$scratch/phases/orders.js"
+echo 'import defer * as orders from "./orders.js"; console.log(orders.default);' > "$scratch/phases/main.js"
+if "$binary" run "$scratch/phases/main.js" 2> "$scratch/phases.err"; then exit 1; fi
+grep -q 'import defer and import source are not supported' "$scratch/phases.err"
+echo 'import defer from "./orders.js"; console.log(defer);' > "$scratch/phases/main.js"
+test "$("$binary" run "$scratch/phases/main.js")" = 7
+# Early errors of classes, strict names and delete (p1-lower-functions).
+for source in 'class static {}' 'class let {}' 'class yield {}' 'let static = 1;' 'function f(implements) {}' \
+    'class C { *constructor() {} }' 'class C { async constructor() {} }' 'class C extends () => {} {}' \
+    'class C extends (o => o.#x) { #x; }' 'class C { #m() {} n() { super.#m; } }' 'class C { m() { delete this.#x; } #x; }' \
+    'let q = 1; delete q;'; do
+    printf '%s\n' "$source" > "$scratch/early.js"
+    if "$binary" run --script "$scratch/early.js" > "$scratch/error" 2>&1; then exit 1; fi
+    grep -q '^tinyscript: early.js:[0-9]*:[0-9]*: syntax error: ' "$scratch/error"
+done
+# An arguments label is no reference; a field's function value has locals of its own; typeof arguments.
+cat > "$scratch/field-functions.js" <<'SOURCE'
+class Ledger {
+    total = (amount) => { const fee = 1; arguments: for (;;) break arguments; return amount + fee; };
+    static rate = function (base) { let scaled = base * 2; return scaled; };
+}
+function kind() { return typeof arguments; }
+console.log(new Ledger().total(2), Ledger.rate(3), kind(), (function () { return (() => typeof arguments)(); })());
+SOURCE
+test "$("$binary" run --script "$scratch/field-functions.js")" = '3 6 object object'
+# An arrow's super() is its constructor's.
+test "$("$binary" run tests/arrow-super-call.js)" = 0
+# super() outside a derived constructor and a private key in an object literal are early errors; a
+# parameter its default reads in its dead zone throws when the default runs.
+for source in 'const o = { m() { super(); } };' 'class A { constructor() { super(); } }' \
+    'class A extends Object { x = super(); }' 'class C { f = { *#m() {} }; }'; do
+    printf '%s\n' "$source" > "$scratch/early.js"
+    if "$binary" run --script "$scratch/early.js" > "$scratch/error" 2>&1; then exit 1; fi
+    grep -q '^tinyscript: early.js:[0-9]*:[0-9]*: syntax error: ' "$scratch/error"
+done
+cat > "$scratch/dead-parameters.js" <<'SOURCE'
+function charge(amount = fee, fee) { return amount; }
+function refund({ total = total }) { return total; }
+const kinds = [];
+try { charge(undefined, 1); } catch (error) { kinds.push(error.constructor.name); }
+try { refund({}); } catch (error) { kinds.push(error.constructor.name); }
+console.log(kinds.join(), charge(5, 1), refund({ total: 2 }));
+SOURCE
+test "$("$binary" run --script "$scratch/dead-parameters.js")" = 'ReferenceError,ReferenceError 5 2'
+# Comments anywhere in a class, a method's head, a parameter list, a key or before a function value.
+cat > "$scratch/comments.js" <<'SOURCE'
+class /* a */ Ledger /* b */ extends /* c */ Object /* d */ { /* e */ constructor /* f */ ( /* g */ ) /* h */ { super(); }
+    get /* i */ total /* j */ () { return 3; } static /* k */ kind /* l */ () { return "ledger"; } }
+const order = { get /* m */ id() { return 7; }, /* n */ amount: 2, line /* o */ () { return 1; } };
+let charge = /* p */ (a /* q */ = /* r */ 1, /* s */ { b /* t */ = 2 } = {}) /* u */ => a + b;
+console.log(new Ledger().total, Ledger.kind(), order.id, order.amount, order.line(), charge(), charge.name);
+SOURCE
+test "$("$binary" run --script "$scratch/comments.js")" = '3 ledger 7 2 1 3 charge'
+# A duplicate label and yield outside a generator (a static block's, an arrow's) are early errors.
+for source in 'a: a: ;' 'a: { b: { a: ; } }' 'class C { static { yield; } }'; do
+    printf '%s\n' "$source" > "$scratch/early.js"
+    if "$binary" run --script "$scratch/early.js" > "$scratch/error" 2>&1; then exit 1; fi
+    grep -q '^tinyscript: early.js:[0-9]*:[0-9]*: syntax error: ' "$scratch/error"
+done
+# The CLI prints a Number as Number::toString does: console.log's, main's result, an uncaught throw.
+printf 'const zero = 0;\nconsole.log(zero / zero);\nconsole.log(-0);\nconsole.log(1 / zero);\nconsole.log(0.1);\n' > "$scratch/numbers.js"
+test "$("$binary" run --script "$scratch/numbers.js")" = 'NaN
+0
+Infinity
+0.1'
+printf 'export function main() { return 0.1; }\n' > "$scratch/number-result.js"
+test "$("$binary" run "$scratch/number-result.js")" = 0.1
+printf 'throw 0.1;\n' > "$scratch/number-thrown.js"
+if "$binary" run --script "$scratch/number-thrown.js" 2> "$scratch/number-thrown.err"; then exit 1; fi
+grep -q 'uncaught exception: 0.1$' "$scratch/number-thrown.err"
+# A computed key names its function through parentheses and comments; Reflect.construct called.
+cat > "$scratch/named-keys.js" <<'SOURCE'
+const handlers = { ["refund"]: (/* c */ function () {}), ["charge"]: (/* d */ () => 0), ["void"]: (0, function () {}) };
+class Order { constructor(id) { this.id = id; this.kind = new.target.name; } }
+class Rush extends Order {}
+const made = Reflect.construct(Order, [4], Rush);
+console.log(handlers.refund.name, handlers.charge.name, JSON.stringify(handlers.void.name), made.id, made.kind, made instanceof Rush);
+SOURCE
+test "$("$binary" run --script "$scratch/named-keys.js")" = 'refund charge "" 4 Rush true'
+# A closure in a default reads a later parameter through its cell: uninitialized until the list reaches it.
+cat > "$scratch/later-parameters.js" <<'SOURCE'
+function quote(price = () => tax, tax = 2) { return price(); }
+function early(total = (() => fee)(), fee) { return total; }
+function rest(first = () => items.length, ...items) { return first(); }
+let caught = "none";
+try { early(undefined, 1); } catch (error) { caught = error.constructor.name; }
+console.log(quote(), quote(undefined, 5), caught, rest(undefined, "a", "b"));
+SOURCE
+test "$("$binary" run --script "$scratch/later-parameters.js")" = '2 5 ReferenceError 2'
+# A binding named undefined shadows the global's (a parameter, a let, a capture); Number(x) after
+# the global Number is replaced calls the replacement.
+cat > "$scratch/shadowed-globals.js" <<'SOURCE'
+function quote(Infinity, NaN, undefined) { return [Infinity, NaN, undefined].join(); }
+function counter() { let undefined = 4; undefined++; undefined += 2; return undefined; }
+function later(undefined) { return () => undefined; }
+function swap(value) { globalThis.Number = (amount) => "replaced " + amount; return value; }
+const before = Number(swap("4"));
+console.log(quote(1, 3, 13), counter(), later(8)(), typeof undefined, before, Number(4));
+SOURCE
+test "$("$binary" run --script "$scratch/shadowed-globals.js")" = '1,3,13 7 8 undefined 4 replaced 4'
