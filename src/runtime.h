@@ -336,6 +336,7 @@ struct ta_tinyscript_executor {
     uint32_t layout_buckets[TA_LAYOUT_BUCKETS];
     bool layouts_indexed;
     bool packing; /* The collection packs the main block to its live bytes (ta_pack_parked). */
+    bool pressure; /* The collection is a running heap's whose gap is spent (ta_collect_under_pressure). */
     ta_tinyscript_invocation *current; /* The session swapped in, or NULL. */
     /* Where the last thrown value was first thrown, for ta_tinyscript_read_exception: the session
      * that threw it, the value's bits, and the top frame's function and instruction then. A rethrow
@@ -486,6 +487,7 @@ struct ta_arena_spill { /* Its blocks are its session's executor's allocator's. 
     uint32_t pinned_used;
     bool pinned_main;
     bool oversized;       /* The last collection kept a main block whose gap was above its keep band. */
+    bool pressed;         /* The last collection was a running heap's whose gap was spent (d-heap-gap). */
 };
 
 /* What a session at rest keeps of the executor's state between events: no frames or values, no
@@ -678,7 +680,7 @@ bool ta_proxy_delete(ta_tinyscript_executor *state, ta_binary64 proxy, ta_binary
 /* proxySlots(value) in the Proxy internal methods' bodies: [target, handler] of a proxy, undefined for
  * any other value, a TypeError once the proxy is revoked. */
 bool ta_proxy_slots(ta_tinyscript_executor *state, ta_binary64 value);
-/* Object.keys, getOwnPropertyNames, getOwnPropertySymbols or Reflect.ownKeys (op, the listing intrinsic) given a proxy: the native's generic call,
+/* Object.keys, values, entries, getOwnPropertyNames, getOwnPropertySymbols or Reflect.ownKeys (op, the listing intrinsic) given a proxy: the native's generic call,
  * which runs their guest body (d-native-reentry). */
 bool ta_proxy_listing(ta_tinyscript_executor *state, uint32_t op);
 bool ta_enter_trap(ta_tinyscript_executor *state, const ta_accessor_call *call);

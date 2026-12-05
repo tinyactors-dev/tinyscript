@@ -183,11 +183,16 @@ enum { TA_BRAND_NONE, TA_BRAND_ARGUMENTS, TA_BRAND_GENERATOR, TA_BRAND_REGEXP, T
        TA_BRAND_COLLECTION, TA_BRAND_UINT8ARRAY, TA_BRAND_DOMEXCEPTION, TA_BRAND_TEXTENCODER, TA_BRAND_TEXTDECODER,
        TA_BRAND_ARRAYBUFFER, TA_BRAND_DATAVIEW, TA_BRAND_FINALIZATION };
 
-/* A promise: an ordinary record and the handle of the guest array holding its internal slots
- * (state, result, whether a handler was attached, then its pending reactions, three slots each). */
+/* A promise: an ordinary record and its internal slots (ECMA-262 27.2.6): its state (0 pending,
+ * 1 fulfilled, 2 rejected), its result, whether a handler was ever attached, and the handle of a
+ * guest array of its pending reactions, three slots each (capability, on fulfilled, on rejected),
+ * or 0 while none is pending. */
 typedef struct {
     ta_record ordinary;
-    uint32_t slots;
+    ta_binary64 result;
+    uint32_t reactions;
+    uint8_t state;
+    bool handled;
 } ta_promise_record;
 
 /* Index properties are views into the original UTF-16 backing. Image and
@@ -749,8 +754,9 @@ bool ta_function_parameter_list(ta_tinyscript_executor *state, ta_binary64 list)
 bool ta_generic_array_iterator(ta_tinyscript_executor *state, ta_binary64 receiver, uint32_t mode);
 bool ta_array_from_arguments(ta_tinyscript_executor *state, ta_native_arguments args, bool constructor);
 bool ta_array_like_length(ta_tinyscript_executor *state, ta_binary64 receiver, uint64_t *length);
-/* An integer index of an array-like receiver. */
-typedef struct { ta_binary64 receiver; uint64_t index; } ta_index_read;
+/* An integer index of an array-like receiver. An index getter is refused (d-native-reentry) unless
+ * getter is set: its accessor then comes back as is, for a caller that calls it on a guest frame. */
+typedef struct { ta_binary64 receiver; uint64_t index; bool getter; } ta_index_read;
 bool ta_array_like_index(ta_tinyscript_executor *state, ta_index_read read, uint64_t *out);
 /* The two operands of a binary operator; a unary one's left, again as its right. */
 typedef struct { ta_binary64 left, right; } ta_operands;

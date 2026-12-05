@@ -963,7 +963,9 @@ static void ta_branch(ta_tinyscript_executor *invocation, ta_frame *frame,
 static void ta_collect_under_pressure(ta_tinyscript_executor *state)
 {
     if (state->hot.managed.spill) {
+        state->pressure = true;
         ta_heap_settle(state);
+        state->pressure = false;
         return;
     }
     size_t gap = state->hot.managed.capacity - state->hot.managed.used;
@@ -1152,10 +1154,32 @@ static bool ta_coercion_required(const ta_tinyscript_executor *state, const ta_p
            ((mask & 2u) && ta_tag_kind(args[1].bits) == TA_RECORD);
 }
 
-/* A session variable of the compile request (d-session-variables): its realm slot. */
+typedef struct { uint32_t slot; unsigned intrinsic; } ta_session_operand;
+
+/* A module binding a direct eval's code names (d-eval-module-bindings): the program's global
+ * (TA_SESSION_GLOBAL), checked first against its dead zone's flag (TA_SESSION_FLAG, 0 for none). */
+static bool ta_session_module_binding(ta_tinyscript_executor *state, const ta_session_operand *operand)
+{
+    const ta_tinyscript_module *program = ta_linked_program(state->module);
+    uint32_t index = operand->slot & TA_SESSION_GLOBAL, flag = (operand->slot & TA_SESSION_FLAG) >> TA_SESSION_FLAG_SHIFT;
+    if (index >= program->global_count || flag > program->global_count) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    /* A global no code writes keeps its initial value and has no slot (a const's). */
+    const ta_global *global = &program->globals[index], *mark = flag ? &program->globals[flag - 1] : NULL;
+    if (mark && (mark->slot ? state->globals[mark->slot - 1] : mark->initial).number == 0)
+        return ta_language_error(state, TA_ERROR_REFERENCEERROR, "Module binding is uninitialized");
+    if (operand->intrinsic == TA_INTRINSIC_SESSION_READ)
+        return ta_push_slot(state, global->slot ? state->globals[global->slot - 1] : global->initial);
+    if (!global->slot) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    state->globals[global->slot - 1] = ta_pop_slot(state);
+    return true;
+}
+
+/* A session variable of the compile request (d-session-variables): its realm slot; or, with
+ * TA_SESSION_MODULE set, a module binding (ta_session_module_binding). */
 static bool ta_session_variable(ta_tinyscript_executor *state, unsigned intrinsic)
 {
-    uint32_t slot = (uint32_t)ta_pop(state);
+    uint32_t slot = (uint32_t)(int32_t)ta_pop(state);
+    if (slot & TA_SESSION_MODULE) return ta_session_module_binding(state, &(ta_session_operand){slot, intrinsic});
     if (slot >= state->slot_count) return ta_language_error(state, TA_ERROR_REFERENCEERROR, "Session variable has no realm slot");
     if (intrinsic == TA_INTRINSIC_SESSION_READ) return ta_push_slot(state, state->slots[slot]);
     state->slots[slot] = ta_pop_slot(state);
@@ -1397,8 +1421,7 @@ static bool ta_step(ta_tinyscript_executor *invocation, ta_frame *frame, const t
                 if (intrinsic >= TA_INTRINSIC_OBJECT_KEYS && intrinsic <= TA_INTRINSIC_REFLECT_KEYS) {
                     ta_binary64 listed = invocation->hot.values[invocation->hot.value_count - 1];
                     uint8_t kind = ta_tag_kind(listed.bits); /* A Proxy, or a callable one (a negative function reference). */
-                    if (__builtin_expect((kind == TA_PROXY || kind == TA_FUNCTION) && intrinsic != TA_INTRINSIC_OBJECT_VALUES &&
-                        intrinsic != TA_INTRINSIC_OBJECT_ENTRIES && ta_proxy_object(invocation, listed), 0))
+                    if (__builtin_expect((kind == TA_PROXY || kind == TA_FUNCTION) && ta_proxy_object(invocation, listed), 0))
                         return ta_proxy_listing(invocation, intrinsic);
                     if ((intrinsic == TA_INTRINSIC_OBJECT_VALUES || intrinsic == TA_INTRINSIC_OBJECT_ENTRIES) &&
                         ta_needs_own_visits(invocation, invocation->hot.values[invocation->hot.value_count - 1])) {
@@ -1738,6 +1761,8 @@ static uint32_t ta_value_registers(ta_tinyscript_executor *state, ta_binary64 *r
                 const ta_object *obj = ta_iterator_object(state, left);
                 if (!obj || obj->value.iterator->mode == TA_ITER_ENTRIES || obj->value.iterator->source == TA_STRING) return i;
                 ta_iterator *it = obj->value.iterator;
+                /* An element may be a getter: the slow step calls it. */
+                if (state->hot.has_guest_accessors && (it->array_like || it->source == TA_ARRAY)) return i;
                 if (!ta_iterator_advance(state, it)) return i;
                 registers[op.destination].bits = it->done ? ta_tag_prefix(0) : it->current;
                 continue;

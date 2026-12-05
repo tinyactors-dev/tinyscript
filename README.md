@@ -539,12 +539,13 @@ the plan, so update both in one commit):
 | p2-parameter-properties | done (40142b58) | TypeScript parameter properties, with defaults and beside destructured parameters |
 | p2-cli-results | done (6c9dca27) | The command-line tool prints any result as JSON, raw text or flat lines |
 | p2-cli-cases | done (fc9fdb2f) | The command-line tests are XML cases, run by one data-driven runner |
-| p2-test262-scope | todo | test262 skips what is out of scope or not yet planned by feature, and reports skips apart from failures |
+| p2-test262-scope | done (e1c466dd) | test262 skips what is out of scope or not yet planned by feature, and reports skips apart from failures |
 | p2-bindings | done (c0cb5756) | Destructuring, spread, rest and default values |
 | p2-generators | done (907a65c4) | Generators complete |
 | p2-async | done (e689a796) | Promises, async functions and the job queue |
 | p2-async-memory | todo | Native promises: a pending promise and an async generator at QuickJS's size and speed |
-| p2-library-ahead | todo | The guest library lowered when Tinyscript is built |
+| p2-library-ahead | todo | A compile parses each source once, and fast |
+| p2-native-builtins | todo | Built-ins in C: native drivers for the ones that call guest code |
 | p2-strings | done (0b2a2636) | Strings and templates complete |
 | p2-collections | done (255cb4c4) | Array, Object and JSON complete |
 | p2-classes | done (1affed2c) | Classes and errors complete |
@@ -565,6 +566,7 @@ the plan, so update both in one commit):
 | p4-resumable-compile | todo | The compiler resolves imports through the host protocol, resumably |
 | p4-temporal | todo | Temporal, on the clock effect and host-supplied time-zone data |
 | p4-intl | todo | Intl, built only when used, with host-supplied locale data, "en" without it |
+| p4-realms | later | Several realms over one heap: test262's createRealm |
 
 `mise run census` fetches the pinned corpus, runs the census over it and
 writes `spec/tiers.xml`: each feature's and member's share of files, the
