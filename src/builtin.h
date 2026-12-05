@@ -169,12 +169,13 @@ enum { TA_GENERATOR_SUSPENDED_START, TA_GENERATOR_SUSPENDED_YIELD, TA_GENERATOR_
  * of a subclass of Map, Set, WeakMap, WeakSet or WeakRef is a boxed record whose primitive is the
  * collection, which the collection's methods take in its place (ta_collection_value). A
  * TA_BRAND_UINT8ARRAY record is a ta_byte_box, which holds its bytes' store and its ArrayBuffer; a
- * TA_BRAND_ARRAYBUFFER record a ta_buffer_box, which holds the store. A TA_BRAND_DOMEXCEPTION
+ * TA_BRAND_ARRAYBUFFER record a ta_buffer_box, which holds the store; a TA_BRAND_DATAVIEW record a
+ * ta_data_view_box, which holds its ArrayBuffer. A TA_BRAND_DOMEXCEPTION
  * record is a ta_exception_box. A TA_BRAND_TEXTENCODER record is a plain ta_record, a
  * TA_BRAND_TEXTDECODER record a ta_decoder_box; neither holds a reference. */
 enum { TA_BRAND_NONE, TA_BRAND_ARGUMENTS, TA_BRAND_GENERATOR, TA_BRAND_REGEXP, TA_BRAND_PROMISE, TA_BRAND_DATE,
        TA_BRAND_COLLECTION, TA_BRAND_UINT8ARRAY, TA_BRAND_DOMEXCEPTION, TA_BRAND_TEXTENCODER, TA_BRAND_TEXTDECODER,
-       TA_BRAND_ARRAYBUFFER };
+       TA_BRAND_ARRAYBUFFER, TA_BRAND_DATAVIEW };
 
 /* A promise: an ordinary record and the handle of the guest array holding its internal slots
  * (state, result, whether a handler was attached, then its pending reactions, three slots each). */
@@ -191,7 +192,58 @@ typedef struct {
     uint8_t immediate[4];
 } ta_string_box;
 
-/* A Uint8Array: an ordinary record whose integer indices are views of bytes. The bytes are a
+/* A typed array's element type (ECMA-262 23.2, Table 71), kept in its ta_byte_box; Uint8 is 0, so a
+ * box made before the others existed reads as a Uint8Array. Elements are stored little-endian.
+ * BigInt64 and BigUint64 are not built: an element read gives a Number and cannot allocate. */
+enum {
+    TA_ELEMENT_UINT8, TA_ELEMENT_INT8, TA_ELEMENT_UINT8CLAMPED, TA_ELEMENT_INT16, TA_ELEMENT_UINT16,
+    TA_ELEMENT_INT32, TA_ELEMENT_UINT32, TA_ELEMENT_FLOAT32, TA_ELEMENT_FLOAT64, TA_ELEMENT_FLOAT16, TA_ELEMENT_COUNT
+};
+
+/* The bytes of one element of the type. */
+static inline size_t ta_element_size(uint8_t type)
+{
+    static const uint8_t sizes[TA_ELEMENT_COUNT] = {1, 1, 1, 2, 2, 4, 4, 4, 8, 2};
+    return sizes[type];
+}
+
+/* The unsigned little-endian integer of the element's bytes. */
+static inline uint64_t ta_element_bits(const uint8_t *at, size_t size)
+{
+    uint64_t bits = 0;
+    for (size_t index = size; index > 0; --index) bits = bits << 8 | at[index - 1];
+    return bits;
+}
+
+/* The Number an element holds (GetValueFromBuffer, 25.1.3.15, little-endian). */
+static inline double ta_element_number(const uint8_t *at, uint8_t type)
+{
+    uint64_t bits = ta_element_bits(at, ta_element_size(type));
+    switch (type) {
+        case TA_ELEMENT_INT8: return (double)(int8_t)(uint8_t)bits;
+        case TA_ELEMENT_INT16: return (double)(int16_t)(uint16_t)bits;
+        case TA_ELEMENT_INT32: return (double)(int32_t)(uint32_t)bits;
+        case TA_ELEMENT_FLOAT32: {
+            union { uint32_t bits; float value; } pun = {(uint32_t)bits};
+            return (double)pun.value;
+        }
+        case TA_ELEMENT_FLOAT64: {
+            union { uint64_t bits; double value; } pun = {bits};
+            return pun.value;
+        }
+        case TA_ELEMENT_FLOAT16: { /* IEEE 754 binary16: a sign, five exponent bits and ten fraction bits. */
+            uint64_t exponent = bits >> 10 & 0x1f, fraction = bits & 0x3ff;
+            union { uint64_t bits; double value; } pun;
+            if (exponent == 0) pun.value = (double)fraction * 0x1p-24;
+            else if (exponent == 0x1f) pun.bits = fraction ? UINT64_C(0x7ff8000000000000) : UINT64_C(0x7ff0000000000000);
+            else pun.bits = (exponent - 15 + 1023) << 52 | fraction << 42;
+            return bits & 0x8000 ? -pun.value : pun.value;
+        }
+        default: return (double)bits;
+    }
+}
+
+/* A typed array: an ordinary record whose integer indices are views of elements. The bytes are a
  * stretch of a store, a TA_OBJECT_STRING heap object whose buffer holds bytes, not text, which
  * subarray views share; data points into it (NULL when the view is empty), and the collector moves
  * it with the store. */
@@ -200,6 +252,7 @@ typedef struct {
     ta_bytes bytes;
     uint32_t store, offset; /* The store's handle (0 for none) and where the view starts in it. */
     uint32_t buffer; /* The ArrayBuffer's handle, 0 until it is first read: views that share a store share it. */
+    uint8_t type; /* The element type (TA_ELEMENT_UINT8 to TA_ELEMENT_FLOAT64); bytes.length is a multiple of its size. */
 } ta_byte_box;
 
 /* An ArrayBuffer (ECMA-262 25.1): an ordinary record and the store of its bytes (0 for none), the
@@ -208,6 +261,12 @@ typedef struct {
     ta_record ordinary;
     uint32_t store, length;
 } ta_buffer_box;
+
+/* A DataView (25.3): an ordinary record, the handle of its ArrayBuffer and the stretch it views. */
+typedef struct {
+    ta_record ordinary;
+    uint32_t buffer, offset, length;
+} ta_data_view_box;
 
 /* A DOMException (WebIDL 3.14.1): an error record and its name and message, both strings; its code
  * is read from the name. */
@@ -257,7 +316,7 @@ typedef struct {
 
 typedef struct { ta_binary64 get, set; } ta_accessor_descriptor;
 
-typedef enum { TA_OBJECT_BIGINT, TA_OBJECT_STRING, TA_OBJECT_TABLE, TA_OBJECT_ARRAY, TA_OBJECT_ITERATOR, TA_OBJECT_SYMBOL, TA_OBJECT_RECORD, TA_OBJECT_CELL, TA_OBJECT_CLOSURE, TA_OBJECT_WEAK_REF, TA_OBJECT_LAYOUT, TA_OBJECT_BOUND_FUNCTION, TA_OBJECT_ACCESSOR, TA_OBJECT_FREE, TA_OBJECT_NAMESPACE } ta_object_kind;
+typedef enum { TA_OBJECT_BIGINT, TA_OBJECT_STRING, TA_OBJECT_TABLE, TA_OBJECT_ARRAY, TA_OBJECT_ITERATOR, TA_OBJECT_SYMBOL, TA_OBJECT_RECORD, TA_OBJECT_CELL, TA_OBJECT_CLOSURE, TA_OBJECT_WEAK_REF, TA_OBJECT_LAYOUT, TA_OBJECT_BOUND_FUNCTION, TA_OBJECT_ACCESSOR, TA_OBJECT_FREE, TA_OBJECT_NAMESPACE, TA_OBJECT_PROXY } ta_object_kind;
 
 /* A handle's slot: its kind and its payload. */
 typedef struct {
@@ -283,6 +342,7 @@ typedef struct {
         uint64_t weak_target;
         uint32_t next_free;
         uint32_t namespace_index; /* The module's namespace descriptor (d-namespace-object). */
+        struct { ta_binary64 target, handler; } proxy; /* A Proxy's [[ProxyTarget]] and [[ProxyHandler]] (null once revoked). */
     } value;
 } ta_object;
 
@@ -301,6 +361,7 @@ static inline size_t ta_record_size(const ta_object *object)
     if (object->value.ordinary.brand == TA_BRAND_DOMEXCEPTION) return sizeof(ta_exception_box);
     if (object->value.ordinary.brand == TA_BRAND_TEXTDECODER) return sizeof(ta_decoder_box);
     if (object->value.ordinary.brand == TA_BRAND_ARRAYBUFFER) return sizeof(ta_buffer_box);
+    if (object->value.ordinary.brand == TA_BRAND_DATAVIEW) return sizeof(ta_data_view_box);
     return object->value.ordinary.brand == TA_BRAND_PROMISE ? sizeof(ta_promise_record) : sizeof(ta_record);
 }
 
@@ -399,7 +460,19 @@ enum { TA_REGEX_FLAGS_IRREGULAR = 1 << TA_REGEX_FLAG_GETTERS, TA_REGEX_FLAGS_NUL
 
 /* Return through the compiler's ordinary WASM dispatcher. The receiver and
  * the assignment result survive suspension and collection in live VM lanes. */
-typedef struct { ta_binary64 receiver, target, argument, result; bool setter; } ta_accessor_call;
+/* A guest call a property access plans: an accessor (receiver, the getter or setter, the setter's
+ * argument and the assignment's result), or a Proxy's trap (trap is its mode, TA_TRAP_GET to
+ * TA_TRAP_DELETE: receiver is the handler, target the trap, and arguments its count arguments). */
+typedef struct {
+    ta_binary64 receiver, target, argument, result;
+    bool setter;
+    uint8_t trap, count;
+    ta_binary64 arguments[4];
+} ta_accessor_call;
+/* How a trap's frame converts its result on return: a get's as it is; a has's to a raw truth; a
+ * set's to a TypeError when falsy, else the assignment's value; a deleteProperty's to a TypeError
+ * when falsy, else a raw true (strict code). */
+enum { TA_TRAP_NONE, TA_TRAP_GET, TA_TRAP_HAS, TA_TRAP_SET, TA_TRAP_DELETE };
 
 /* OwnPropertyKeys visits integer indices numerically, the remaining strings
  * in creation order, then symbols in creation order. The order buffer is the
@@ -409,7 +482,8 @@ typedef struct {
     const ta_record *compact;
     ta_string_view string;
     uint32_t slots, named, indices;
-    bool byte_indices; /* The indices read string.units as bytes, a Uint8Array's. */
+    bool byte_indices; /* The indices read string.units as elements of element_type, a typed array's. */
+    uint8_t element_type;
     ta_map_pair fixed[TA_INLINE_FIELDS];
 } ta_own_source;
 
@@ -832,11 +906,17 @@ bool ta_encoding_construct(ta_tinyscript_executor *state, const ta_web_call *cal
 bool ta_encoding_method(ta_tinyscript_executor *state, const ta_web_call *call);
 
 /* builtin-typedarray.c */
-/* %TypedArray%.prototype and Uint8Array.prototype over it; Uint8Array.prototype's handle pushed. */
-bool ta_typedarray_prototype(ta_tinyscript_executor *state);
-bool ta_typedarray_construct(ta_tinyscript_executor *state, ta_binary64 new_target, ta_native_arguments args);
+/* A typed array constructor's prototype over %TypedArray%.prototype (native is the constructor), its
+ * handle pushed; the first, Uint8Array's, makes %TypedArray%.prototype. */
+bool ta_typedarray_prototype(ta_tinyscript_executor *state, uint32_t native);
 /* The methods and getters of %TypedArray%.prototype, and %TypedArray%.from and of. */
 typedef struct { uint32_t id; ta_binary64 receiver; ta_native_arguments args; } ta_typedarray_call;
+/* new Int8Array(...) and the others: the call's id is the constructor, its receiver the new target. */
+bool ta_typedarray_construct(ta_tinyscript_executor *state, const ta_typedarray_call *call);
+/* The element type of a typed array constructor, or -1 for another native. */
+int ta_typedarray_type(uint32_t native);
+/* A typed array's [[TypedArrayName]]. */
+const char *ta_typedarray_name(const ta_record *record);
 bool ta_typedarray_method(ta_tinyscript_executor *state, const ta_typedarray_call *call);
 /* [[Set]] of an integer index on a Uint8Array (10.4.5.5): the value converted to a byte and stored
  * when the index is in range, ignored when it is not. */
@@ -848,14 +928,22 @@ ta_byte_box *ta_byte_array_at(const ta_tinyscript_executor *state, ta_binary64 v
 ta_byte_box *ta_new_byte_array(ta_tinyscript_executor *state, double length, ta_binary64 prototype);
 /* A Uint8Array's elements joined by commas, pushed: Array.prototype.toString's answer for it. */
 bool ta_typedarray_text(ta_tinyscript_executor *state, const ta_record *record);
-/* Uint8Array's and its prototype's BYTES_PER_ELEMENT. */
-bool ta_bytes_per_element(ta_tinyscript_executor *state, ta_record *record);
+/* A typed array constructor's and its prototype's BYTES_PER_ELEMENT (native is the constructor). */
+bool ta_bytes_per_element(ta_tinyscript_executor *state, ta_record *record, uint32_t native);
 /* ArrayBuffer.prototype, its handle pushed. */
 bool ta_arraybuffer_prototype(ta_tinyscript_executor *state);
 /* new ArrayBuffer(length, options); the call's receiver is the new target. */
 bool ta_arraybuffer_construct(ta_tinyscript_executor *state, const ta_typedarray_call *call);
 /* ArrayBuffer's methods, getters and isView, and a call of it without new. */
 bool ta_arraybuffer_method(ta_tinyscript_executor *state, const ta_typedarray_call *call);
+/* new Proxy(target, handler) (proxy.c, d-proxy-slice), pushed. */
+bool ta_proxy_construct(ta_tinyscript_executor *state, ta_native_arguments args);
+/* DataView.prototype, its handle pushed. */
+bool ta_dataview_prototype(ta_tinyscript_executor *state);
+/* new DataView(buffer, byteOffset, byteLength); the call's receiver is the new target. */
+bool ta_dataview_construct(ta_tinyscript_executor *state, const ta_typedarray_call *call);
+/* DataView's methods and getters, and a call of it without new. */
+bool ta_dataview_method(ta_tinyscript_executor *state, const ta_typedarray_call *call);
 /* OrdinaryToPrimitive (7.1.1.1) of an object by its toString and valueOf natives, as ToPrimitive with
  * a hint finds them; a text result is made a string. */
 bool ta_ordinary_primitive(ta_tinyscript_executor *state, ta_binary64 *value, ta_primitive_hint hint);
@@ -1256,6 +1344,16 @@ static inline ta_closure *ta_closure_at(const ta_tinyscript_executor *state, dou
 {
     const ta_object *slot = ta_object_at(state, -ref, TA_OBJECT_CLOSURE);
     return slot ? slot->value.closure : NULL;
+}
+
+/* A Proxy's object (d-proxy-slice): a TA_PROXY value, or a callable proxy, a TA_FUNCTION whose
+ * negative reference names a TA_OBJECT_PROXY as a bound function's names its record; else NULL. */
+static inline const ta_object *ta_proxy_object(const ta_tinyscript_executor *state, ta_binary64 value)
+{
+    uint8_t kind = ta_tag_kind(value.bits);
+    if (kind == TA_PROXY) return ta_object_at(state, ta_unpack_scalar(value), TA_OBJECT_PROXY);
+    if (kind != TA_FUNCTION || (int32_t)value.bits >= 0) return NULL;
+    return ta_object_at(state, -ta_unpack_scalar(value), TA_OBJECT_PROXY);
 }
 
 static inline const ta_bound_function *ta_bound_at(const ta_tinyscript_executor *state, ta_binary64 value)

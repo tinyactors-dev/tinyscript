@@ -50,8 +50,10 @@ enum {
     TA_TEXTENCODER = 258, /* Method owners of TextEncoder.prototype's and TextDecoder.prototype's */
     TA_TEXTDECODER = 259, /* methods (builtin-encoding.c). */
     TA_ARRAYBUFFER = 260, /* Method owner of ArrayBuffer.prototype's methods (builtin-typedarray.c). */
+    TA_DATAVIEW = 261, /* Method owner of DataView.prototype's methods (builtin-typedarray.c). */
     TA_REGEXPSTRING = 21, /* Iterator source only: a RegExp String Iterator. */
     TA_NAMESPACE = 22, /* A module namespace object (d-namespace-object). */
+    TA_PROXY = 23, /* A Proxy exotic object (d-proxy-slice): a handle naming its target and handler. */
     TA_FIRST_GUEST_SLOT = 6, /* Image table references are independent of built-in IDs. */
     TA_SOURCE_PARAMETERS = 16,
     TA_MAX_PARAMETERS = TA_SOURCE_PARAMETERS + 4, /* Receiver, callee, new.target and actual count. */
@@ -95,7 +97,7 @@ enum { TA_ENV_READ, TA_ENV_OPTIONAL, TA_ENV_PRESENT, TA_ENV_CHECK_VAR, TA_ENV_CH
  * else handle 0, which a for-of hands to the iteration protocol; ITER_STEP on 0, -1 or -2 ends. */
 enum { TA_ITER_DEFAULT, TA_ITER_KEYS, TA_ITER_VALUES, TA_ITER_ENTRIES, TA_ITER_OPTIONAL, TA_ITER_PROTOCOL };
 /* What a generated import() body is (ta_function.evaluator): none, a module's evaluator, or the refusal that traps. */
-enum { TA_EVALUATOR_NONE, TA_EVALUATOR_MODULE, TA_EVALUATOR_REFUSAL };
+enum { TA_EVALUATOR_NONE, TA_EVALUATOR_MODULE, TA_EVALUATOR_REFUSAL, TA_EVALUATOR_MISSING };
 
 unsigned ta_type_name(uint8_t kind);
 ta_bytes ta_type_name_units(unsigned index);
@@ -112,7 +114,7 @@ static inline bool ta_collection_type(uint8_t kind)
 
 static inline bool ta_object_type(uint8_t kind)
 {
-    return kind == TA_WEAK_REF || kind == TA_FUNCTION || kind == TA_NATIVE || kind == TA_RECORD || kind == TA_ARRAY || kind == TA_ITERATOR || kind == TA_ITER_RESULT || kind == TA_NAMESPACE || ta_collection_type(kind) || ta_weak_collection_type(kind);
+    return kind == TA_WEAK_REF || kind == TA_FUNCTION || kind == TA_NATIVE || kind == TA_RECORD || kind == TA_ARRAY || kind == TA_ITERATOR || kind == TA_ITER_RESULT || kind == TA_NAMESPACE || kind == TA_PROXY || ta_collection_type(kind) || ta_weak_collection_type(kind);
 }
 
 static inline uint8_t ta_wasm_type(uint8_t type)
@@ -387,6 +389,8 @@ typedef struct {
 } ta_scan_request;
 
 ta_tinyscript_compiler *ta_scanner_open(ta_arena *arena, size_t grant_size);
+/* Opens the engine again over its grant, every chunk free: only while no parser of it is alive. */
+bool ta_scanner_reset(ta_tinyscript_compiler *scanner);
 bool ta_scan(ta_tinyscript_compiler *scanner, ta_scan_request request);
 bool ta_emit(const ta_image *image, ta_buffer *output, ta_arena *arena);
 

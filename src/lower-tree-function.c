@@ -231,16 +231,24 @@ static uint32_t ta_tree_capture(ta_tree_lowering *lowering, const ta_tree_closur
             cell = ta_tree_instance_fields_cell(lowering);
             if (cell == 0) continue; /* The class has no instance fields. */
         } else if (which == 3) {
-            /* super's home: the method's own cell, which installing the method fills later. */
+            /* super's home: the method's own cell, which installing the method fills later. Outside
+             * every method (a function's, the top level's) super is an early error (15.3.1, 16.1.1). */
+            const ta_lexical *method = ta_tree_this_function(lowering);
+            if (method == NULL || !method->method)
+                return (void)ta_tree_early_error(lowering, site->node, "super outside a method"), 0;
             cell = ta_tree_home_cell(lowering);
             if (cell == 0) return 0;
         } else if (which == 4) {
+            const ta_lexical *constructor = ta_tree_this_function(lowering);
+            if (constructor == NULL || constructor->initializer || constructor->static_block ||
+                constructor->source.callable_kind != TA_JS_DERIVED)
+                return (void)ta_tree_early_error(lowering, site->node, "super() is only valid in a derived class constructor"), 0;
             const ta_lexical *lexical = lowering->body->lexical;
             if (lowering->body->generic_source == NULL || (lexical != NULL && lexical->arrow)) return 0;
             cell = ta_tree_cell_new(lowering, ta_ir_local_get(ir, (ta_ir_local_get_fields){
                 .local = lowering->program->arity + 1, .type = TA_DYNAMIC}));
         } else {
-            uint32_t value = which == 0 ? ta_tree_class_this(lowering) : which == 1 ? ta_tree_new_target(lowering) :
+            uint32_t value = which == 0 ? ta_tree_this_value(lowering, ta_tree_site(lowering, site->node)) : which == 1 ? ta_tree_new_target(lowering) :
                 lowering->arguments ? ta_ir_local_get(ir, (ta_ir_local_get_fields){.local = lowering->arguments - 1, .type = TA_DYNAMIC}) : 0;
             if (value == 0) return 0;
             cell = ta_tree_cell_new(lowering, value);
@@ -380,6 +388,11 @@ bool ta_tree_block_cells(ta_tree_lowering *lowering, const tinyparse_tree_cursor
         else if (!ta_tree_push(lowering, statement)) return false;
     }
     return !lowering->ir.failed;
+}
+
+bool ta_tree_this_parameter(const ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node)
+{
+    return ta_this_parameter(&(ta_syntax_node){lowering->syntax, *node});
 }
 
 bool ta_tree_block_functions(ta_tree_lowering *lowering, const ta_tree_frame *frame)
@@ -603,7 +616,7 @@ static uint32_t ta_tree_parameter_zone(const ta_tree_lowering *lowering, const t
     if (!tinyparse_tree_cursor_goto_first_child(cursor)) return UINT32_MAX;
     uint32_t index = 0;
     do {
-        if (ta_symbol(lowering->syntax, cursor) != TA_GRAMMAR_formal_parameter) continue;
+        if (ta_symbol(lowering->syntax, cursor) != TA_GRAMMAR_formal_parameter || ta_tree_this_parameter(lowering, &parameters)) continue;
         if (index < source->parameter_count && ta_tree_parameter_form(source, index)) return tinyparse_tree_cursor_start_byte(cursor);
         ++index;
     } while (tinyparse_tree_cursor_goto_next_sibling(cursor));
@@ -627,7 +640,7 @@ static bool ta_tree_parameters(ta_tree_lowering *lowering, const tinyparse_tree_
     if (!tinyparse_tree_cursor_goto_first_child(cursor)) return false;
     uint32_t index = 0;
     do {
-        if (ta_symbol(lowering->syntax, cursor) != TA_GRAMMAR_formal_parameter) continue;
+        if (ta_symbol(lowering->syntax, cursor) != TA_GRAMMAR_formal_parameter || ta_tree_this_parameter(lowering, &parameters)) continue;
         if (index >= source->parameter_count) return false;
         if (ta_tree_parameter_form(source, index)) {
             uint32_t slot = index + base;
@@ -855,13 +868,18 @@ bool ta_tree_prologue(ta_tree_lowering *lowering, const tinyparse_tree_cursor_st
     if (!ta_tree_arguments_object(lowering, body, prologue)) return false;
     if (!ta_tree_parameters(lowering, body, prologue)) return false;
     if (!ta_tree_parameter_environment(lowering, body, prologue)) return false;
+    /* A base constructor's parameter properties, once its parameters are bound (lower-tree-class.c). */
+    uint32_t properties = ta_tree_parameter_properties(lowering);
+    if (ir->failed) return false;
+    if (properties != 0) ta_tree_prologue_add(lowering, prologue, properties);
     if (!start_first && !ta_tree_generator_start(lowering, prologue)) return false;
     /* The function scope's other captured bindings: a cell each before anything can capture it. */
     for (uint32_t binding = resolved->scopes[scope].first_binding; binding != TA_RESOLVE_NONE; binding = resolved->bindings[binding].next) {
         const ta_resolved_binding *entry = &resolved->bindings[binding];
         if (!entry->captured || entry->kind == TA_BIND_PARAMETER || entry->kind == TA_BIND_SELF) continue;
-        if (entry->pattern || (entry->kind != TA_BIND_VAR && entry->kind != TA_BIND_LET && entry->kind != TA_BIND_CONST &&
-            entry->kind != TA_BIND_CLASS && entry->kind != TA_BIND_FUNCTION)) return false;
+        /* A name a pattern declares too (const { f } = o): binding it writes the cell (ta_tree_initialize). */
+        if (entry->kind != TA_BIND_VAR && entry->kind != TA_BIND_LET && entry->kind != TA_BIND_CONST &&
+            entry->kind != TA_BIND_CLASS && entry->kind != TA_BIND_FUNCTION) return false;
         uint32_t again;
         if (!ta_tree_redeclare(lowering, binding, &again)) return false;
         if (again != UINT32_MAX) continue;
@@ -1051,9 +1069,9 @@ static uint32_t ta_tree_delegate_abrupt(ta_tree_lowering *lowering, const ta_tre
         ta_tree_delegate_call(lowering, delegation, delegation->method)}, 3}});
 }
 
-/* yield* operand in a generator's generic entry (15.5.5): the inner iterator's results go to the
- * outer next's caller as they are (generator_delegate), and each resume is sent on to it, until
- * a result is done; its value is the yield*'s, or the generator's on a return. */
+/* yield* operand (15.5.5): the inner iterator's results go to the outer next's caller as they are
+ * (generator_delegate), or their values to the host, and each resume is sent on to it, until a
+ * result is done; its value is the yield*'s, or the generator's on a return. */
 static uint32_t ta_tree_delegate(ta_tree_lowering *lowering, uint32_t operand, uint32_t site)
 {
     ta_ir *ir = &lowering->ir;
@@ -1100,14 +1118,26 @@ static uint32_t ta_tree_delegate(ta_tree_lowering *lowering, uint32_t operand, u
             .receiver = delegation.inner, .kind = TA_STRING, .key = TA_FIELD_VALUE, .site = site})),
         ta_tree_delegate_if(ir, ta_tree_delegate_kind(ir, &delegation, TA_TINYSCRIPT_RETURN), (ta_ir_children){&returning, 1}),
         ta_ir_br(ir, (ta_ir_br_fields){.label = exit, .site = site})};
-    uint32_t delegated[2] = {ta_tree_slot_get(ir, lowering->body->generator - 1, TA_BOOLEAN),
-                             ta_tree_slot_get(ir, delegation.inner, TA_DYNAMIC)};
+    /* A guest's generator object gives next's caller the inner result as it is; a host generator
+     * yields its value to the host through a guarded yield, which comes back here on the host's
+     * return or throw too, so they reach the inner iterator. */
+    uint32_t handed;
+    if (lowering->body->generator != 0) {
+        uint32_t delegated[2] = {ta_tree_slot_get(ir, lowering->body->generator - 1, TA_BOOLEAN),
+                                 ta_tree_slot_get(ir, delegation.inner, TA_DYNAMIC)};
+        handed = ta_tree_intrinsic(lowering, &(ta_ir_call_intrinsic_fields){
+            .intrinsic = TA_INTRINSIC_GENERATOR_DELEGATE, .type = TA_DYNAMIC, .site = site, .arguments = {delegated, 2}});
+    } else {
+        uint32_t value = ta_ir_protocol_read(ir, (ta_ir_protocol_read_parameters){
+            .receiver = delegation.inner, .kind = TA_STRING, .key = TA_FIELD_VALUE, .site = site});
+        handed = ta_ir_box(ir, ta_tree_intrinsic(lowering, &(ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_YIELD_GUARDED_VALUE,
+            .type = TA_NUMBER, .site = site, .arguments = {&value, 1}}), site);
+    }
     uint32_t steps[] = {
         sent,
         ta_tree_slot_set(ir, delegation.inner, ta_tree_require_object(lowering, ta_tree_slot_get(ir, delegation.inner, TA_DYNAMIC), site)),
         ta_tree_delegate_if(ir, done, (ta_ir_children){finished, 3}),
-        ta_tree_slot_set(ir, delegation.received, ta_tree_intrinsic(lowering, &(ta_ir_call_intrinsic_fields){
-            .intrinsic = TA_INTRINSIC_GENERATOR_DELEGATE, .type = TA_DYNAMIC, .site = site, .arguments = {delegated, 2}})),
+        ta_tree_slot_set(ir, delegation.received, handed),
         ta_tree_slot_set(ir, delegation.kind, ta_tree_resume_kind(lowering)),
         ta_ir_br(ir, (ta_ir_br_fields){.label = loop, .site = site})};
     for (uint32_t index = 0; index < 6; ++index) ta_ir_attach(ir, loop, steps[index]);
@@ -1164,7 +1194,12 @@ static bool ta_tree_yield(ta_tree_lowering *lowering, ta_tree_frame *frame)
         uint32_t delegated = ta_tree_delegate(lowering, operand, site);
         return delegated != 0 && ta_tree_push(lowering, delegated);
     }
-    if (frame->state[0]) return false; /* yield* in a host generator: not lowered yet. */
+    if (frame->state[0]) { /* yield* in a host generator. */
+        const ta_function *host = body->generic_source ? body->generic_source : body->function;
+        if (!host->generator || host->async || body->generic_source) return false;
+        uint32_t delegated = ta_tree_delegate(lowering, operand, site);
+        return delegated != 0 && ta_tree_push(lowering, delegated);
+    }
     if (body->generator) {
         uint32_t self = body->generator - 1;
         ta_ir_local_get_fields value = {.local = self + 1, .type = TA_DYNAMIC};
@@ -1241,6 +1276,10 @@ static const ta_tree_case ta_tree_function_rows[] = {
     {TA_GRAMMAR_function_declaration, TA_TREE_OPAQUE, ta_tree_nested_declaration, NULL},
     {TA_GRAMMAR_formal_parameters, TA_TREE_WALKED, NULL, NULL},
     {TA_GRAMMAR_formal_parameter, TA_TREE_WALKED, NULL, NULL},
+    /* A parameter property's modifiers: the constructor assigns the property (lower-tree-class.c). */
+    {TA_GRAMMAR_accessibility_modifier, TA_TREE_OPAQUE, NULL, NULL},
+    {TA_GRAMMAR_kw_readonly, TA_TREE_OPAQUE, NULL, NULL},
+    {TA_GRAMMAR_kw_override, TA_TREE_OPAQUE, NULL, NULL},
     {TA_GRAMMAR_kw_function, TA_TREE_WALKED, NULL, NULL},
     {TA_GRAMMAR_kw_async, TA_TREE_WALKED, NULL, NULL},
     {TA_GRAMMAR_type_annotation, TA_TREE_OPAQUE, NULL, NULL},

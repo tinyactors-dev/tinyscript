@@ -172,6 +172,7 @@ static uint32_t ta_invalid_name(const ta_syntax *syntax, ta_bytes source, bool e
  * javascript_load and typescript_load hand them out and take nothing from the grant. */
 struct ta_tinyscript_compiler {
     tinyparse_engine *engine;
+    tinyparse_configuration configuration; /* Its grant, which ta_scanner_reset opens the engine over again. */
 };
 
 
@@ -201,6 +202,43 @@ typedef struct { const ta_tinyscript_source *source; bool expression; } ta_parse
 /* Where a parse goes: the parser that holds the tree, and the diagnostic of a source that does not parse. */
 typedef struct { tinyparse_parser **parser; ta_tinyscript_diagnostic *diagnostic; } ta_parse_output;
 
+/* Whether byte is part of a name or a literal that ends an expression. */
+static bool ta_word_byte(uint8_t byte)
+{
+    return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') ||
+        byte == '_' || byte == '$' || byte >= 0x80;
+}
+
+/* The reason of a syntax error at offset, the farthest place the parse failed: a line break after
+ * throw (14.14), two statements on one line with no semicolon between them (12.10), or neither. */
+static const char *ta_syntax_reason(ta_bytes text, uint32_t offset)
+{
+    static const char throw_word[] = "throw";
+    uint32_t at = offset;
+    if (at + 5 <= text.length && (at == 0 || !ta_word_byte(text.data[at - 1])) &&
+        ta_equal((ta_bytes){text.data + at, 5}, (ta_bytes){(const uint8_t *)throw_word, 5})) {
+        uint32_t after = at + 5;
+        while (after < text.length && (text.data[after] == ' ' || text.data[after] == '\t')) ++after;
+        if (after < text.length && (text.data[after] == '\n' || text.data[after] == '\r')) return "line break after throw";
+    }
+    if (at >= text.length) return "unsupported token or invalid source";
+    uint8_t next = text.data[at];
+    uint32_t before = at;
+    while (before > 0 && (text.data[before - 1] == ' ' || text.data[before - 1] == '\t')) --before;
+    if (before == at || before == 0) return "unsupported token or invalid source";
+    uint8_t last = text.data[before - 1];
+    bool ends = ta_word_byte(last) || last == ')' || last == ']' || last == '"' || last == '\'' || last == '`';
+    bool starts = ta_word_byte(next) || next == '"' || next == '\'' || next == '`';
+    /* Inside parentheses or brackets opened on this line (f(a b), [a b]) a semicolon is not what is missing. */
+    int32_t open = 0;
+    for (uint32_t i = before; i > 0 && text.data[i - 1] != '\n' && text.data[i - 1] != '\r'; --i) {
+        uint8_t byte = text.data[i - 1];
+        if (byte == ')' || byte == ']') --open;
+        else if ((byte == '(' || byte == '[') && ++open > 0) return "unsupported token or invalid source";
+    }
+    return ends && starts ? "missing semicolon" : "unsupported token or invalid source";
+}
+
 static ta_tinyscript_status ta_parse_source(ta_tinyscript_compiler *scanner, ta_parse_request request, ta_parse_output output)
 {
     const ta_tinyscript_source *source = request.source;
@@ -212,17 +250,31 @@ static ta_tinyscript_status ta_parse_source(ta_tinyscript_compiler *scanner, ta_
     const ta_grammar_table *tables = typescript ? &ta_typescript_grammar : &ta_javascript_grammar;
     tinyparse_parser *parser = NULL;
     tinyparse_result status = typescript ? typescript_load(scanner->engine, &grammar) : javascript_load(scanner->engine, &grammar);
-    if (status == TINYPARSE_OK) status = tinyparse_parser_new(scanner->engine, grammar, (tinyparse_string){0}, &parser);
-    if (expression && status == TINYPARSE_OK) status = tinyparse_push(parser, (tinyparse_string){(const uint8_t *)"(", 1});
     ta_lexical_view view = {.invalid = SIZE_MAX};
-    if (source->text.length && status == TINYPARSE_OK) status = ta_push_source(parser, source->text, &view);
-    if (view.invalid != SIZE_MAX) {
-        *diagnostic = (ta_tinyscript_diagnostic){"invalid UTF-8 in source", 0, (uint32_t)view.invalid};
+    /* The generated parser recurses on the C stack, so it refuses nesting past its depth limit
+     * (tinyparse's parse.depth); the source is then parsed again by tinyparse's VM, whose stack is
+     * in the workspace: the same tree, as deep as the workspace allows. */
+    uint32_t deep = UINT32_MAX; /* Where the generated parser refused, when it did. */
+    for (bool vm = false;; vm = true) {
+        if (status == TINYPARSE_OK) status = tinyparse_parser_new(scanner->engine, grammar, (tinyparse_string){0}, &parser);
+        if (expression && status == TINYPARSE_OK) status = tinyparse_push(parser, (tinyparse_string){(const uint8_t *)"(", 1});
+        view = (ta_lexical_view){.invalid = SIZE_MAX};
+        if (source->text.length && status == TINYPARSE_OK) status = ta_push_source(parser, source->text, &view);
+        if (view.invalid != SIZE_MAX) {
+            *diagnostic = (ta_tinyscript_diagnostic){"invalid UTF-8 in source", 0, (uint32_t)view.invalid};
+            tinyparse_parser_free(parser);
+            return TA_TINYSCRIPT_INVALID;
+        }
+        if (expression && status == TINYPARSE_OK) status = tinyparse_push(parser, (tinyparse_string){(const uint8_t *)"\n)", 2});
+        if (status == TINYPARSE_OK)
+            status = vm ? tinyparse_finish(parser) : typescript ? typescript_run(parser) : javascript_run(parser);
+        const tinyparse_diagnostic *first = parser ? tinyparse_parser_diagnostic(parser, 0) : NULL;
+        if (vm || first == NULL || !ta_equal((ta_bytes){first->code.pointer, first->code.length}, ta_text("parse.depth"))) break;
+        deep = first->label_count ? first->labels[0].start_byte : 0;
         tinyparse_parser_free(parser);
-        return TA_TINYSCRIPT_INVALID;
+        parser = NULL;
+        status = TINYPARSE_OK;
     }
-    if (expression && status == TINYPARSE_OK) status = tinyparse_push(parser, (tinyparse_string){(const uint8_t *)"\n)", 2});
-    if (status == TINYPARSE_OK) status = typescript ? typescript_run(parser) : javascript_run(parser);
     if (status == TINYPARSE_OK && !tinyparse_parser_diagnostic_count(parser) &&
         (!expression || ta_wrapped_expression(&(ta_syntax){tinyparse_parser_tree(parser), tables}, (uint32_t)source->text.length + 3))) {
         if (view.names) {
@@ -241,9 +293,17 @@ static ta_tinyscript_status ta_parse_source(ta_tinyscript_compiler *scanner, ta_
     if (expression && offset) --offset;
     if (offset > source->text.length) offset = (uint32_t)source->text.length;
     bool limit = status == TINYPARSE_OUT_OF_MEMORY;
+    /* The VM's workspace ran out on input the generated parser found too deep: a limit at the nesting. */
+    if (limit && deep != UINT32_MAX) {
+        offset = expression && deep ? deep - 1 : deep;
+        if (offset > source->text.length) offset = (uint32_t)source->text.length;
+        *diagnostic = (ta_tinyscript_diagnostic){"nesting deeper than the parser workspace allows", 0, offset};
+        if (parser) tinyparse_parser_free(parser);
+        return TA_TINYSCRIPT_LIMIT;
+    }
     bool syntax = status == TINYPARSE_OK || status == TINYPARSE_SYNTAX_ERROR;
     *diagnostic = (ta_tinyscript_diagnostic){limit ? "parser workspace exhausted" :
-        syntax ? "unsupported token or invalid source" : "generated parser failed", 0, offset};
+        syntax ? ta_syntax_reason(source->text, offset) : "generated parser failed", 0, offset};
     if (parser) tinyparse_parser_free(parser);
     return limit ? TA_TINYSCRIPT_LIMIT : syntax ? TA_TINYSCRIPT_INVALID : TA_TINYSCRIPT_UNSUPPORTED;
 }
@@ -345,6 +405,11 @@ bool ta_scan(ta_tinyscript_compiler *scanner, ta_scan_request request)
     tinyparse_parser *parser = NULL;
     ta_tinyscript_diagnostic diagnostic;
     ta_tinyscript_status status = ta_parse_source(scanner, (ta_parse_request){.source = &compilation->sources[index]}, (ta_parse_output){&parser, &diagnostic});
+    /* The pool reuses its freed chunks without merging them, so after many sources a parse can run out
+     * of a grant it fits: no parser is alive between scans (a lowering releases its tree first), and the
+     * engine starts over. */
+    if (status == TA_TINYSCRIPT_LIMIT && ta_scanner_reset(scanner))
+        status = ta_parse_source(scanner, (ta_parse_request){.source = &compilation->sources[index]}, (ta_parse_output){&parser, &diagnostic});
     if (status == TA_TINYSCRIPT_OK && index == 0 && compilation->wrapped.body_close &&
         !ta_wrapped_parts(&(ta_syntax){tinyparse_parser_tree(parser), ta_typescript_source(&compilation->sources[index]) ?
                                        &ta_typescript_grammar : &ta_javascript_grammar}, &compilation->wrapped)) {
@@ -376,13 +441,23 @@ ta_tinyscript_compiler *ta_scanner_open(ta_arena *arena, size_t grant_size)
     if (grant_size > available) grant_size = available >= 16 ? available - 16 : 0;
     void *grant = ta_allocate(arena, grant_size, 16);
     if (grant == NULL) return NULL;
-    *scanner = (ta_tinyscript_compiler){ .engine = tinyparse_open((tinyparse_configuration){
+    tinyparse_configuration configuration = {
         .memory = { .base = grant, .size = grant_size },
-    }) };
+    };
+    *scanner = (ta_tinyscript_compiler){tinyparse_open(configuration), configuration};
     if (scanner->engine == NULL) return NULL;
     return scanner;
 }
 
+
+bool ta_scanner_reset(ta_tinyscript_compiler *scanner)
+{
+    tinyparse_engine *engine = tinyparse_open(scanner->configuration);
+    if (engine == NULL) return false;
+    tinyparse_close(scanner->engine);
+    scanner->engine = engine;
+    return true;
+}
 
 ta_tinyscript_status ta_tinyscript_compiler_init(ta_tinyscript_buffer workspace,
                                                 ta_tinyscript_compiler **compiler)

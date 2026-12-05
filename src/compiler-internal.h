@@ -113,13 +113,16 @@ typedef struct {
     /* A module evaluated only when an import() asks for it (ta_plan_dynamic_imports): one-based, its
      * evaluator function and the global that marks it evaluated; 0 for a module the start evaluates. */
     uint32_t evaluator, evaluated;
+    const char *link_error; /* A module only an import() reaches that does not link: why (ta_link_error). */
+    ta_tinyscript_diagnostic early; /* An early error found reading the module, kept until its reach is known. */
+    bool has_early;
 } ta_module_plan;
 
 /* An import() of a module (ECMA-262 13.3.10): where it is, and the namespace module of what it loads. */
 typedef struct ta_dynamic_import {
     struct ta_dynamic_import *next;
     uint32_t source, offset;
-    uint32_t namespace; /* The generated namespace module of the imported module. */
+    uint32_t namespace; /* The generated namespace module of the imported module; UINT32_MAX: a source the request lacks. */
     bool json; /* Its options name type "json" (an object literal's): the namespace is the JSON module's. */
 } ta_dynamic_import;
 
@@ -175,6 +178,7 @@ typedef struct {
     ta_dynamic_import *dynamic_imports;
     uint32_t import_helper; /* One-based: the generated module whose dynamicImport an import() calls. */
     uint32_t import_refusal; /* One-based: the function an import() after a failed evaluation calls (it traps). */
+    uint32_t import_missing; /* One-based: the evaluator of an import() of a source the request lacks (it throws). */
     /* The tables grow in the compilation's arena (ta_grow_table); each
      * capacity counts entries. addressed and table_functions are sized once the closures
      * are known. */
@@ -302,12 +306,16 @@ extern const uint8_t ta_compiler_source[];
 bool ta_error(const ta_place *place, const char *message);
 /* An early error ECMA-262 defines (a SyntaxError before evaluation): TA_TINYSCRIPT_INVALID. */
 bool ta_early_error(const ta_place *place, const char *message);
+/* A limit of the compiler's, as deep nesting meets one: TA_TINYSCRIPT_LIMIT. */
+bool ta_limit(const ta_place *place, const char *message);
 /* The place at byte offset of the tree's source. */
 ta_place ta_tree_place(ta_compilation *compilation, const ta_source_tree *tree, uint32_t offset);
 /* A node of a source's tree, held by value. */
 typedef struct { const ta_syntax *syntax; tinyparse_tree_cursor_storage storage; } ta_syntax_node;
 uint32_t ta_node_start(const ta_syntax_node *node);
 uint32_t ta_node_end(const ta_syntax_node *node);
+/* Whether a formal parameter is TypeScript's this parameter (f(this: Node)), which is erased. */
+bool ta_this_parameter(const ta_syntax_node *parameter);
 ta_grammar_symbol ta_node_symbol(const ta_syntax_node *node);
 ta_bytes ta_node_text(const ta_source_tree *tree, const ta_syntax_node *node);
 /* The node's child under field, or its first or next named child (one that is not a token or trivia):
@@ -330,6 +338,10 @@ bool ta_walk_next(ta_node_walk *walk, bool skip);
 /* A name a binding may not take in strict code (ECMA-262 13.1.1). */
 bool ta_reserved_binding(ta_bytes name);
 const ta_ts_declaration *ta_type_name_lookup(const ta_source_facts *source, ta_bytes name, uint32_t offset);
+/* The representation an annotation naming a TypeScript enum takes (lower-tree-enum.c): TA_NUMBER
+ * when every member of the enum declared around offset is a number constant, TA_STRING when every
+ * one is a string constant; 0 when the name is no such enum. */
+uint8_t ta_enum_annotation(const ta_source_facts *facts, ta_bytes name, uint32_t offset);
 
 /* hints.c: types from TypeScript annotations, and function signatures. */
 /* The representation the annotation node gives (a type_annotation or return_type_annotation); a type

@@ -17,7 +17,11 @@ static bool ta_relative_path(ta_bytes path)
 }
 
 
-typedef struct { ta_bytes folder, relative; uint32_t offset; } ta_source_path;
+/* A path to resolve; dynamic: an import()'s, whose source the request lacks is no failure here (it rejects). */
+typedef struct { ta_bytes folder, relative; uint32_t offset; bool dynamic; } ta_source_path;
+
+/* ta_import_source's answer for an import()'s source the request does not have. */
+static const uint32_t TA_SOURCE_MISSING = UINT32_MAX - 1;
 
 static ta_place ta_reader_place(const ta_module_reader *reader, uint32_t offset)
 {
@@ -44,6 +48,7 @@ static uint32_t ta_resolve_source(const ta_module_reader *reader, ta_source_path
     ta_bytes name = {path, folder.length + relative.length};
     ta_bytes text = {0};
     ta_tinyscript_status status = request->resolve(request->resolve_context, name, &text);
+    if (status == TA_TINYSCRIPT_INVALID && source.dynamic) return TA_SOURCE_MISSING;
     if (status != TA_TINYSCRIPT_OK || (text.length != 0 && text.data == NULL) || text.length > UINT32_MAX) {
         ta_fail(compilation, status == TA_TINYSCRIPT_OK ? TA_TINYSCRIPT_INVALID : status,
                 (ta_tinyscript_diagnostic){"could not resolve imported source", reader->tree->source, source.offset});
@@ -63,10 +68,13 @@ const uint8_t ta_compiler_source[] =
 
 /* The source a module specifier (a string node) names: a builtin, a source already read, or one
  * the request resolves; UINT32_MAX for none. */
-static uint32_t ta_import_source(const ta_module_reader *reader, const ta_syntax_node *specifier)
+static uint32_t ta_subpath_import(const ta_module_reader *reader, const ta_syntax_node *specifier, bool dynamic);
+
+static uint32_t ta_import_source(const ta_module_reader *reader, const ta_syntax_node *specifier, bool dynamic)
 {
     ta_bytes path = ta_node_text(reader->tree, specifier);
     if (ta_node_symbol(specifier) != TA_GRAMMAR_string || path.length < 2) return UINT32_MAX;
+    if (path.length > 2 && path.data[1] == '#') return ta_subpath_import(reader, specifier, dynamic);
     static const struct { const char *specifier, *name; const uint8_t *text; size_t length; } builtins[] = {
         {"tinyscript:host", "tinyscript:host.ts", ta_host_source, sizeof ta_host_source - 1},
         {"tinyscript:compiler", "tinyscript:compiler.ts", ta_compiler_source, sizeof ta_compiler_source - 1},
@@ -81,18 +89,30 @@ static uint32_t ta_import_source(const ta_module_reader *reader, const ta_syntax
         compilation->sources[source] = (ta_tinyscript_source){ta_text(builtins[k].name), {builtins[k].text, builtins[k].length}};
         return source;
     }
-    if (path.length < 5 || path.data[1] != '.' || path.data[2] != '/') return UINT32_MAX;
-    ta_bytes relative = {path.data + 3, path.length - 4};
+    /* ./name, or ../ steps up from the importer's folder first; never above the sources' root. */
+    ta_bytes relative = {path.data + 1, path.length - 2};
     ta_bytes caller = compilation->sources[reader->tree->source].name;
     size_t parent = caller.length;
     while (parent != 0 && caller.data[parent - 1] != '/')
         --parent;
+    if (relative.length < 3 || relative.data[0] != '.') return UINT32_MAX;
+    for (;;) {
+        if (relative.length >= 2 && ta_equal((ta_bytes){relative.data, 2}, ta_text("./"))) {
+            relative = (ta_bytes){relative.data + 2, relative.length - 2};
+        } else if (relative.length >= 3 && ta_equal((ta_bytes){relative.data, 3}, ta_text("../"))) {
+            if (parent == 0) return UINT32_MAX;
+            --parent;
+            while (parent != 0 && caller.data[parent - 1] != '/') --parent;
+            relative = (ta_bytes){relative.data + 3, relative.length - 3};
+        } else break;
+    }
+    if (relative.length == 0 || relative.data == path.data + 1) return UINT32_MAX;
     for (uint32_t index = 0; index < compilation->source_count; ++index) {
         ta_bytes name = compilation->sources[index].name;
         if (name.length >= parent && ta_equal((ta_bytes){name.data, parent}, (ta_bytes){caller.data, parent}) &&
             ta_equal((ta_bytes){name.data + parent, name.length - parent}, relative)) return index;
     }
-    return ta_resolve_source(reader, (ta_source_path){{caller.data, parent}, relative, ta_node_start(specifier)});
+    return ta_resolve_source(reader, (ta_source_path){{caller.data, parent}, relative, ta_node_start(specifier), dynamic});
 }
 
 void ta_include_module(ta_program *program, uint32_t source)
@@ -319,6 +339,177 @@ static uint32_t ta_json_module(const ta_module_reader *reader, uint32_t source, 
     return module;
 }
 
+/* ---- # specifiers: the package's subpath imports (package.json's "imports", as Node resolves them,
+ * d-subpath-imports). The nearest package.json at or above the importer's folder is asked of the
+ * resolver; its imports field maps the specifier, by its exact key or a pattern with one *, to a target
+ * in the package, its conditions matched as "import" then "default". */
+
+/* A JSON value at *at skipped (the text is valid JSON: ta_json_text checked it). */
+static void ta_json_skip(ta_bytes text, size_t *at)
+{
+    ta_json_space(text, at);
+    if (*at >= text.length) return;
+    uint8_t byte = text.data[*at];
+    if (byte == '"') { (void)ta_json_string(text, at); return; }
+    if (byte != '{' && byte != '[') { (void)ta_json_scalar(text, at); return; }
+    uint32_t depth = 0;
+    do {
+        byte = text.data[*at];
+        if (byte == '"') { (void)ta_json_string(text, at); continue; }
+        if (byte == '{' || byte == '[') ++depth;
+        else if (byte == '}' || byte == ']') --depth;
+        ++*at;
+    } while (depth != 0 && *at < text.length);
+}
+
+/* An object's members in order: *at at its brace, then after each member; false past the last. The
+ * key is a string's raw contents (escapes left as written: such a key matches nothing). */
+typedef struct { ta_bytes key; size_t value; } ta_json_member;
+
+static bool ta_json_next_member(ta_bytes text, size_t *at, ta_json_member *member)
+{
+    ta_json_space(text, at);
+    if (*at >= text.length) return false;
+    if (text.data[*at] == '{' || text.data[*at] == ',') ++*at;
+    ta_json_space(text, at);
+    if (*at >= text.length || text.data[*at] != '"') return false;
+    size_t start = *at + 1;
+    if (!ta_json_string(text, at)) return false;
+    member->key = (ta_bytes){text.data + start, *at - start - 1};
+    ta_json_space(text, at);
+    ++*at; /* the colon */
+    ta_json_space(text, at);
+    member->value = *at;
+    ta_json_skip(text, at);
+    return true;
+}
+
+static bool ta_json_is(ta_bytes text, size_t at, uint8_t byte)
+{
+    return at < text.length && text.data[at] == byte;
+}
+
+/* The target a value of the imports field gives: a string's contents, or a conditions object's first
+ * matching condition's, depth first; an array (a fallback list) or null gives none. */
+static bool ta_subpath_target(ta_bytes text, size_t at, ta_bytes *target)
+{
+    for (uint32_t depth = 0; depth < 16; ++depth) {
+        if (ta_json_is(text, at, '"')) {
+            size_t end = at;
+            if (!ta_json_string(text, &end)) return false;
+            *target = (ta_bytes){text.data + at + 1, end - at - 2};
+            return true;
+        }
+        if (!ta_json_is(text, at, '{')) return false;
+        size_t cursor = at;
+        ta_json_member member;
+        bool chosen = false;
+        while (!chosen && ta_json_next_member(text, &cursor, &member))
+            if (ta_equal(member.key, ta_text("import")) || ta_equal(member.key, ta_text("default"))) {
+                at = member.value;
+                chosen = true;
+            }
+        if (!chosen) return false;
+    }
+    return false;
+}
+
+/* The imports field's entry for specifier: an exact key, else the pattern key Node's
+ * PATTERN_KEY_COMPARE puts first (the longest prefix before its *, then the longest key), whose * part
+ * goes in the target's *. */
+typedef struct { ta_bytes specifier; ta_bytes target; ta_bytes star; bool patterned; } ta_subpath_match;
+
+static bool ta_subpath_entry(ta_bytes text, size_t imports, ta_subpath_match *match)
+{
+    ta_bytes specifier = match->specifier, best = {0};
+    size_t cursor = imports, best_value = 0;
+    ta_json_member member;
+    while (ta_json_next_member(text, &cursor, &member)) {
+        if (ta_equal(member.key, specifier)) return ta_subpath_target(text, member.value, &match->target);
+        size_t star = 0;
+        while (star < member.key.length && member.key.data[star] != '*') ++star;
+        if (star == member.key.length) continue;
+        ta_bytes prefix = {member.key.data, star}, suffix = {member.key.data + star + 1, member.key.length - star - 1};
+        if (specifier.length < prefix.length + suffix.length || !ta_equal((ta_bytes){specifier.data, prefix.length}, prefix) ||
+            !ta_equal((ta_bytes){specifier.data + specifier.length - suffix.length, suffix.length}, suffix)) continue;
+        size_t best_star = 0;
+        while (best_star < best.length && best.data[best_star] != '*') ++best_star;
+        if (best.length && (star < best_star || (star == best_star && member.key.length <= best.length))) continue;
+        best = member.key;
+        best_value = member.value;
+        match->star = (ta_bytes){specifier.data + prefix.length, specifier.length - prefix.length - suffix.length};
+    }
+    if (!best.length) return false;
+    match->patterned = true;
+    return ta_subpath_target(text, best_value, &match->target);
+}
+
+/* The source a # specifier names, or UINT32_MAX (a refusal reported) or, for an import(), TA_SOURCE_MISSING. */
+static uint32_t ta_subpath_import(const ta_module_reader *reader, const ta_syntax_node *specifier, bool dynamic)
+{
+    ta_compilation *compilation = reader->compilation;
+    const ta_tinyscript_compile_request *request = compilation->request;
+    ta_bytes quoted = ta_node_text(reader->tree, specifier);
+    ta_subpath_match match = {.specifier = {quoted.data + 1, quoted.length - 2}};
+    ta_place place = ta_reader_place(reader, ta_node_start(specifier));
+    for (size_t i = 0; i < match.specifier.length; ++i)
+        if (match.specifier.data[i] == '\\') return ta_error(&place, "an escaped # specifier is not supported"), UINT32_MAX;
+    ta_bytes caller = compilation->sources[reader->tree->source].name;
+    size_t folder = caller.length;
+    while (folder != 0 && caller.data[folder - 1] != '/') --folder;
+    if (request->resolve == NULL) return ta_error(&place, "a # specifier needs the request's resolver"), UINT32_MAX;
+    /* The nearest package.json: the importer's folder, then each one above it up to the root. */
+    ta_bytes package = {0};
+    for (;;) {
+        uint8_t *name = ta_allocate(&compilation->arena, folder + sizeof "package.json" - 1, 1);
+        if (!name) return ta_error(&place, "module workspace exhausted"), UINT32_MAX;
+        ta_copy(name, caller.data, folder);
+        ta_copy(name + folder, "package.json", sizeof "package.json" - 1);
+        if (request->resolve(request->resolve_context, (ta_bytes){name, folder + sizeof "package.json" - 1}, &package) ==
+            TA_TINYSCRIPT_OK && package.data) break;
+        package = (ta_bytes){0};
+        if (folder == 0) break;
+        --folder;
+        while (folder != 0 && caller.data[folder - 1] != '/') --folder;
+    }
+    if (!package.data) return ta_error(&place, "a # specifier with no package.json at or above its module"), UINT32_MAX;
+    if (ta_json_text(package) != TA_TINYSCRIPT_OK) return ta_error(&place, "the package.json a # specifier reads is not JSON"), UINT32_MAX;
+    size_t cursor = 0, imports = SIZE_MAX;
+    ta_json_member member;
+    ta_json_space(package, &cursor);
+    if (ta_json_is(package, cursor, '{'))
+        while (ta_json_next_member(package, &cursor, &member))
+            if (ta_equal(member.key, ta_text("imports")) && ta_json_is(package, member.value, '{')) imports = member.value;
+    if (imports == SIZE_MAX || !ta_subpath_entry(package, imports, &match)) {
+        if (dynamic) return TA_SOURCE_MISSING;
+        return ta_error(&place, "the package's imports field maps no target for this # specifier"), UINT32_MAX;
+    }
+    /* A target in the package: ./ and a path that stays in it (a bare package name is not resolved). */
+    ta_bytes target = match.target;
+    if (target.length < 3 || target.data[0] != '.' || target.data[1] != '/')
+        return ta_error(&place, "a # specifier whose target is not ./ in its package is not supported"), UINT32_MAX;
+    size_t star = target.length;
+    if (match.patterned) for (star = 0; star < target.length && target.data[star] != '*'; ++star) {}
+    size_t length = target.length - 2 + (star < target.length ? match.star.length - 1 : 0);
+    uint8_t *relative = ta_allocate(&compilation->arena, length + 1, 1);
+    if (!relative) return ta_error(&place, "module workspace exhausted"), UINT32_MAX;
+    size_t written = 0;
+    for (size_t i = 2; i < target.length; ++i) {
+        if (i == star) { ta_copy(relative + written, match.star.data, match.star.length); written += match.star.length; }
+        else relative[written++] = target.data[i];
+    }
+    ta_bytes path = {relative, written};
+    ta_bytes base = {caller.data, folder};
+    for (uint32_t index = 0; index < compilation->source_count; ++index) {
+        ta_bytes name = compilation->sources[index].name;
+        if (name.length == base.length + path.length && ta_equal((ta_bytes){name.data, base.length}, base) &&
+            ta_equal((ta_bytes){name.data + base.length, path.length}, path)) return index;
+    }
+    /* ta_relative_path refuses a target that leaves the package (a .. part). */
+    if (!ta_relative_path(path)) return ta_error(&place, "a # specifier's target leaves its package"), UINT32_MAX;
+    return ta_resolve_source(reader, (ta_source_path){base, path, ta_node_start(specifier), dynamic});
+}
+
 /* Whether a source's name ends in .json. */
 static bool ta_json_name(ta_bytes name)
 {
@@ -524,7 +715,7 @@ static bool ta_named_import(const ta_module_reader *reader, const ta_syntax_node
  * module it shares may be left half evaluated. */
 static const char ta_import_helper_name[] = "tinyscript:import.ts";
 static const char ta_import_helper_text[] =
-    "export function dynamicImport(evaluate: any, refuse: any, options: any, expected: any): any {\n"
+    "export function dynamicImport(evaluate: any, refuse: any, options: any, expected: any, missing: any): any {\n"
     "  if (options !== undefined) {\n"
     "    let type: any = undefined;\n"
     "    try {\n"
@@ -554,6 +745,7 @@ static const char ta_import_helper_text[] =
     "    try {\n"
     "      return evaluate();\n"
     "    } catch (error) {\n"
+    "      if (missing) throw error;\n"
     "      evaluate.failed = true;\n"
     "      evaluate.error = error;\n"
     "      dynamicImport.failed = true;\n"
@@ -646,9 +838,19 @@ bool ta_read_dynamic_import(const ta_module_reader *reader, const ta_syntax_node
         place.offset = ta_node_start(&specifier);
         return ta_error(&place, "import() of a specifier other than a string literal is not supported");
     }
-    uint32_t source = ta_import_source(reader, &specifier);
+    uint32_t source = ta_import_source(reader, &specifier, true);
     place.offset = ta_node_start(&specifier);
     if (source == UINT32_MAX) return ta_error(&place, "import() must name a supplied relative JS or TS file");
+    if (source == TA_SOURCE_MISSING) {
+        /* A module the request does not have: the import() rejects when it runs (ta_tree_evaluator). */
+        ta_dynamic_import *missing = ta_allocate(program->scratch, sizeof *missing, _Alignof(ta_dynamic_import));
+        if (!missing) return ta_error(&place, "imports exceed compilation workspace");
+        if (!ta_import_helper(reader)) return false;
+        *missing = (ta_dynamic_import){program->dynamic_imports, reader->tree->source, ta_node_start(node), UINT32_MAX, false};
+        program->dynamic_imports = missing;
+        program->evaluate_modules = true;
+        return true;
+    }
     /* The type the options name, when they are an object literal whose with is one with a string
      * type: the module the compilation reads; the helper checks the options at run time and refuses
      * a type that differs. */
@@ -725,7 +927,7 @@ bool ta_imports(const ta_module_reader *reader, const ta_syntax_node *statement)
         program->import_count = start;
         return true;
     }
-    uint32_t source = ta_import_source(reader, &specifier);
+    uint32_t source = ta_import_source(reader, &specifier, false);
     place.offset = ta_node_start(&specifier);
     if (source == UINT32_MAX) return ta_error(&place, "import must name a supplied relative JS or TS file");
     source = ta_requested_module(reader, source, &request);
@@ -847,7 +1049,7 @@ bool ta_exports(const ta_module_reader *reader, const ta_syntax_node *statement,
     if (from) {
         if (!ta_node_field(&specifier, TA_GRAMMAR_FIELD_source)) return ta_error(&place, "expected a module specifier");
         if (!type_only) {
-            source = ta_import_source(reader, &specifier);
+            source = ta_import_source(reader, &specifier, false);
             place.offset = ta_node_start(&specifier);
             if (source == UINT32_MAX) return ta_error(&place, "export must name a supplied relative JS or TS file");
         }
@@ -1039,8 +1241,11 @@ static bool ta_module_declarator(const ta_module_reader *reader, const ta_syntax
     ta_module_binding kind = {.writable = writable, .exported = flags.exported, .hoisted = hoisted};
     ta_syntax_node target = *declarator, name = *declarator;
     ta_place place = ta_reader_place(reader, ta_node_start(declarator));
-    if (!ta_node_field(&target, TA_GRAMMAR_FIELD_name) || !ta_node_first(&target))
-        return ta_error(&place, "unexpected token in supported syntax");
+    if (!ta_node_field(&target, TA_GRAMMAR_FIELD_name)) return ta_error(&place, "unexpected token in supported syntax");
+    /* A using declarator's name is the identifier itself, no binding target: its value is never a
+     * constant, since the step that evaluates it adds the resource the module's end disposes of. */
+    bool using = ta_node_symbol(&target) == TA_GRAMMAR_identifier;
+    if (!using && !ta_node_first(&target)) return ta_error(&place, "unexpected token in supported syntax");
     if (ta_node_symbol(&target) != TA_GRAMMAR_identifier) return ta_module_pattern(reader, declarator, &kind);
     name = target;
     ta_bytes text;
@@ -1058,7 +1263,7 @@ static bool ta_module_declarator(const ta_module_reader *reader, const ta_syntax
         b->begin = ta_node_start(&value);
         b->end = ta_node_end(&value);
         ta_module_constant_result constant = {b, TA_DYNAMIC};
-        if (!ta_module_constant(reader, &value, &constant)) return false;
+        if (!using && !ta_module_constant(reader, &value, &constant)) return false;
         value_kind = constant.kind;
         if (value_kind == TA_DYNAMIC) p->evaluate_modules = true;
     } else if (!writable) return ta_error(&place, "const requires a module initializer");
@@ -1273,11 +1478,13 @@ bool ta_statically_reached(const ta_program *program, uint32_t entry, uint32_t s
 }
 
 /* A link error (16.2.1.6.3): a SyntaxError of the program in a module the start links; in a module
- * only an import() reaches, the rejection of that import(), which is not built: refused. */
-static bool ta_link_error(const ta_program *program, const ta_place *at, const char *message)
+ * only an import() reaches, kept on its plan (link_error): the import()s whose graph holds it reject
+ * with it, and its own code is left out (ta_tree_evaluator, ta_tree_function). */
+static bool ta_link_error(ta_program *program, const ta_place *at, const char *message)
 {
     if (ta_statically_reached(program, at->compilation->request->entry_source, at->source_index)) return ta_early_error(at, message);
-    return ta_error(at, "an import()ed module that does not link rejects its import(), which is not supported");
+    if (!program->plans[at->source_index].link_error) program->plans[at->source_index].link_error = message;
+    return true;
 }
 
 bool ta_link_exports(ta_place *reader, ta_program *program)
@@ -1289,22 +1496,22 @@ bool ta_link_exports(ta_place *reader, ta_program *program)
         if (e->target == UINT32_MAX) continue;
         /* An indirect export must resolve, as an import of it would. */
         ta_resolution resolved = ta_resolve_export(program, e->source, e->name);
-        if (resolved.kind == TA_RESOLVED_AMBIGUOUS) return ta_link_error(program, &at, "export names an ambiguous export");
-        if (resolved.kind == TA_RESOLVED_NONE) return ta_link_error(program, &at, "export does not name an exported binding");
+        if (resolved.kind == TA_RESOLVED_AMBIGUOUS) { if (!ta_link_error(program, &at, "export names an ambiguous export")) return false; continue; }
+        if (resolved.kind == TA_RESOLVED_NONE) { if (!ta_link_error(program, &at, "export does not name an exported binding")) return false; continue; }
     }
     for (uint32_t index = 0; index < program->import_count; ++index) {
         ta_import *item = &program->imports[index];
         ta_place at = {reader->compilation, program->sources[item->source], item->source, item->offset};
         item->resolved = ta_resolve_export(program, item->target, item->original);
-        if (item->resolved.kind == TA_RESOLVED_AMBIGUOUS) return ta_link_error(program, &at, "import names an ambiguous export");
-        if (item->resolved.kind == TA_RESOLVED_NONE) return ta_link_error(program, &at, "import does not name an exported binding");
+        if (item->resolved.kind == TA_RESOLVED_AMBIGUOUS) { if (!ta_link_error(program, &at, "import names an ambiguous export")) return false; continue; }
+        if (item->resolved.kind == TA_RESOLVED_NONE) { if (!ta_link_error(program, &at, "import does not name an exported binding")) return false; continue; }
     }
     for (ta_export_entry *e = program->exports; e; e = e->next) {
         if (e->type || e->target != UINT32_MAX) continue;
         ta_place at = {reader->compilation, program->sources[e->source], e->source, e->offset};
         ta_export_request next = {UINT32_MAX, {0}};
         ta_resolution local = ta_resolve_local(program, (ta_export_request){e->source, e->local}, &next);
-        if (local.kind == TA_RESOLVED_NONE && next.source == UINT32_MAX) return ta_link_error(program, &at, "export does not name a binding");
+        if (local.kind == TA_RESOLVED_NONE && next.source == UINT32_MAX) { if (!ta_link_error(program, &at, "export does not name a binding")) return false; continue; }
         if (!ta_equal(e->name, e->local)) continue;
         if (local.function != UINT32_MAX) program->functions[local.function].exported = true;
         else if (local.binding) ((ta_module_binding *)local.binding)->exported = true;

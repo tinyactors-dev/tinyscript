@@ -15,7 +15,7 @@
 #include "lower-tree.h"
 
 /* The walk's stacks, as a function's (lower-tree.c). */
-enum { TA_MODULE_FRAMES = 256, TA_MODULE_VALUES = 1024 };
+enum { TA_MODULE_FRAMES = 4096, TA_MODULE_VALUES = 4096 }; /* As TA_TREE_FRAMES (lower-tree.c). */
 
 /* ---- A classic Script's top level (ECMA-262 16.1.7, GlobalDeclarationInstantiation). Its
  * top-level bindings live in the realm: a var or a function is a property of the global object, a
@@ -191,6 +191,17 @@ ta_tree_name ta_tree_global_name(ta_tree_lowering *lowering, const tinyparse_tre
     return (ta_tree_name){TA_TREE_NAME_GLOBAL, TA_DYNAMIC, key, ta_tree_site(lowering, node)};
 }
 
+/* A namespace's function exports are read from their table slots: their addresses are taken. */
+static bool ta_tree_namespace_addresses(ta_program *program, const ta_namespace_plan *plan)
+{
+    for (uint32_t i = 0; i < plan->count; ++i) {
+        ta_resolution resolved = ta_resolve_export(program, plan->target, plan->names[i]);
+        if (resolved.kind == TA_RESOLVED_VALUE && !resolved.binding && !ta_address_definition(program, resolved.function))
+            return false;
+    }
+    return true;
+}
+
 uint32_t ta_tree_namespace_new(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node)
 {
     ta_program *program = lowering->program;
@@ -200,12 +211,7 @@ uint32_t ta_tree_namespace_new(ta_tree_lowering *lowering, const tinyparse_tree_
     const ta_namespace_plan *plan = program->namespaces;
     while (plan && plan->module != source) plan = plan->next;
     if (plan == NULL) return 0;
-    /* Its function exports are read from their table slots: their addresses are taken. */
-    for (uint32_t i = 0; i < plan->count; ++i) {
-        ta_resolution resolved = ta_resolve_export(program, plan->target, plan->names[i]);
-        if (resolved.kind == TA_RESOLVED_VALUE && !resolved.binding && !ta_address_definition(program, resolved.function))
-            return 0;
-    }
+    if (!ta_tree_namespace_addresses(program, plan)) return 0;
     ta_ir *ir = &lowering->ir;
     uint32_t index = ta_ir_i32_const(ir, (ta_ir_i32_const_fields){.i32 = (int32_t)plan->index, .type = TA_BOOLEAN});
     return ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_NAMESPACE_NEW, .type = TA_DYNAMIC,
@@ -281,17 +287,19 @@ uint32_t ta_tree_global_write(ta_tree_lowering *lowering, const ta_tree_global_p
 /* this at the top level: a script's is the global object (ECMA-262 9.1.1.4.11, GetThisBinding of
  * the global environment), a module's undefined (9.1.1.5.4). In a function it is the function's,
  * which is not lowered yet. */
-bool ta_tree_this(ta_tree_lowering *lowering, ta_tree_frame *frame)
+uint32_t ta_tree_this_value(ta_tree_lowering *lowering, uint32_t site)
 {
-    if (lowering->function != TA_RESOLVE_NONE) { /* A function's (lower-tree-class.c). */
-        uint32_t value = ta_tree_class_this(lowering);
-        return value != 0 && ta_tree_push(lowering, value);
-    }
+    if (lowering->function != TA_RESOLVE_NONE) return ta_tree_class_this(lowering); /* A function's (lower-tree-class.c). */
     ta_ir *ir = &lowering->ir;
     if (!ta_tree_script_source(lowering))
-        return ta_tree_push(lowering, ta_ir_i64_const(ir, (ta_ir_i64_const_fields){.i64 = ta_tag_prefix(TA_VOID), .type = TA_DYNAMIC}));
-    return ta_tree_push(lowering, ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_GLOBAL_OBJECT,
-        .type = TA_RECORD, .site = ta_tree_site(lowering, &frame->node)}));
+        return ta_ir_i64_const(ir, (ta_ir_i64_const_fields){.i64 = ta_tag_prefix(TA_VOID), .type = TA_DYNAMIC});
+    return ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_GLOBAL_OBJECT, .type = TA_RECORD, .site = site});
+}
+
+bool ta_tree_this(ta_tree_lowering *lowering, ta_tree_frame *frame)
+{
+    uint32_t value = ta_tree_this_value(lowering, ta_tree_site(lowering, &frame->node));
+    return value != 0 && ta_tree_push(lowering, value);
 }
 
 /* What a top-level node is to the module steps. */
@@ -376,11 +384,7 @@ static bool ta_tree_script_declarations(ta_module_walk *walk, const tinyparse_tr
             }
         }
     /* The function declarations' closures, in the order they are declared (16.1.7 step 17); a
-     * declare entry declares them only, the realm getting their values back. */
-    if (lowering->body->function->declarations_only) {
-        ta_ir_attach(ir, walk->root, list);
-        return !ir->failed;
-    }
+     * declare entry makes them too (tinyscript.h: its functions made), its statements left out. */
     tinyparse_tree_cursor_storage child = *program;
     tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&child;
     if (tinyparse_tree_cursor_goto_first_child(cursor)) do {
@@ -421,11 +425,41 @@ static const char *ta_module_misplaced(const ta_module_walk *walk, const tinypar
     return walk->script ? "import.meta outside a module" : NULL;
 }
 
+/* The first new.target, super or yield of the statement that no function or class around it allows
+ * (ta_module_misplaced), found node by node: functions and classes are not entered, an arrow is, since
+ * it allows none of them. The node goes to *found; NULL for none. */
+static const char *ta_module_misplaced_within(const ta_module_walk *walk, tinyparse_tree_cursor_storage *found)
+{
+    const ta_syntax *syntax = walk->lowering->syntax;
+    tinyparse_tree_cursor_storage storage = *found;
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&storage;
+    uint32_t depth = 0;
+    for (;;) {
+        ta_grammar_symbol symbol = ta_symbol(syntax, cursor);
+        if (symbol == TA_GRAMMAR_meta_property || symbol == TA_GRAMMAR_kw_super || symbol == TA_GRAMMAR_yield_expression) {
+            const char *message = ta_module_misplaced(walk, &storage);
+            if (message) { *found = storage; return message; }
+        }
+        bool closed = symbol == TA_GRAMMAR_function_declaration || symbol == TA_GRAMMAR_function_expression ||
+            symbol == TA_GRAMMAR_method_definition || symbol == TA_GRAMMAR_class_declaration ||
+            symbol == TA_GRAMMAR_class_expression || symbol == TA_GRAMMAR_abstract_class_declaration;
+        if (!closed && tinyparse_tree_cursor_goto_first_child(cursor)) { ++depth; continue; }
+        for (;;) {
+            if (depth == 0) return NULL;
+            if (tinyparse_tree_cursor_goto_next_sibling(cursor)) break;
+            tinyparse_tree_cursor_goto_parent(cursor);
+            --depth;
+        }
+    }
+}
 
 /* Lowers the node and adds the statement it leaves to the steps. */
 static bool ta_module_statement(ta_module_walk *walk, const tinyparse_tree_cursor_storage *node)
 {
     ta_tree_lowering *lowering = walk->lowering;
+    tinyparse_tree_cursor_storage misplaced_at = *node;
+    const char *early = ta_module_misplaced_within(walk, &misplaced_at);
+    if (early) return ta_tree_early_error(lowering, &misplaced_at, early);
     tinyparse_tree_cursor_storage uncovered = *node;
     if (!ta_tree_covered(lowering->syntax, lowering->cases, &uncovered)) {
         const char *misplaced = ta_module_misplaced(walk, &uncovered);
@@ -488,6 +522,8 @@ static bool ta_module_export(ta_module_walk *walk, const tinyparse_tree_cursor_s
 }
 
 /* The top level's IR: a script's declarations first, then each step in order; 0 refuses. */
+static uint32_t ta_module_walk_steps(ta_module_walk *walk_at, const tinyparse_tree_cursor_storage *program);
+
 static uint32_t ta_module_build(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *program, bool script)
 {
     ta_ir *ir = &lowering->ir;
@@ -495,6 +531,38 @@ static uint32_t ta_module_build(ta_tree_lowering *lowering, const tinyparse_tree
     ir->result = TA_VOID;
     if (script && !ta_tree_script_declarations(&walk, program)) return 0;
     if (script && lowering->body->function->declarations_only) return walk.root;
+    /* A module's using and await using declarations: the steps run in a scope that disposes of their
+     * resources at the end, however the steps end (lower-tree-statement.c); a Script holds none. */
+    bool awaits = false;
+    uint32_t count = ta_tree_using_count_of(lowering, program, &awaits);
+    ta_tree_frame top = {0};
+    uint32_t outer = walk.root;
+    if (count != 0) {
+        if (script) return (void)ta_tree_early_error(lowering, program, "a using declaration at a script's top level"), 0;
+        if (awaits && !(lowering->body->generator != 0 && lowering->body->function->async))
+            return (void)ta_tree_unsupported(lowering, program, "await using outside an async function"), 0;
+        uint32_t height = lowering->value_count;
+        if (!ta_tree_using_open(lowering, &top, count)) return 0;
+        for (uint32_t i = height; i < lowering->value_count; ++i) ta_ir_attach(ir, outer, lowering->values[i]);
+        lowering->value_count = height;
+        lowering->top_using = &top;
+        walk.root = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_VOID});
+    }
+    uint32_t steps = ta_module_walk_steps(&walk, program);
+    lowering->top_using = NULL;
+    if (steps == 0 || count == 0) return steps;
+    uint32_t closed = ta_tree_using_close(lowering, &(ta_tree_using_scope){&top, steps, awaits});
+    if (closed == 0) return 0;
+    ta_ir_attach(ir, outer, closed);
+    return outer;
+}
+
+/* The module's or script's statements, in order, into the walk's root; 0 refuses. */
+static uint32_t ta_module_walk_steps(ta_module_walk *walk_at, const tinyparse_tree_cursor_storage *program)
+{
+    ta_module_walk walk = *walk_at;
+    ta_tree_lowering *lowering = walk.lowering;
+    bool script = walk.script;
     tinyparse_tree_cursor_storage child = *program;
     tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&child;
     if (!tinyparse_tree_cursor_goto_first_child(cursor)) return walk.root;
@@ -606,6 +674,27 @@ bool ta_tree_script(const ta_tree_unit *unit, ta_place *reader, ta_body *body)
 
 /* ---- import()'s bodies (ta_plan_dynamic_imports). */
 
+/* The link error of a module in the graph an evaluator evaluates (the module, and what it imports that
+ * the start leaves), or NULL. */
+static const char *ta_tree_graph_link_error(const ta_program *program, uint32_t module)
+{
+    uint32_t sources = program->source_capacity;
+    bool *seen = ta_allocate(program->scratch, (size_t)sources + 1, _Alignof(bool));
+    uint32_t *work = ta_allocate(program->scratch, ((size_t)sources + 1) * sizeof *work, _Alignof(uint32_t));
+    if (!seen || !work) return NULL;
+    ta_zero(seen, sources);
+    uint32_t pending = 0;
+    work[pending++] = module;
+    seen[module] = true;
+    while (pending) {
+        const ta_module_plan *plan = &program->plans[work[--pending]];
+        if (plan->link_error) return plan->link_error;
+        for (const ta_dependency *d = plan->dependency; d; d = d->next)
+            if (!seen[d->source] && program->plans[d->source].evaluated) { seen[d->source] = true; work[pending++] = d->source; }
+    }
+    return NULL;
+}
+
 /* An evaluator: unless its flag says the module is evaluated, it marks it so (before its
  * dependencies, which closes a cycle as InnerModuleEvaluation does), runs the evaluators of the
  * dependencies the start leaves, then the module's steps. Then it returns the namespace object when
@@ -614,6 +703,11 @@ bool ta_tree_evaluator(const ta_tree_unit *unit, ta_place *reader, ta_body *body
 {
     const ta_function *source = body->generic_source ? body->generic_source : body->function;
     ta_writer *writer = &body->writer;
+    if (source->evaluator == TA_EVALUATOR_MISSING) {
+        if (!ta_throw_error((ta_emitter){reader, body}, TA_ERROR_TYPEERROR, ta_text("import() names a module that does not exist"))) return false;
+        ta_write_byte(writer, TA_OP_END);
+        return !writer->failed;
+    }
     if (source->evaluator == TA_EVALUATOR_REFUSAL) {
         ta_write_byte(writer, TA_OP_UNREACHABLE);
         ta_write_byte(writer, TA_OP_END);
@@ -622,6 +716,16 @@ bool ta_tree_evaluator(const ta_tree_unit *unit, ta_place *reader, ta_body *body
     ta_program *program = body->program;
     uint32_t module = source->source;
     const ta_module_plan *plan = &program->plans[module];
+    const char *failure = ta_tree_graph_link_error(program, module);
+    if (failure) {
+        /* Its graph does not link: the import() rejects before anything is evaluated. A namespace
+         * module's descriptor still names its function exports' slots. */
+        for (const ta_namespace_plan *named = program->namespaces; named; named = named->next)
+            if (named->module == module && !ta_tree_namespace_addresses(program, named)) return false;
+        if (!ta_throw_error((ta_emitter){reader, body}, TA_ERROR_SYNTAXERROR, ta_text(failure))) return false;
+        ta_write_byte(writer, TA_OP_END);
+        return !writer->failed;
+    }
     if (plan->evaluated) {
         ta_index_instruction(writer, TA_OP_GLOBAL_GET, plan->evaluated - 1);
         ta_write_byte(writer, TA_OP_I32_EQZ);
@@ -669,7 +773,8 @@ static const ta_dynamic_import *ta_tree_dynamic_import(const ta_tree_lowering *l
     uint32_t start = tinyparse_tree_cursor_start_byte((const tinyparse_tree_cursor *)node);
     const ta_dynamic_import *entry = program->dynamic_imports;
     while (entry && (entry->source != source || entry->offset != start)) entry = entry->next;
-    return entry && program->import_helper && program->plans[entry->namespace].evaluator && program->import_refusal ? entry : NULL;
+    if (!entry || !program->import_helper || !program->import_refusal) return NULL;
+    return entry->namespace == UINT32_MAX ? (program->import_missing ? entry : NULL) : program->plans[entry->namespace].evaluator ? entry : NULL;
 }
 
 /* import(specifier, options): its arguments evaluated in order, as ImportCall's are. */
@@ -697,14 +802,18 @@ static bool ta_tree_import_call(ta_tree_lowering *lowering, ta_tree_frame *frame
     uint32_t options = values.count == 2 ? values.nodes[1] :
         ta_ir_i64_const(ir, (ta_ir_i64_const_fields){.i64 = ta_tag_prefix(TA_VOID), .type = TA_DYNAMIC});
     if (ir->nodes[options].type != TA_DYNAMIC) options = ta_ir_box(ir, options, site);
-    uint32_t arguments[4] = {
-        ta_tree_definition_value(lowering, program->plans[entry->namespace].evaluator - 1, site),
+    /* A module the program lacks, or a graph that does not link: its rejection evaluated nothing. */
+    bool missing = entry->namespace == UINT32_MAX || ta_tree_graph_link_error(program, entry->namespace) != NULL;
+    uint32_t evaluator = entry->namespace == UINT32_MAX ? program->import_missing : program->plans[entry->namespace].evaluator;
+    uint32_t arguments[5] = {
+        ta_tree_definition_value(lowering, evaluator - 1, site),
         ta_tree_definition_value(lowering, program->import_refusal - 1, site),
         options,
-        ta_ir_box(ir, ta_ir_f64_const(ir, (ta_ir_f64_const_fields){.f64 = entry->json ? 1 : 0}), site)};
+        ta_ir_box(ir, ta_ir_f64_const(ir, (ta_ir_f64_const_fields){.f64 = entry->json ? 1 : 0}), site),
+        ta_ir_box(ir, ta_ir_i32_const(ir, (ta_ir_i32_const_fields){.i32 = missing, .type = TA_BOOLEAN}), site)};
     if (!arguments[0] || !arguments[1]) return false;
     return ta_tree_push(lowering, ta_ir_call_definition(ir, (ta_ir_call_definition_fields){.definition = helper,
-        .type = program->functions[helper].result_type, .site = site, .arguments = {arguments, 4}}));
+        .type = program->functions[helper].result_type, .site = site, .arguments = {arguments, 5}}));
 }
 
 static const ta_tree_case ta_tree_module_rows[] = {

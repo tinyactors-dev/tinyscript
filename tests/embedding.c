@@ -748,10 +748,10 @@ static int native_extensible(regions memory)
 static int unsupported_reason(regions memory)
 {
     static const char source[] =
-        "export function planned() { return Uint16Array.of(1); } "
+        "export function planned() { return Atomics.load(null, 0); } "
         "export function bare() { return Function('return 1')(); }";
     static const char *const names[] = {"planned", "bare"};
-    static const char *const reasons[] = {"Uint16Array", ""};
+    static const char *const reasons[] = {"Atomics", ""};
     const ta_tinyscript_module *module = prepare_source(memory,
         (ta_tinyscript_source){ta_text("unsupported.js"), {(const uint8_t *)source, sizeof source - 1}});
     if (!module) return 0;
@@ -2395,7 +2395,26 @@ static int generator_cleanup(regions memory)
         {0, 0, TA_TINYSCRIPT_SUSPENDED, 1}, {0, 1, TA_TINYSCRIPT_SUSPENDED, 2},
         {TA_TINYSCRIPT_RETURN, 79, TA_TINYSCRIPT_SUSPENDED, 4}, {0, 0, TA_TINYSCRIPT_DONE, 79},
     };
+    static const generator_step delegated[] = {
+        {0, 0, TA_TINYSCRIPT_SUSPENDED, 1}, {0, 4, TA_TINYSCRIPT_SUSPENDED, 8},
+        {0, 0, TA_TINYSCRIPT_SUSPENDED, 99}, {0, 0, TA_TINYSCRIPT_DONE, 105},
+    };
+    static const generator_step delegated_return[] = {
+        /* The inner finally's yield takes the host's next as a normal resume: the yield* ends with
+         * the inner's return value, 40, and the body goes on (15.5.5, 7.c.viii's received is normal). */
+        {0, 0, TA_TINYSCRIPT_SUSPENDED, 1}, {TA_TINYSCRIPT_RETURN, 40, TA_TINYSCRIPT_SUSPENDED, 99},
+        {0, 0, TA_TINYSCRIPT_DONE, 140},
+    };
+    static const generator_step delegated_throw[] = {
+        {0, 0, TA_TINYSCRIPT_SUSPENDED, 1}, {TA_TINYSCRIPT_THROW, 7, TA_TINYSCRIPT_SUSPENDED, 99},
+        {0, 0, TA_TINYSCRIPT_THROWN, 7},
+    };
+    static const generator_step delegated_array[] = {
+        {0, 0, TA_TINYSCRIPT_SUSPENDED, 3}, {0, 0, TA_TINYSCRIPT_SUSPENDED, 4}, {0, 0, TA_TINYSCRIPT_DONE, 7},
+    };
     static const generator_case cases[] = {
+        {"delegate", delegated, 4}, {"delegate", delegated_return, 3}, {"delegate", delegated_throw, 3},
+        {"delegateArray", delegated_array, 3},
         {"choose", ternary, 4}, {"choose", cancel_choice, 4},
         {"nested", nested, 4}, {"nested", replaced, 4}, {"override", override, 2},
         {"clock", clock, 4}, {"loops", loops, 7}, {"replaceReturn", replaced_return, 1},

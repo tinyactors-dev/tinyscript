@@ -1,6 +1,6 @@
-# tinyscript 0.1.0-dev.20261205.961.gefb607c
+# tinyscript 0.1.0-dev.20261205.1048.g30fbd94
 
-A development build of tinyscript/ at efb607c27b9fd0191f5f2afa343e79321a0943a3 in
+A development build of tinyscript/ at 30fbd940752ccfaa5c5734c7ef2a1d391896171f in
 tinyactors-dev/tinyactors: not a release, and no section of CHANGELOG.md.
 The compiler is being rebuilt: programs outside what it lowers
 today are refused with "not lowered yet".

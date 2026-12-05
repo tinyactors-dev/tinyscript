@@ -8,7 +8,6 @@
 static const uint32_t TA_OWNER_MODULE = UINT32_MAX - 1;
 static const uint32_t TA_OWNER_CLOSURE = UINT32_C(0x80000000);
 /* The deepest nesting of functions and classes the inventory follows. */
-enum { TA_SCAN_DEPTH = 256 };
 
 /* What a source's read needs: the compilation, the program, the source, the owners its top-level code
  * has (a module's steps, or a script's entries: one, or two with its declare entry), and the byte an
@@ -68,9 +67,10 @@ static bool ta_module_function(const ta_module_reader *reader, const ta_syntax_n
     if (!ta_signature(&(ta_signature_request){reader->compilation, reader->tree, node}, function)) return false;
     function->text_end = ta_node_end(node);
     uint32_t source = reader->tree->source;
-    if (ta_equal(function->name, ta_text("console")) || ta_own_binding(program, source, function->name) ||
-        ta_find_function(program, source, function->name) != UINT32_MAX)
-        return ta_error(&place, "duplicate function");
+    if (ta_equal(function->name, ta_text("console"))) return ta_error(&place, "a module function named console is not supported");
+    /* A module's function declarations are lexical (16.2.1.1): one name declared twice is an early error. */
+    if (ta_own_binding(program, source, function->name) || ta_find_function(program, source, function->name) != UINT32_MAX)
+        return ta_early_error(&place, "duplicate declaration");
     if (kind.default_export && !ta_add_export(reader, (ta_export_entry){.target = UINT32_MAX,
             .name = ta_text("default"), .local = function->name})) return false;
     ++program->function_count;
@@ -97,6 +97,34 @@ static bool ta_module_class(const ta_module_reader *reader, const ta_syntax_node
     if (!ta_add_module_step(reader, (ta_module_step){.binding = binding, .begin = binding->begin, .end = binding->end})) return false;
     return !kind.default_export || ta_add_export(reader, (ta_export_entry){.target = UINT32_MAX,
         .name = ta_text("default"), .local = binding->name});
+}
+
+/* A TypeScript enum at the top level: a var-like binding its declarations share, set when the first
+ * runs (lower-tree-enum.c); each declaration is a step. A const enum binds nothing and is no step. */
+static bool ta_module_enum(const ta_module_reader *reader, const ta_syntax_node *node, ta_module_export kind)
+{
+    ta_program *program = reader->program;
+    uint32_t source = reader->tree->source;
+    ta_syntax_node name = *node, first = *node;
+    ta_place place = ta_tree_place(reader->compilation, reader->tree, ta_node_start(node));
+    /* An exported const enum is a type to its importers, whose member reads fold (lower-tree-enum.c). */
+    if (ta_node_first(&first) && ta_node_symbol(&first) == TA_GRAMMAR_kw_const) return !kind.exported || ta_exported_type(reader, node);
+    if (!ta_node_field(&name, TA_GRAMMAR_FIELD_name)) return ta_error(&place, "expected identifier");
+    ta_bytes text = ta_node_text(reader->tree, &name);
+    ta_module_binding *binding = (ta_module_binding *)ta_own_binding(program, source, text);
+    if (binding == NULL) {
+        if (ta_find_function(program, source, text) != UINT32_MAX) {
+            place.offset = ta_node_start(&name);
+            return ta_early_error(&place, "duplicate module enum");
+        }
+        binding = ta_allocate(program->scratch, sizeof *binding, _Alignof(ta_module_binding));
+        if (!binding) return ta_error(&place, "enum binding exceeds workspace");
+        *binding = (ta_module_binding){.name = text, .writable = true, .hoisted = true, .exported = kind.exported, .source = source,
+            .index = program->binding_count++, .type = TA_DYNAMIC, .begin = ta_node_start(node), .end = ta_node_end(node)};
+        ta_append_binding(program, binding);
+    } else if (kind.exported) binding->exported = true;
+    program->evaluate_modules = true;
+    return ta_add_module_step(reader, (ta_module_step){.binding = binding, .begin = ta_node_start(node), .end = ta_node_end(node)});
 }
 
 /* export default's expression: the binding "default", whose value it is (ECMA-262 16.2.3.7). */
@@ -168,12 +196,10 @@ static bool ta_module_variables(const ta_module_reader *reader, const ta_syntax_
     bool hoisted = ta_node_symbol(node) == TA_GRAMMAR_variable_declaration;
     ta_syntax_node first = *node;
     bool leading = ta_node_first(&first);
-    /* using and await using: their disposal at the end of the module is not built. */
-    if (leading && (ta_node_symbol(&first) == TA_GRAMMAR_kw_using || ta_node_symbol(&first) == TA_GRAMMAR_kw_await)) {
-        ta_place place = ta_tree_place(reader->compilation, reader->tree, ta_node_start(node));
-        return ta_error(&place, "using and await using declarations are not supported");
-    }
-    bool constant = leading && ta_node_symbol(&first) == TA_GRAMMAR_kw_const;
+    /* using and await using bind constants; the module steps dispose of their resources at the end
+     * (lower-tree-module.c). */
+    bool constant = leading && (ta_node_symbol(&first) == TA_GRAMMAR_kw_const || ta_node_symbol(&first) == TA_GRAMMAR_kw_using ||
+                                ta_node_symbol(&first) == TA_GRAMMAR_kw_await);
     return ta_module_declaration(reader, node, (ta_declaration_flags){!constant, exported, hoisted});
 }
 
@@ -195,6 +221,7 @@ static bool ta_export_statement(const ta_module_reader *reader, const ta_syntax_
         ta_module_export kind = {!default_export, default_export};
         if (symbol == TA_GRAMMAR_function_declaration) return ta_module_function(reader, &child, kind);
         if (ta_class_declaration(symbol)) return ta_module_class(reader, &child, kind);
+        if (symbol == TA_GRAMMAR_enum_declaration && !default_export) return ta_module_enum(reader, &child, kind);
         if (default_export) return ta_default_value(reader, &child, scan);
         if (ta_variable_statement(symbol)) return ta_module_variables(reader, &child, true);
         break;
@@ -216,6 +243,7 @@ static bool ta_module_statements(const ta_source_tree *tree, ta_source_scan *sca
         if (symbol == TA_GRAMMAR_import_statement) good = ta_imports(&reader, &statement);
         else if (symbol == TA_GRAMMAR_export_statement) good = ta_export_statement(&reader, &statement, scan);
         else if (ta_class_declaration(symbol)) good = ta_module_class(&reader, &statement, (ta_module_export){0});
+        else if (symbol == TA_GRAMMAR_enum_declaration) good = ta_module_enum(&reader, &statement, (ta_module_export){0});
         else if (ta_variable_statement(symbol)) good = ta_module_variables(&reader, &statement, false);
         else if (symbol == TA_GRAMMAR_function_declaration) good = ta_module_function(&reader, &statement, (ta_module_export){0});
         else {
@@ -439,10 +467,12 @@ typedef struct {
     const ta_resolved_source *resolved;
     uint32_t owner; /* The top-level code's. */
     uint32_t *closure_of; /* Per resolve function: one plus the closure a class made for it, 0 for none. */
-    ta_scope_entry scopes[TA_SCAN_DEPTH];
-    uint32_t depth;
-    ta_class_entry classes[TA_SCAN_DEPTH];
-    uint32_t class_depth;
+    /* The functions and classes the walk is inside, innermost last: grown in the arena as deep as
+     * the source nests (ta_walk_room), so a shallow source costs a few entries. */
+    ta_scope_entry *scopes;
+    uint32_t depth, scope_capacity;
+    ta_class_entry *classes;
+    uint32_t class_depth, class_capacity;
     bool first; /* The source's first walk: its facts as well as its closures. */
 } ta_closure_walk;
 
@@ -450,6 +480,29 @@ static ta_place ta_walk_place(const ta_closure_walk *walk, uint32_t offset)
 {
     return ta_tree_place(walk->scan->compilation, walk->tree, offset);
 }
+
+/* Room for one more entry on the walk's function stack (or, with classes, its class stack), doubled in
+ * the arena when full; false, with a LIMIT at place, when the workspace has no room. */
+typedef struct { ta_closure_walk *walk; const ta_place *place; bool classes; } ta_walk_room_request;
+
+static bool ta_walk_room(ta_walk_room_request request)
+{
+    ta_closure_walk *walk = request.walk;
+    uint32_t depth = request.classes ? walk->class_depth : walk->depth;
+    uint32_t *capacity = request.classes ? &walk->class_capacity : &walk->scope_capacity;
+    if (depth < *capacity) return true;
+    size_t entry = request.classes ? sizeof(ta_class_entry) : sizeof(ta_scope_entry);
+    uint32_t grown = *capacity ? *capacity * 2 : 16;
+    void *old = request.classes ? (void *)walk->classes : (void *)walk->scopes;
+    void *table = grown > *capacity ? ta_grow_table(walk->scan->program->scratch, (ta_bytes){old, depth * entry}, grown * entry) : NULL;
+    if (table == NULL) return ta_limit(request.place, request.classes ? "classes nest deeper than the compilation workspace allows" :
+        "functions nest deeper than the compilation workspace allows");
+    if (request.classes) walk->classes = table;
+    else walk->scopes = table;
+    *capacity = grown;
+    return true;
+}
+
 
 /* The innermost function whose own code holds offset: a method's key is its parent's. */
 static uint32_t ta_innermost(const ta_closure_walk *walk, uint32_t offset)
@@ -693,7 +746,7 @@ static bool ta_open_class(ta_closure_walk *walk, const ta_syntax_node *node)
 {
     ta_program *program = walk->scan->program;
     ta_place place = ta_walk_place(walk, ta_node_start(node));
-    if (walk->class_depth == TA_SCAN_DEPTH) return ta_error(&place, "classes nest too deeply");
+    if (!ta_walk_room((ta_walk_room_request){walk, &place, true})) return false;
     ta_class_plan *plan = ta_allocate(program->scratch, sizeof *plan, _Alignof(ta_class_plan));
     if (!plan) return ta_error(&place, "class exceeds workspace");
     *plan = (ta_class_plan){.next = program->classes, .source = walk->tree->source, .start = ta_node_start(node)};
@@ -784,7 +837,7 @@ static bool ta_enter_function(ta_closure_walk *walk, const ta_syntax_node *node,
     ta_program *program = scan->program;
     const ta_resolved_function found = walk->resolved->functions[function];
     ta_place place = ta_walk_place(walk, found.start);
-    if (walk->depth == TA_SCAN_DEPTH) return ta_error(&place, "functions nest too deeply");
+    if (!ta_walk_room((ta_walk_room_request){walk, &place, false})) return false;
     ta_scope_entry entry = {.function = function, .end = found.end,
         .parameters = found.form == TA_FORM_METHOD ? found.parameters : 0};
     if (walk->closure_of[function]) {
@@ -794,7 +847,7 @@ static bool ta_enter_function(ta_closure_walk *walk, const ta_syntax_node *node,
         /* A field's value that is itself a function is one node: its initializer, entered above, makes
          * the function's closure. */
         if (found.form == TA_FORM_NONE) return true;
-        if (walk->depth == TA_SCAN_DEPTH) return ta_error(&place, "functions nest too deeply");
+        if (!ta_walk_room((ta_walk_room_request){walk, &place, false})) return false;
         entry = (ta_scope_entry){.function = function, .end = found.end};
     }
     if (found.parent == TA_RESOLVE_NONE && found.form == TA_FORM_DECLARATION && walk->owner == TA_OWNER_MODULE) {
@@ -994,7 +1047,14 @@ static bool ta_walk_closures(const ta_source_tree *tree, ta_source_scan *scan, u
         return ta_error(&place, "functions exceed compilation workspace");
     }
     ta_zero(closure_of, (size_t)resolved->function_count * sizeof(uint32_t));
-    *walk = (ta_closure_walk){.scan = scan, .tree = tree, .resolved = resolved, .owner = owner, .closure_of = closure_of, .first = first};
+    /* Field by field: the walk's tables are large, and a compound literal could be built on the stack. */
+    ta_zero(walk, sizeof *walk);
+    walk->scan = scan;
+    walk->tree = tree;
+    walk->resolved = resolved;
+    walk->owner = owner;
+    walk->closure_of = closure_of;
+    walk->first = first;
     ta_syntax_node root = ta_root(tree);
     ta_node_walk nodes;
     uint32_t next_function = 0;
@@ -1116,12 +1176,43 @@ static bool ta_link_promise(ta_compilation *compilation, ta_program *program, ta
 
 /* The modules from the base's index on (index is a position in program->modules): each read, then
  * the namespace modules' texts written, once every other module is read, and those read. */
+/* A module read, or, when it has an early error, the error kept on its plan (early) and the reading
+ * gone on: once every module is read, it is the program's SyntaxError if the start links the module,
+ * else the rejection of the import()s that reach it (ta_settle_early_errors). */
+static bool ta_inventory_kept(const ta_module_inventory *module)
+{
+    if (ta_inventory_module(module)) return true;
+    ta_compilation *compilation = module->compilation;
+    if (compilation->status != TA_TINYSCRIPT_INVALID || !module->program->dynamic_imports) return false;
+    ta_module_plan *plan = &module->program->plans[module->index];
+    plan->early = *compilation->diagnostic;
+    plan->has_early = true;
+    compilation->status = TA_TINYSCRIPT_OK;
+    *compilation->diagnostic = (ta_tinyscript_diagnostic){0};
+    return true;
+}
+
+static bool ta_settle_early_errors(ta_compilation *compilation, ta_program *program)
+{
+    for (uint32_t offset = 0; offset < program->module_count; ++offset) {
+        uint32_t index = program->modules[offset];
+        ta_module_plan *plan = &program->plans[index];
+        if (!plan->has_early) continue;
+        if (ta_statically_reached(program, compilation->request->entry_source, index)) {
+            ta_fail(compilation, TA_TINYSCRIPT_INVALID, plan->early);
+            return false;
+        }
+        if (!plan->link_error) plan->link_error = plan->early.message;
+    }
+    return true;
+}
+
 static bool ta_inventory_modules(const ta_module_inventory *base)
 {
     ta_program *program = base->program;
     for (uint32_t offset = base->index; offset < program->module_count; ++offset) {
         uint32_t index = program->modules[offset];
-        if (!program->namespace_target[index] && !ta_inventory_module(&(ta_module_inventory){base->compilation, program, base->scanner, index}))
+        if (!program->namespace_target[index] && !ta_inventory_kept(&(ta_module_inventory){base->compilation, program, base->scanner, index}))
             return false;
     }
     for (uint32_t offset = base->index; offset < program->module_count; ++offset) {
@@ -1130,7 +1221,7 @@ static bool ta_inventory_modules(const ta_module_inventory *base)
     }
     for (uint32_t offset = base->index; offset < program->module_count; ++offset) {
         uint32_t index = program->modules[offset];
-        if (program->namespace_target[index] && !ta_inventory_module(&(ta_module_inventory){base->compilation, program, base->scanner, index}))
+        if (program->namespace_target[index] && !ta_inventory_kept(&(ta_module_inventory){base->compilation, program, base->scanner, index}))
             return false;
     }
     return true;
@@ -1163,6 +1254,7 @@ static bool ta_plan_dynamic_imports(ta_compilation *compilation, ta_program *pro
     /* What each import() reaches beyond it gets an evaluator, and a flag; a namespace module always
      * gets one, since it is what the import() calls. */
     for (const ta_dynamic_import *entry = program->dynamic_imports; entry; entry = entry->next) {
+        if (entry->namespace == UINT32_MAX) continue;
         pending = 0;
         work[pending++] = entry->namespace;
         while (pending) {
@@ -1187,6 +1279,10 @@ static bool ta_plan_dynamic_imports(ta_compilation *compilation, ta_program *pro
     program->functions[program->function_count++] = (ta_function){.source = helper, .name = ta_text("refuse"),
         .result_type = TA_VOID, .evaluator = TA_EVALUATOR_REFUSAL, .callable_kind = TA_JS_CALLABLE};
     program->import_refusal = program->function_count;
+    if (!ta_reserve_functions(program, program->function_count + 1)) return ta_error(&place, "functions exceed compilation workspace");
+    program->functions[program->function_count++] = (ta_function){.source = helper, .name = ta_text("import"),
+        .result_type = TA_DYNAMIC, .evaluator = TA_EVALUATOR_MISSING, .callable_kind = TA_JS_CALLABLE};
+    program->import_missing = program->function_count;
     return true;
 }
 
@@ -1227,6 +1323,7 @@ bool ta_inventory(ta_compilation *compilation, ta_program *program, ta_tinyscrip
     }
     /* The modules a script's import() names, read after the scripts. */
     if (!ta_inventory_modules(&(ta_module_inventory){compilation, program, scanner, scripts_from})) return false;
+    if (!ta_settle_early_errors(compilation, program)) return false;
     ta_place linking = {compilation, program->sources[request->entry_source], request->entry_source, 0};
     if (!ta_link_exports(&linking, program)) return false;
     for (uint32_t index = 0; index < program->import_count; ++index) {

@@ -132,6 +132,21 @@ static uint32_t ta_variable_scope(const ta_resolve_walk *walk, uint32_t scope)
     return scope;
 }
 
+/* Whether the identifier under the cursor names a const enum: its declaration starts with const. */
+static bool ta_const_enum_name(const ta_resolve_walk *walk)
+{
+    const ta_syntax *syntax = walk->request->syntax;
+    tinyparse_tree_cursor_storage storage = walk->storage;
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&storage;
+    if (!tinyparse_tree_cursor_goto_parent(cursor) || !tinyparse_tree_cursor_goto_first_child(cursor)) return false;
+    for (;;) {
+        ta_grammar_symbol symbol = ta_symbol(syntax, cursor);
+        if (symbol != TA_GRAMMAR_Space && symbol != TA_GRAMMAR_line_comment && symbol != TA_GRAMMAR_block_comment)
+            return symbol == TA_GRAMMAR_kw_const;
+        if (!tinyparse_tree_cursor_goto_next_sibling(cursor)) return false;
+    }
+}
+
 /* What the identifier under the cursor declares: 1 + a ta_binding_kind, or TA_CONTEXT_NONE for a
  * reference. Its scope goes to *scope. Both walks ask, so they agree on which identifiers refer. */
 static uint8_t ta_declares(ta_resolve_walk *walk, const ta_node_view *view, uint32_t *scope)
@@ -161,6 +176,13 @@ static uint8_t ta_declares(ta_resolve_walk *walk, const ta_node_view *view, uint
         (view->parent == TA_GRAMMAR_function_expression || view->parent == TA_GRAMMAR_class_expression))
         return 1 + TA_BIND_SELF;
     if (view->parent == TA_GRAMMAR_import_clause) return 1 + TA_BIND_IMPORT;
+    /* A TypeScript enum's name, as tsc's emit binds it: a var in a function's body or at the top
+     * level, a let in a block (lower-tree-enum.c); a const enum's binds nothing. */
+    if (view->field == TA_GRAMMAR_FIELD_name && view->parent == TA_GRAMMAR_enum_declaration) {
+        if (ta_const_enum_name(walk)) return TA_CONTEXT_NONE;
+        uint8_t kind = walk->out->scopes[walk->scope].kind;
+        return kind == TA_SCOPE_FUNCTION || kind == TA_SCOPE_MODULE ? 1 + TA_BIND_VAR : 1 + TA_BIND_LET;
+    }
     return TA_CONTEXT_NONE;
 }
 
@@ -766,10 +788,14 @@ static void ta_add_binding(ta_resolve_walk *walk, const ta_node_view *view, ta_d
     uint32_t scope = declared.scope;
     ta_resolved_source *out = walk->out;
     const ta_resolve_frame *frame = &walk->frames[walk->depth];
+    /* Declarations of one enum in one scope merge: the first's binding is the enum's. */
+    bool enumeration = view->parent == TA_GRAMMAR_enum_declaration;
+    for (uint32_t other = out->scopes[scope].first_binding; enumeration && other != TA_RESOLVE_NONE; other = out->bindings[other].next)
+        if (out->bindings[other].enumeration && ta_equal(out->bindings[other].name, ta_node_text(walk, view))) return;
     uint32_t index = out->binding_count++;
     out->bindings[index] = (ta_resolved_binding){.name = ta_node_text(walk, view), .start = view->start,
         .scope = scope, .next = out->scopes[scope].first_binding, .kind = kind, .for_head = frame->for_head,
-        .pattern = view->parent == TA_GRAMMAR_pattern_property || frame->pattern};
+        .pattern = view->parent == TA_GRAMMAR_pattern_property || frame->pattern, .enumeration = enumeration};
     if (!out->bindings[index].pattern) out->bindings[index].shape = ta_binding_shape(walk, view);
     out->scopes[scope].first_binding = index;
 }
@@ -1006,6 +1032,15 @@ static void ta_visit_identifier(ta_resolve_walk *walk, const ta_node_view *view)
     if (view->symbol == TA_GRAMMAR_identifier) declared = ta_declares(walk, view, &scope);
     else if (ta_import_name(walk, view)) { declared = 1 + TA_BIND_IMPORT; scope = walk->scope; }
     if (walk->phase == TA_WALK_DECLARE) {
+        /* Strict code binds neither eval nor arguments (13.1.1): a declaration, a parameter, a function's
+         * or a class's name, an import, by their code points. */
+        ta_bytes text = ta_node_text(walk, view);
+        if (declared != TA_CONTEXT_NONE &&
+            (ta_resolve_same_name(text, ta_text("eval")) || ta_resolve_same_name(text, ta_text("arguments")))) {
+            ta_fail(walk->request->compilation, TA_TINYSCRIPT_INVALID, (ta_tinyscript_diagnostic){
+                "Unexpected eval or arguments in strict mode", walk->request->source, view->start});
+            return;
+        }
         if (declared != TA_CONTEXT_NONE) ta_add_binding(walk, view, (ta_declared){(uint8_t)(declared - 1), scope});
         /* A class declaration's name is bound twice (15.7.14 steps 3 and 5): in the scope around it,
          * and inside the class, immutable, as a class expression's own name. The inner binding
@@ -1014,6 +1049,14 @@ static void ta_visit_identifier(ta_resolve_walk *walk, const ta_node_view *view)
             ta_add_binding(walk, view, (ta_declared){TA_BIND_SELF, walk->scope});
             ++walk->out->bindings[walk->out->binding_count - 1].start;
         }
+        return;
+    }
+    /* A later declaration of an enum refers to the first's binding; a const enum's name to nothing. */
+    if (view->field == TA_GRAMMAR_FIELD_name && view->parent == TA_GRAMMAR_enum_declaration) {
+        if (declared == TA_CONTEXT_NONE) return;
+        uint32_t first = ta_lookup(walk, ta_node_text(walk, view), view->start);
+        if (first != TA_RESOLVE_NONE && out->bindings[first].start != view->start)
+            out->references[out->reference_count++] = (ta_resolved_reference){.start = view->start, .binding = first, .function = walk->function};
         return;
     }
     /* A var a catch clause's parameter shadows (Annex B.3.4, catch (e) { var e = 1; }): the
@@ -1073,10 +1116,14 @@ static bool ta_await_reserved_here(const ta_resolve_walk *walk)
     tinyparse_tree_cursor_storage storage = walk->storage;
     tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&storage;
     bool arrow_body = false;
+    /* A function declaration's own name is bound around it: it is checked from outside the function. */
+    bool declared_name = ta_field(syntax, cursor) == TA_GRAMMAR_FIELD_name;
     for (ta_grammar_symbol from = ta_symbol(syntax, cursor); tinyparse_tree_cursor_goto_parent(cursor);) {
         ta_grammar_symbol symbol = ta_symbol(syntax, cursor);
         arrow_body = arrow_body || (symbol == TA_GRAMMAR_arrow_function && from == TA_GRAMMAR_arrow_body);
         from = symbol;
+        if (declared_name && symbol == TA_GRAMMAR_function_declaration) { declared_name = false; continue; }
+        declared_name = false;
         if (symbol == TA_GRAMMAR_class_static_block) return !arrow_body;
         bool function = symbol == TA_GRAMMAR_function_declaration || symbol == TA_GRAMMAR_function_expression ||
             symbol == TA_GRAMMAR_method_definition || symbol == TA_GRAMMAR_arrow_function;
@@ -1095,20 +1142,117 @@ static bool ta_module_await(ta_resolve_walk *walk, const ta_node_view *view)
     if (walk->phase != TA_WALK_DECLARE) return false;
     if (view->symbol != TA_GRAMMAR_identifier && !(view->symbol == TA_GRAMMAR_identifier_name && ta_import_name(walk, view)))
         return false;
-    if (!ta_equal(ta_node_text(walk, view), ta_text("await"))) return false;
+    /* By its code points: \u0061wait is await too (12.7.1), reserved where await is. */
+    if (!ta_resolve_same_name(ta_node_text(walk, view), ta_text("await"))) return false;
     if (!walk->module && !ta_await_reserved_here(walk)) return false;
     ta_fail(walk->request->compilation, TA_TINYSCRIPT_INVALID,
         (ta_tinyscript_diagnostic){walk->module ? "await is a reserved word in module code" : "await is reserved in async functions and class static blocks", walk->request->source, view->start});
     return true;
 }
 
+/* A rest parameter is the list's last, with no comma after it (15.1, FormalParameters: a
+ * FunctionRestParameter ends the list; the grammar's trailing comma follows only a FormalParameter). */
+static bool ta_rest_comma(ta_resolve_walk *walk, const ta_node_view *view)
+{
+    if (walk->phase != TA_WALK_DECLARE || view->symbol != TA_GRAMMAR_formal_parameters) return false;
+    const ta_syntax *syntax = walk->request->syntax;
+    tinyparse_tree_cursor_storage child = walk->storage;
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&child;
+    bool rest = false;
+    for (bool more = tinyparse_tree_cursor_goto_first_child(cursor); more; more = tinyparse_tree_cursor_goto_next_sibling(cursor)) {
+        ta_grammar_symbol symbol = ta_symbol(syntax, cursor);
+        if (symbol == TA_GRAMMAR_TOKEN_COMMA && rest) {
+            ta_fail(walk->request->compilation, TA_TINYSCRIPT_INVALID, (ta_tinyscript_diagnostic){
+                "a rest parameter must be last, with no comma after it", walk->request->source, tinyparse_tree_cursor_start_byte(cursor)});
+            return true;
+        }
+        if (symbol == TA_GRAMMAR_rest_parameter) rest = true;
+        else if (symbol == TA_GRAMMAR_formal_parameter) {
+            tinyparse_tree_cursor_storage inner = child;
+            rest = tinyparse_tree_cursor_goto_first_child((tinyparse_tree_cursor *)&inner) &&
+                (ta_symbol(syntax, (tinyparse_tree_cursor *)&inner) == TA_GRAMMAR_rest_pattern ||
+                 ta_symbol(syntax, (tinyparse_tree_cursor *)&inner) == TA_GRAMMAR_rest_parameter);
+        }
+    }
+    return false;
+}
+
+/* super.x and super[x] (13.3.7) only where a home object is: a method's parameters and body, a
+ * field's initializer or a static block, arrows inheriting theirs (15.2.1, 15.7.1 early errors: a
+ * FunctionBody, FormalParameters or Script that Contains SuperProperty). A computed key belongs to
+ * the code around its method or field. super(...) is the class lowering's (lower-tree-class.c). */
+static bool ta_super_property(ta_resolve_walk *walk, const ta_node_view *view)
+{
+    if (walk->phase != TA_WALK_DECLARE || view->symbol != TA_GRAMMAR_kw_super) return false;
+    const ta_syntax *syntax = walk->request->syntax;
+    tinyparse_tree_cursor_storage storage = walk->storage;
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&storage;
+    /* Its tail: a property or an index, not a call. */
+    tinyparse_tree_cursor_storage tail = walk->storage;
+    if (!tinyparse_tree_cursor_goto_next_sibling((tinyparse_tree_cursor *)&tail) ||
+        ta_symbol(syntax, (tinyparse_tree_cursor *)&tail) != TA_GRAMMAR_call_tail) return false;
+    tinyparse_tree_cursor_storage first = tail;
+    if (!tinyparse_tree_cursor_goto_first_child((tinyparse_tree_cursor *)&first) ||
+        ta_symbol(syntax, (tinyparse_tree_cursor *)&first) == TA_GRAMMAR_arguments) return false;
+    for (;;) {
+        ta_grammar_field from = ta_field(syntax, cursor);
+        if (!tinyparse_tree_cursor_goto_parent(cursor)) break;
+        ta_grammar_symbol symbol = ta_symbol(syntax, cursor);
+        if (symbol == TA_GRAMMAR_class_static_block) return false;
+        if (symbol == TA_GRAMMAR_method_definition &&
+            (from == TA_GRAMMAR_FIELD_parameters || from == TA_GRAMMAR_FIELD_body)) return false;
+        if (symbol == TA_GRAMMAR_field_definition && from == TA_GRAMMAR_FIELD_value) return false;
+        if (symbol == TA_GRAMMAR_function_declaration || symbol == TA_GRAMMAR_function_expression) break;
+    }
+    ta_fail(walk->request->compilation, TA_TINYSCRIPT_INVALID, (ta_tinyscript_diagnostic){
+        "'super' keyword unexpected here", walk->request->source, view->start});
+    return true;
+}
+
+/* A yield or an await expression in a function's parameters (15.5.1, 15.6.1, 15.8.1, 15.9.1:
+ * FormalParameters Contains YieldExpression or AwaitExpression): an early error. Contains does not
+ * look into a function nested in them, an arrow's body included (an arrow's own parameters are its
+ * formal parameters, met first). */
+static bool ta_parameter_suspension(ta_resolve_walk *walk, const ta_node_view *view)
+{
+    if (walk->phase != TA_WALK_DECLARE) return false;
+    const ta_syntax *syntax = walk->request->syntax;
+    tinyparse_tree_cursor_storage storage = walk->storage;
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&storage;
+    bool await = false;
+    if (view->symbol == TA_GRAMMAR_prefixed_unary_expression) {
+        tinyparse_tree_cursor_storage operator = walk->storage;
+        await = tinyparse_tree_cursor_goto_first_child((tinyparse_tree_cursor *)&operator) &&
+            ta_symbol(syntax, (tinyparse_tree_cursor *)&operator) == TA_GRAMMAR_kw_await;
+    }
+    if (view->symbol != TA_GRAMMAR_yield_expression && !await) return false;
+    while (tinyparse_tree_cursor_goto_parent(cursor)) {
+        ta_grammar_symbol symbol = ta_symbol(syntax, cursor);
+        if (symbol == TA_GRAMMAR_formal_parameters) {
+            ta_fail(walk->request->compilation, TA_TINYSCRIPT_INVALID, (ta_tinyscript_diagnostic){
+                await ? "await in a function's parameters" : "yield in a function's parameters", walk->request->source, view->start});
+            return true;
+        }
+        if (symbol == TA_GRAMMAR_function_declaration || symbol == TA_GRAMMAR_function_expression ||
+            symbol == TA_GRAMMAR_method_definition || symbol == TA_GRAMMAR_arrow_function ||
+            symbol == TA_GRAMMAR_class_static_block || symbol == TA_GRAMMAR_field_definition) break;
+    }
+    return false;
+}
+
 static bool ta_enter(ta_resolve_walk *walk)
 {
     ta_node_view view = ta_view(walk);
     if (ta_module_await(walk, &view)) return false;
+    if (ta_parameter_suspension(walk, &view)) return false;
+    if (ta_super_property(walk, &view)) return false;
+    if (ta_rest_comma(walk, &view)) return false;
     ta_enter_context(walk, &view);
     if (!ta_open(walk, &view)) return false;
-    if (ta_identifier_node(view.symbol)) ta_visit_identifier(walk, &view);
+    if (ta_identifier_node(view.symbol)) {
+        ta_visit_identifier(walk, &view);
+        if (walk->request->compilation->status != TA_TINYSCRIPT_OK) return false;
+    }
     else if (view.symbol == TA_GRAMMAR_kw_undefined && walk->phase != TA_WALK_DECLARE) ta_visit_undefined(walk, &view);
     else if (walk->phase == TA_WALK_DECLARE &&
              (view.symbol == TA_GRAMMAR_type_alias_declaration || view.symbol == TA_GRAMMAR_interface_declaration))
