@@ -536,8 +536,16 @@ static ta_tinyscript_status ta_library_refusal(ta_compilation *compilation, cons
     if (!cause) return compilation->status;
     diagnostic->source = cause->source;
     diagnostic->offset = cause->offset;
-    compilation->status = TA_TINYSCRIPT_UNSUPPORTED;
+    /* A limit stays one: a larger workspace meets it, where a refusal is outside the profile. */
+    if (compilation->status != TA_TINYSCRIPT_LIMIT) compilation->status = TA_TINYSCRIPT_UNSUPPORTED;
     return compilation->status;
+}
+
+/* A request the API refuses before compiling anything: INVALID, with what is wrong with it. */
+static ta_tinyscript_status ta_invalid_request(ta_tinyscript_compile_result *result, const char *message)
+{
+    if (result != NULL) result->diagnostic = (ta_tinyscript_diagnostic){message, 0, 0, {0}};
+    return TA_TINYSCRIPT_INVALID;
 }
 
 static ta_tinyscript_status ta_compile_program(const ta_compile_call *compile, ta_program **made)
@@ -548,21 +556,22 @@ static ta_tinyscript_status ta_compile_program(const ta_compile_call *compile, t
     if (request == NULL || result == NULL || request->source_count == 0 ||
         request->entry_source >= request->source_count ||
         request->sources == NULL || request->workspace.data == NULL || result->image.data == NULL)
-        return TA_TINYSCRIPT_INVALID;
+        return ta_invalid_request(result, "a compile request without sources, an entry among them, a workspace or an image buffer");
     if (request->script_count > request->source_count || (request->script_count && !request->scripts) || !ta_valid_layouts(request) ||
         !ta_valid_session_variables(request))
-        return TA_TINYSCRIPT_INVALID;
+        return ta_invalid_request(result, "a compile request whose scripts, layouts or session variables are not valid");
     for (uint32_t i = 0; i < request->script_count; ++i) {
         ta_tinyscript_script unit = request->scripts[i];
         if (unit.source >= request->source_count || !unit.export_name.data || !unit.export_name.length ||
             unit.export_name.length > UINT32_MAX || !ta_valid_utf8(unit.export_name) ||
             ta_equal(unit.export_name, ta_text("tinyscript.exception")) ||
-            ta_equal(unit.export_name, ta_text("memory"))) return TA_TINYSCRIPT_INVALID;
+            ta_equal(unit.export_name, ta_text("memory")))
+            return ta_invalid_request(result, "a script whose source or export name is not valid");
         if (unit.declare_name.length &&
             (!unit.declare_name.data || unit.declare_name.length > UINT32_MAX || !ta_valid_utf8(unit.declare_name) ||
              ta_equal(unit.declare_name, ta_text("tinyscript.exception")) ||
              ta_equal(unit.declare_name, ta_text("memory")) || ta_equal(unit.declare_name, unit.export_name)))
-            return TA_TINYSCRIPT_INVALID;
+            return ta_invalid_request(result, "a script whose declaration entry's name is not valid");
     }
     result->image.length = 0;
     result->diagnostic = (ta_tinyscript_diagnostic){0};
@@ -586,7 +595,7 @@ static ta_tinyscript_status ta_compile_program(const ta_compile_call *compile, t
         ta_tinyscript_source source = request->sources[index];
         if (source.name.length == 0 || source.name.data == NULL || source.name.length > UINT32_MAX ||
             (source.text.length != 0 && source.text.data == NULL) || source.text.length > UINT32_MAX)
-            return TA_TINYSCRIPT_INVALID;
+            return ta_invalid_request(result, "a source of the request without a name, or with text it does not point to");
         compilation.sources[index] = source;
     }
     for (uint32_t index = 0; index < request->source_count; ++index)
@@ -595,6 +604,12 @@ static ta_tinyscript_status ta_compile_program(const ta_compile_call *compile, t
     if (!compiler) compiler = ta_scanner_open(&compilation.arena, (compilation.arena.capacity - compilation.arena.used) / 2);
     if (!compiler || !ta_inventory(&compilation, program, compiler))
         return compilation.status != TA_TINYSCRIPT_OK ? compilation.status : TA_TINYSCRIPT_LIMIT;
+    if (program->phase_import_at) {
+        ta_place phase = {&compilation, program->sources[program->phase_import_source], program->phase_import_source,
+            program->phase_import_at - 1};
+        ta_error(&phase, "import defer and import source are not supported");
+        return compilation.status;
+    }
     size_t available = compilation.arena.capacity - compilation.arena.used;
     size_t capacity = available / 4;
     if (capacity > result->image.capacity) capacity = result->image.capacity;
@@ -624,6 +639,11 @@ static ta_tinyscript_status ta_compile_program(const ta_compile_call *compile, t
         program->families |= source->families;
         if (source->this_value && (program->script_entries || ta_script_source(program, i))) program->families = TA_FAMILY_ALL;
     }
+    ta_note_proxy_names(program);
+    bool names_proxy = false;
+    for (uint32_t i = 0; i < compilation.source_count; ++i) names_proxy = names_proxy || program->sources[i]->names_proxy;
+    if (names_proxy && program->arity < 4) program->arity = 4; /* A trap's frame takes up to four arguments. */
+    if ((program->dynamic_visitors || program->extended_visitors) && program->arity < 4) program->arity = 4;
     if (!ta_collect_regexes(&compilation, program)) return compilation.status ? compilation.status : TA_TINYSCRIPT_LIMIT;
     if (!ta_collect_namespaces(&compilation, program)) return compilation.status ? compilation.status : TA_TINYSCRIPT_LIMIT;
     for (ta_module_binding *b = program->bindings; b; b = b->next) {

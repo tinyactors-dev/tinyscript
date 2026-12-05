@@ -1,10 +1,68 @@
 /* Native calls: argument counts and the dispatch of built-in functions and methods. */
 #include "runtime.h"
 
-/* New call frames report a limit for an oversized list. Older images
- * used a truncating import and keep that behavior. */
+/* A spread call's list wider than the frame (d-wide-spread). */
+typedef struct {
+    ta_binary64 list, callee;
+    uint32_t width;
+    double length;
+} ta_wide_list;
+
+/* A spread call's list wider than its frame, for a callee that observes every argument
+ * (d-call-overflow): the values past the width in an array the dispatch, or a direct call's callee,
+ * takes (call_overflow), and the whole count, which the call passes on. The call reads its lanes
+ * from the list next, so the list must be one whose reads run no guest code, as the array a spread
+ * builds is: then nothing can call between this and the taker. A longer list than the value stack
+ * holds, or any other list, is refused. */
+static bool ta_overflow_list(ta_tinyscript_executor *state, const ta_wide_list *wide)
+{
+    const ta_array *array = ta_tag_kind(wide->list.bits) == TA_ARRAY ? ta_array_at(state, ta_unpack_scalar(wide->list)) : NULL;
+    if (!array || !array->elements.dense || array->elements.size < array->length || array->has_own_accessors ||
+        !(wide->length <= (double)TA_VALUE_DEPTH)) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    uint32_t count = (uint32_t)wide->length, extra = count - wide->width, base = state->hot.value_count;
+    if (base + 1u + extra > TA_VALUE_DEPTH || !ta_push_slot(state, wide->list)) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    for (uint32_t i = wide->width; i < count; ++i) {
+        uint64_t bits = 0;
+        if (!ta_array_like_index(state, (ta_index_read){.receiver = wide->list, .index = i}, &bits) ||
+            !ta_push_slot(state, (ta_binary64){.bits = bits})) return false;
+    }
+    if (!ta_array_from_arguments(state, (ta_native_arguments){state->hot.values + base + 1, extra}, false)) return false;
+    state->call_overflow = (uint32_t)ta_pop_slot(state).bits;
+    state->hot.value_count = base;
+    return ta_push(state, count);
+}
+
+/* The arguments a call passes when its list is wider than its frame: Function and its kin take the
+ * list whole, rewritten to its parameters and its body (ta_function_parameter_list); a guest function
+ * that reads only its formals takes as many as it reads, after a bound function's own (the rest are
+ * evaluated and dropped, as they would be passed and never read). Every other callee refuses. */
+static bool ta_wide_arguments(ta_tinyscript_executor *state, const ta_wide_list *wide)
+{
+    ta_binary64 callee = wide->callee;
+    uint32_t bound = 0;
+    for (const ta_bound_function *function; (function = ta_bound_at(state, callee)) != NULL; callee = function->target)
+        bound += function->count;
+    if (!bound && ta_tag_kind(callee.bits) == TA_NATIVE && ta_tag_kind(wide->list.bits) == TA_ARRAY &&
+        ((uint32_t)callee.bits == TA_NATIVE_GLOBAL_FUNCTION || ta_source_constructor(callee)))
+        return ta_function_parameter_list(state, wide->list);
+    uint32_t reach = ta_function_info(state, callee).argument_reach;
+    uint32_t read = reach > bound + 1 ? reach - 1 - bound : 0;
+    if (reach && read <= wide->width) return ta_push(state, read);
+    return ta_overflow_list(state, wide);
+}
+
+bool ta_take_overflow(ta_tinyscript_executor *state)
+{
+    uint32_t handle = state->call_overflow;
+    state->call_overflow = 0;
+    return handle ? ta_push(state, handle) : ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+}
+
+/* New call frames report a limit for an oversized list, unless the callee takes it
+ * (ta_wide_arguments). Older images used a truncating import and keep that behavior. */
 bool ta_argument_length(ta_tinyscript_executor *state, bool checked)
 {
+    ta_binary64 callee = checked ? state->hot.values[--state->hot.value_count] : ta_pack_value(TA_VOID, 0);
     uint32_t width = checked ? (uint32_t)(int32_t)ta_pop(state) : TA_SOURCE_PARAMETERS;
     if (width > TA_SOURCE_PARAMETERS) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
     ta_binary64 list = state->hot.values[--state->hot.value_count];
@@ -23,7 +81,7 @@ bool ta_argument_length(ta_tinyscript_executor *state, bool checked)
         length = ta_pop(state);
     }
     /* Other supported built-ins have no indexed data properties. */
-    if (checked && length >= (double)width + 1) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    if (checked && length >= (double)width + 1) return ta_wide_arguments(state, &(ta_wide_list){list, callee, width, length});
     uint32_t retained = !(length > 0) ? 0 : length >= width ? width : (uint32_t)length;
     return ta_push(state, retained);
 }
@@ -191,6 +249,7 @@ static bool ta_invoke_native(ta_tinyscript_executor *state, const ta_native_invo
         case TA_NATIVE_GET_ARRAYBUFFER_MAXBYTELENGTH: case TA_NATIVE_GET_ARRAYBUFFER_RESIZABLE: case TA_NATIVE_GET_ARRAYBUFFER_DETACHED:
             return ta_arraybuffer_method(state, &(ta_typedarray_call){id, receiver, args});
         case TA_NATIVE_GLOBAL_PROXY: return ta_language_error(state, TA_ERROR_TYPEERROR, "Constructor Proxy requires 'new'");
+        case TA_NATIVE_PROXY_SLOTS: return ta_proxy_slots(state, arg);
         case TA_NATIVE_GLOBAL_FINALIZATIONREGISTRY: return ta_language_error(state, TA_ERROR_TYPEERROR, "Constructor FinalizationRegistry requires 'new'");
         case TA_NATIVE_GLOBAL_TYPEDARRAY: return ta_language_error(state, TA_ERROR_TYPEERROR, "Abstract class TypedArray not directly constructable");
         case TA_NATIVE_GLOBAL_DATAVIEW: case TA_NATIVE_GET_DATAVIEW_BUFFER: case TA_NATIVE_GET_DATAVIEW_BYTELENGTH:
@@ -412,7 +471,7 @@ static bool ta_native_proxy(ta_tinyscript_executor *state, const ta_native_invoc
         return ta_push_slot(state, ta_pack_value(TA_BOOLEAN, ta_tag_kind(proxy->value.proxy.target.bits) == TA_ARRAY));
     }
     static const uint16_t keepers[] = {
-        TA_NATIVE_GLOBAL_PROXY, TA_NATIVE_STATIC_OBJECT_IS, TA_NATIVE_ARRAY_APPEND, TA_NATIVE_PROTO_ARRAY_UNSHIFT, TA_NATIVE_ARRAY_INCLUDES, TA_NATIVE_ARRAY_INDEX_OF,
+        TA_NATIVE_GLOBAL_PROXY, TA_NATIVE_PROXY_SLOTS, TA_NATIVE_STATIC_OBJECT_IS, TA_NATIVE_ARRAY_APPEND, TA_NATIVE_PROTO_ARRAY_UNSHIFT, TA_NATIVE_ARRAY_INCLUDES, TA_NATIVE_ARRAY_INDEX_OF,
         TA_NATIVE_ARRAY_LAST_INDEX_OF,
     };
     /* The collections' keyed methods (Set add to WeakSet delete, 26 to 41) keep or compare by identity. */
@@ -422,14 +481,44 @@ static bool ta_native_proxy(ta_tinyscript_executor *state, const ta_native_invoc
     return construct ? ta_invoke_native_constructor(state, invocation) : ta_invoke_native(state, invocation);
 }
 
+/* A call window of width values whose count is past it (d-call-overflow). */
+typedef struct { ta_binary64 *frame; uint32_t width, count; } ta_overflow_frame;
+
+/* The value stack covers the window up to end, so what is written there stays rooted. */
+static void ta_cover_window(ta_tinyscript_executor *state, const ta_binary64 *end)
+{
+    uint32_t top = (uint32_t)(end - state->hot.values);
+    if (top > state->hot.value_count) state->hot.value_count = top;
+}
+
+/* The arguments past a window's width, from the array its spread list left (ta_overflow_list) or a
+ * dispatch handed its frame (a derived class's default constructor passes them on), written after
+ * the window. */
+static bool ta_overflow_window(ta_tinyscript_executor *state, const ta_overflow_frame *window)
+{
+    uint32_t extra = window->count - window->width, handle = state->call_overflow;
+    const ta_array *array = handle ? ta_array_at(state, handle) : NULL;
+    state->call_overflow = 0;
+    if (!array || array->length != extra || array->elements.size != extra || !array->elements.dense)
+        return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    if ((size_t)(window->frame - state->hot.values) + 2u + window->count > TA_VALUE_DEPTH)
+        return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    for (uint32_t i = 0; i < extra; ++i) window->frame[2 + window->width + i].bits = array->elements.values[i];
+    ta_cover_window(state, window->frame + 2 + window->count);
+    return true;
+}
+
 bool ta_call_native(ta_tinyscript_executor *state, ta_native_frame shape)
 {
     uint32_t width = shape.width;
     bool counted = shape.counted, construct = shape.construct, has_receiver = shape.has_receiver;
     uint32_t count = counted ? (uint32_t)(int32_t)ta_pop(state) : width;
-    if (count > width) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
     uint32_t base = state->hot.value_count - width - 2;
     ta_binary64 *frame = state->hot.values + base;
+    /* The arguments past the width follow the window on the value stack, so every path below reads
+     * them as one list (d-call-overflow); room is how many the window can grow to. */
+    uint32_t room = TA_VALUE_DEPTH - base - 2;
+    if (count > width && !ta_overflow_window(state, &(ta_overflow_frame){frame, width, count})) return false;
     ta_binary64 receiver = has_receiver ? state->hot.values[--base] : ta_pack_value(TA_VOID, 0);
     /* Forward native call/apply in their operand window. Only the eventual
      * guest target gets a WASM frame, preserving ordinary effects and throws. */
@@ -439,10 +528,11 @@ bool ta_call_native(ta_tinyscript_executor *state, ta_native_frame shape)
     for (;;) {
         const ta_bound_function *bound = ta_bound_at(state, frame[1]);
         if (bound) {
-            if (bound->count > width - count) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+            if (bound->count > room - count) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
             for (uint32_t i = count; i; --i) frame[1 + bound->count + i] = frame[1 + i];
             for (uint32_t i = 0; i < bound->count; ++i) frame[2 + i] = bound->arguments[i];
             count += bound->count;
+            ta_cover_window(state, frame + 2 + count);
             if (!construct) frame[0] = bound->receiver;
             else if (frame[0].bits == frame[1].bits) frame[0] = bound->target;
             frame[1] = bound->target;
@@ -503,9 +593,11 @@ bool ta_call_native(ta_tinyscript_executor *state, ta_native_frame shape)
             if (kind != TA_NULL && kind != TA_VOID) {
                 if (!ta_object_type(kind)) return ta_language_error(state, TA_ERROR_TYPEERROR, "Argument list must be an object");
                 if (!ta_array_like_length(state, list, &length)) return false;
-                if (length > width) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+                if (length > room) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
             }
             count = (uint32_t)length;
+            for (uint32_t i = width; i < count; ++i) frame[2 + i] = undef;
+            ta_cover_window(state, frame + 2 + count);
             for (uint32_t i = 0; i < count; ++i)
                 if (!ta_array_like_index(state, (ta_index_read){.receiver = list, .index = i}, &frame[2 + i].bits)) return false;
         }
@@ -521,7 +613,16 @@ bool ta_call_native(ta_tinyscript_executor *state, ta_native_frame shape)
         /* The program's width, or a linked image's wider window: a program function takes no more
          * arguments than its width, as the program's own apply with more is refused. */
         uint32_t wanted = fn->type->count - 4u;
-        if (count > wanted || base + wanted + 4u > TA_VALUE_DEPTH) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+        /* More than it takes, from a wider image: a function that reads only its formals gets those. */
+        if (count > wanted && fn->argument_reach && fn->argument_reach - 1u <= wanted) count = fn->argument_reach - 1u;
+        /* More than its width, to a function that reads its arguments or a rest parameter: those past
+         * the width in an array its prologue takes (d-call-overflow). */
+        if (count > wanted && !fn->argument_reach) {
+            if (!ta_array_from_arguments(state, (ta_native_arguments){frame + 2 + wanted, count - wanted}, false)) return false;
+            /* Rooted in the field from here; nothing runs before the new frame's prologue takes it. */
+            state->call_overflow = (uint32_t)ta_pop_slot(state).bits;
+        } else if (count > wanted) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+        if (base + wanted + 4u > TA_VALUE_DEPTH) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
         ta_binary64 new_target = construct ? frame[0] : ta_pack_value(TA_VOID, 0);
         state->hot.values[base] = construct ? receiver : frame[0];
         for (uint32_t i = 0; i < wanted; ++i) state->hot.values[base + 1 + i] = i < count ? frame[2 + i] : ta_pack_value(TA_VOID, 0);
@@ -718,6 +819,25 @@ bool ta_call_native(ta_tinyscript_executor *state, ta_native_frame shape)
     if (!ta_push_slot(state, result)) return false;
     if (!truth_result) return true;
     return ta_boolean_result(state);
+}
+
+bool ta_proxy_listing(ta_tinyscript_executor *state, uint32_t op)
+{
+    ta_binary64 proxy = ta_pop_slot(state);
+    uint32_t native = op == TA_INTRINSIC_OBJECT_KEYS ? TA_NATIVE_STATIC_OBJECT_KEYS : op == TA_INTRINSIC_OBJECT_NAMES ?
+        TA_NATIVE_STATIC_OBJECT_GETOWNPROPERTYNAMES : op == TA_INTRINSIC_OBJECT_SYMBOLS ? TA_NATIVE_STATIC_OBJECT_GETOWNPROPERTYSYMBOLS :
+        TA_NATIVE_STATIC_REFLECT_OWNKEYS;
+    uint32_t frames = state->frame_count;
+    if (!ta_push_slot(state, ta_pack_value(TA_VOID, 0)) || !ta_push_slot(state, ta_pack_value(TA_NATIVE, native)) ||
+        !ta_push_slot(state, proxy) || !ta_push(state, 1) || !ta_call_native(state, (ta_native_frame){.width = 1, .counted = true}))
+        return false;
+    /* The intrinsic answers an array's handle, the guest body an array: the frame that returns here converts. */
+    if (state->frame_count > frames) {
+        ta_frame_at(state, frames)->return_mode = TA_RETURN_HANDLE;
+        return true;
+    }
+    ta_binary64 answer = ta_pop_slot(state);
+    return ta_tag_kind(answer.bits) == TA_ARRAY ? ta_push(state, ta_unpack_scalar(answer)) : ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
 }
 
 /* A program's JSON.parse or JSON.stringify call: the live member once it is replaced

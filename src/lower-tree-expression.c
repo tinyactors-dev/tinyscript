@@ -420,6 +420,14 @@ static uint32_t ta_tree_read(ta_tree_lowering *lowering, const tinyparse_tree_cu
             resolved->references[reference].function == lowering->function && lowering->function != TA_RESOLVE_NONE &&
             (entry->kind == TA_BIND_LET || entry->kind == TA_BIND_CONST || entry->kind == TA_BIND_CLASS))
             return ta_tree_dead_zone_throw(lowering, node);
+        /* A class expression's own name read in its heritage, before the class body: in its dead zone
+         * (15.7.14 step 5.b: the class scope's binding is created, not yet initialized). */
+        const ta_resolved_scope *scope = &resolved->scopes[entry->scope];
+        if (entry->kind == TA_BIND_SELF && scope->kind == TA_SCOPE_CLASS) {
+            uint32_t owner = ta_resolve_find((ta_resolve_table){resolved->classes, resolved->class_count,
+                sizeof *resolved->classes}, scope->start);
+            if (owner != TA_RESOLVE_NONE && start < resolved->classes[owner].body) return ta_tree_dead_zone_throw(lowering, node);
+        }
         if (resolved->scopes[entry->scope].kind != TA_SCOPE_MODULE) return 0;
         /* A script's var of a session variable's name is the session variable. */
         if (ta_tree_session_var(lowering, binding)) return ta_tree_global_read(lowering, entry->name, site);
@@ -805,10 +813,20 @@ static uint32_t ta_tree_logical(ta_tree_lowering *lowering, const ta_tree_logica
     return ta_tree_choose(ir, &(ta_tree_choice){test, ta_tree_kept_value(ir, &kept), right, input->site});
 }
 
+/* Whether a node has an operator child: a chain node the parser keeps around one operand that a
+ * comment precedes (a || // why\n b keeps one around b) has none. */
+static bool ta_tree_has_operator(const ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node)
+{
+    tinyparse_tree_cursor_storage operator = *node;
+    return ta_tree_child(lowering, TA_GRAMMAR_FIELD_operator, &operator);
+}
+
 /* A logical chain of one operator: the grammar keeps a && b && c flat, as the binary operators. */
 static bool ta_tree_logical_chain(ta_tree_lowering *lowering, ta_tree_frame *frame)
 {
     ta_ir_children values = ta_tree_values(lowering, frame);
+    /* One operand and no operator (a comment before the operand keeps the node): the operand. */
+    if (values.count == 1 && !ta_tree_has_operator(lowering, &frame->node)) return ta_tree_push(lowering, values.nodes[0]);
     if (values.count < 2) return false;
     tinyparse_tree_cursor_storage child = frame->node;
     tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&child;
@@ -819,8 +837,10 @@ static bool ta_tree_logical_chain(ta_tree_lowering *lowering, ta_tree_frame *fra
         ta_grammar_symbol operand = ta_symbol(lowering->syntax, cursor);
         if ((frame->symbol == TA_GRAMMAR_nullish_expression) ?
             (operand == TA_GRAMMAR_logical_and_expression || operand == TA_GRAMMAR_logical_or_expression) :
-            operand == TA_GRAMMAR_nullish_expression)
-            return ta_tree_early_error(lowering, &child, "?? mixed with && or || needs parentheses");
+            operand == TA_GRAMMAR_nullish_expression) {
+            if (ta_tree_has_operator(lowering, &child))
+                return ta_tree_early_error(lowering, &child, "?? mixed with && or || needs parentheses");
+        }
         if (ta_field(lowering->syntax, cursor) != TA_GRAMMAR_FIELD_operator) continue;
         if (next == values.count) return false;
         result = ta_tree_logical(lowering, &(ta_tree_logical_input){ta_symbol(lowering->syntax, cursor), result,
@@ -1205,7 +1225,7 @@ static bool ta_tree_destructure(ta_tree_lowering *lowering, const tinyparse_tree
 
 /* An assignment frame's state[1]: what the left side is. */
 /* An assignment's or an update's target with the parentheses and TypeScript's assertions around it
- * looked through: (x), ((o.p)), (x as T), <T>x. */
+ * looked through: (x), ((o.p)), (x as T), <T>x, x!. */
 static bool ta_tree_unwrap_target(const ta_tree_lowering *lowering, tinyparse_tree_cursor_storage *target)
 {
     for (;;) {
@@ -1219,6 +1239,8 @@ static bool ta_tree_unwrap_target(const ta_tree_lowering *lowering, tinyparse_tr
             if (!ta_tree_child(lowering, TA_GRAMMAR_FIELD_left, &inner)) return false; /* x as T */
         } else if (symbol == TA_GRAMMAR_type_assertion) {
             if (!ta_tree_child(lowering, TA_GRAMMAR_FIELD_expression, &inner)) return false; /* <T>x */
+        } else if (symbol == TA_GRAMMAR_member_or_call) {
+            if (!ta_tree_bang_only(lowering->syntax, target, &inner)) return true; /* x!, x!! */
         } else return true;
         *target = inner;
     }
@@ -1991,9 +2013,12 @@ uint32_t ta_tree_spread_dispatch(ta_tree_lowering *lowering, const ta_tree_sprea
     } while (tinyparse_tree_cursor_goto_next_sibling(cursor));
     if (next != call->values.count) return 0;
     uint32_t boxed = ta_ir_box(ir, ta_ir_local_get(ir, (ta_ir_local_get_fields){.local = list, .type = TA_ARRAY}), site);
+    /* The callee too: a list wider than the frame passes when the callee cannot read the rest, or is
+     * Function or its kin, which takes the list whole (d-wide-spread). */
+    uint32_t callee = ta_ir_local_get(ir, (ta_ir_local_get_fields){.local = operands[1], .type = TA_DYNAMIC});
     steps[count++] = ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = length, .variable = TA_BOOLEAN,
         .value = ta_tree_intrinsic(ir, &(ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_BOUNDED_ARGUMENT_LENGTH,
-            .type = TA_BOOLEAN, .site = site, .arguments = {(uint32_t[]){boxed, ta_tree_word(ir, (int32_t)arity)}, 2}})});
+            .type = TA_BOOLEAN, .site = site, .arguments = {(uint32_t[]){boxed, ta_tree_word(ir, (int32_t)arity), callee}, 3}})});
     uint32_t lanes[TA_MAX_LOCALS + 3];
     lanes[0] = ta_ir_local_get(ir, (ta_ir_local_get_fields){.local = operands[0], .type = TA_DYNAMIC});
     lanes[1] = ta_ir_local_get(ir, (ta_ir_local_get_fields){.local = operands[1], .type = TA_DYNAMIC});
@@ -2803,7 +2828,7 @@ static uint32_t ta_tree_reflect_construction(ta_tree_lowering *lowering, const t
     steps[count++] = ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = length, .variable = TA_BOOLEAN,
         .value = ta_tree_intrinsic(ir, &(ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_BOUNDED_ARGUMENT_LENGTH,
             .type = TA_BOOLEAN, .site = site, .arguments = {(uint32_t[]){ta_ir_local_get(ir, (ta_ir_local_get_fields){
-                .local = kept[1], .type = TA_DYNAMIC}), ta_tree_word(ir, (int32_t)arity)}, 2}})});
+                .local = kept[1], .type = TA_DYNAMIC}), ta_tree_word(ir, (int32_t)arity), ta_tree_undefined(ir)}, 3}})});
     uint32_t lanes[TA_MAX_LOCALS + 3];
     lanes[0] = ta_ir_local_get(ir, (ta_ir_local_get_fields){.local = kept[2], .type = TA_DYNAMIC});
     lanes[1] = ta_ir_local_get(ir, (ta_ir_local_get_fields){.local = kept[0], .type = TA_DYNAMIC});

@@ -475,8 +475,29 @@ static bool ta_tree_expression_statement(ta_tree_lowering *lowering, ta_tree_fra
 
 /* The function's result so far: the returns' common type, tagged where two differ (d-summaries).
  * A return through a finally keeps its value in a local until the finally has run. */
+/* Whether a return is in the body of a try statement that has a catch clause. */
+static bool ta_tree_return_caught(const ta_tree_lowering *lowering)
+{
+    for (uint32_t at = lowering->frame_count - 1; at-- > 0;) {
+        if (lowering->frames[at].symbol != TA_GRAMMAR_try_statement ||
+            lowering->frames[at + 1].symbol != TA_GRAMMAR_statement_block) continue;
+        tinyparse_tree_cursor_storage child = lowering->frames[at].node;
+        tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&child;
+        if (!tinyparse_tree_cursor_goto_first_child(cursor)) continue;
+        do if (ta_symbol(lowering->syntax, cursor) == TA_GRAMMAR_catch_clause) return true;
+        while (tinyparse_tree_cursor_goto_next_sibling(cursor));
+    }
+    return false;
+}
+
 static bool ta_tree_return(ta_tree_lowering *lowering, ta_tree_frame *frame)
 {
+    /* A derived constructor checks what it returns once its body has ended (10.2.2 [[Construct]]
+     * step 10), so a catch around the return cannot catch the TypeError; the check is made at the
+     * return (ta_tree_class_returns), inside the try, which a catch would wrongly catch. */
+    if (lowering->this_cell != 0 && !(lowering->body->lexical != NULL && lowering->body->lexical->arrow) &&
+        ta_tree_return_caught(lowering))
+        return ta_tree_unsupported(lowering, &frame->node, "a return in a derived constructor's try with a catch clause");
     /* A Script or a Module holds no return (ECMA-262 16.1.1, 16.2.1.1: [~Return]). */
     if (lowering->function == TA_RESOLVE_NONE || ta_tree_eval_code(lowering, false))
         return ta_tree_early_error(lowering, &frame->node, "return outside a function");
@@ -1384,6 +1405,8 @@ static bool ta_tree_assignable(const ta_tree_lowering *lowering, const tinyparse
         return true;
     case TA_GRAMMAR_member_or_call: {
         bool member = false;
+        tinyparse_tree_cursor_storage head;
+        if (ta_tree_bang_only(syntax, node, &head)) return ta_tree_assignable(lowering, &head); /* x! */
         if (!tinyparse_tree_cursor_goto_first_child(cursor)) return true;
         do {
             if (ta_symbol(syntax, cursor) != TA_GRAMMAR_call_tail) continue;
@@ -1391,6 +1414,7 @@ static bool ta_tree_assignable(const ta_tree_lowering *lowering, const tinyparse
             if (!tinyparse_tree_cursor_goto_first_child((tinyparse_tree_cursor *)&part)) continue;
             /* An optional step anywhere makes the chain no target. */
             if (ta_symbol(syntax, (tinyparse_tree_cursor *)&part) == TA_GRAMMAR_TOKEN_QUESTION_DOT) return false;
+            if (ta_symbol(syntax, (tinyparse_tree_cursor *)&part) == TA_GRAMMAR_non_null_bang) continue; /* o.k! */
             tinyparse_tree_cursor_storage field = child;
             member = ta_goto_field(syntax, (tinyparse_tree_cursor *)&field, TA_GRAMMAR_FIELD_property) ||
                 ta_symbol(syntax, (tinyparse_tree_cursor *)&part) == TA_GRAMMAR_TOKEN_LEFT_BRACKET;
@@ -1968,6 +1992,7 @@ static const ta_tree_case ta_tree_statement_rows[] = {
     {TA_GRAMMAR_expression_no_in, TA_TREE_WALKED, NULL, NULL}, /* A for-in head's initializer: an early error. */
     {TA_GRAMMAR_expression_statement, TA_TREE_WALKED, ta_tree_semicolon, ta_tree_expression_statement},
     {TA_GRAMMAR_empty_statement, TA_TREE_WALKED, ta_tree_empty, NULL},
+    {TA_GRAMMAR_html_comment_statement, TA_TREE_OPAQUE, ta_tree_empty, NULL}, /* A Script's --> line. */
     {TA_GRAMMAR_debugger_statement, TA_TREE_WALKED, ta_tree_empty, NULL},
     /* TypeScript's types are erased: type arguments outside a call (a call's are the expressions'), and a type
      * or an interface declared inside a function, and an overload signature there (function f(p: T): U;) of the

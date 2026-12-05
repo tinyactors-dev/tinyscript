@@ -241,6 +241,7 @@ typedef struct {
     ta_literal_site *literals;
     bool names_search, names_regexp;
     bool this_value; /* It uses this other than as this.name: in a Script, the global object as a value. */
+    bool names_proxy; /* It names Proxy, whose traps take up to four arguments (target, key, value, receiver). */
     uint8_t families; /* The intrinsic families its text can reach (TA_FAMILY_*). */
     bool async_generator; /* It has an async generator: async function* or an async * method. */
     /* One past where it first names requestAsync (tinyscript:host's, whose promise needs the promise
@@ -289,6 +290,10 @@ typedef struct {
     bool declarations_only; /* A script's declare entry: its declarations, none of its statements. */
     uint8_t evaluator; /* A generated body of import(): TA_EVALUATOR_MODULE evaluates its source, _REFUSAL traps. */
     uint8_t callable_kind, source_arity;
+    /* The arguments a call can pass it that it reads, plus one: its formals; 0 for every argument (it
+     * names arguments, has a rest parameter or is an implicit derived constructor). A spread call
+     * wider than the frame drops the rest (d-wide-spread). */
+    uint8_t argument_reach;
     uint32_t name_offset;
     ta_literal inferred_name; /* The name it gets where it is defined (named evaluation); empty for none. */
     uint32_t text_start, text_end;

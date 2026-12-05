@@ -721,6 +721,12 @@ static bool ta_property_access_raw(ta_tinyscript_executor *state, ta_property_ac
         if (kind == TA_NUMBER || kind == TA_BOOLEAN || kind == TA_STRING || kind == TA_BIGINT || kind == TA_SYMBOL)
             return ta_push_slot(state, (ta_binary64){.bits = ta_tag_prefix(TA_VOID)});
     }
+    if (!array && !record && write && (ta_collection_type(owner) || ta_weak_collection_type(owner))) {
+        /* A collection's first own property makes the record that holds them. */
+        if (!ta_collection_properties(state, &receiver, true)) return false;
+        record = ta_record_at(state, ta_unpack_scalar(receiver));
+        owner = TA_RECORD;
+    }
     if (!array && !record) {
         if (owner == TA_NAMESPACE) return ta_module_namespace_access(state, intrinsic, (const ta_binary64[]){receiver, name});
         if (!write) {
@@ -728,6 +734,7 @@ static bool ta_property_access_raw(ta_tinyscript_executor *state, ta_property_ac
             if (!ta_property_key(state, name, &key)) return false;
             if (ta_inherited_method(state, (ta_property_reference){owner, &key}, &value)) return has ? ta_push(state, 1) : ta_push_slot(state, value);
         }
+        if (write && owner == TA_WEAK_REF) return ta_unsupported(state, "an own property of a WeakRef");
         return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
     }
     ta_map_pair pair = {.value = value.bits};

@@ -259,6 +259,7 @@ static void ta_unkeep(ta_tinyscript_executor *executor, ta_tinyscript_invocation
     executor->symbols = kept->symbols;
     executor->nonextensible_natives = kept->nonextensible_natives;
     executor->resume_kind = TA_TINYSCRIPT_NEXT;
+    executor->call_overflow = 0;
     executor->iterator_result_layout = kept->iterator_result_layout;
     executor->overrides = kept->overrides;
     executor->has_layouts = kept->flags & TA_KEPT_LAYOUTS;
@@ -405,6 +406,7 @@ static ta_tinyscript_executor *ta_executor_in(ta_arena *arena)
         executor->current = NULL;
         executor->thrown.owner = NULL; /* no throw recorded yet: ta_unwind compares it */
         executor->thrown.bits = 0;
+        executor->thrown.below[0].function = NULL;
         executor->allocator = (ta_tinyscript_allocator){0};
         executor->linked = NULL;
         executor->realms = 0;
@@ -541,7 +543,8 @@ static ta_tinyscript_status ta_open_state(const ta_tinyscript_realm_request *req
 
 /* A realm whose heap is the allocator's: a record block that never moves (the session, its slots
  * and globals) and a main heap block the safe points resize. The ceiling counts every block. */
-static ta_tinyscript_status ta_open_growing(const ta_tinyscript_realm_request *request, ta_tinyscript_invocation **realm)
+static ta_tinyscript_status ta_open_growing(const ta_tinyscript_realm_request *request, ta_bytes input,
+                                             ta_tinyscript_invocation **realm)
 {
     ta_tinyscript_executor *executor = request->executor;
     ta_tinyscript_allocator allocator = executor->allocator;
@@ -555,7 +558,7 @@ static ta_tinyscript_status ta_open_growing(const ta_tinyscript_realm_request *r
     uint8_t *record_block = allocator.allocate(allocator.context, record, 8);
     uint8_t *heap_block = record_block ? allocator.allocate(allocator.context, heap, 8) : NULL;
     ta_tinyscript_status status = TA_TINYSCRIPT_LIMIT;
-    if (heap_block) status = ta_open_state(request, (ta_session_setup){.executor = executor,
+    if (heap_block) status = ta_open_state(request, (ta_session_setup){.executor = executor, .input = input,
         .record = {record_block, record, 0, NULL}, .heap = heap_block, .heap_bytes = heap}, realm);
     if (status != TA_TINYSCRIPT_OK) {
         if (heap_block) allocator.release(allocator.context, heap_block, heap);
@@ -581,7 +584,7 @@ ta_tinyscript_status ta_tinyscript_open_realm(const ta_tinyscript_realm_request 
         return TA_TINYSCRIPT_INVALID;
     if (!request->module->explicit_abi) return TA_TINYSCRIPT_UNSUPPORTED;
     ta_buffer workspace = request->workspace;
-    ta_tinyscript_status status = !workspace.data ? ta_open_growing(request, realm) :
+    ta_tinyscript_status status = !workspace.data ? ta_open_growing(request, (ta_bytes){0}, realm) :
         ta_open_state(request, (ta_session_setup){.executor = request->executor,
             .record = {workspace.data, workspace.capacity, 0, NULL}}, realm);
     if (status == TA_TINYSCRIPT_OK) ++request->executor->realms;
@@ -653,7 +656,8 @@ static ta_tinyscript_status ta_invoke(ta_invocation_call arguments, ta_tinyscrip
     const ta_tinyscript_module *module = arguments.module;
     const ta_tinyscript_invoke_request *request = arguments.request;
     if (module == NULL || request == NULL ||
-        request->workspace.data == NULL || (!request->name.length && !arguments.program) ||
+        (request->workspace.data == NULL && (request->executor == NULL || !request->executor->allocator.allocate)) ||
+        (!request->name.length && !arguments.program) ||
         (request->name.length && !request->name.data) ||
         (arguments.typed && request->arguments != NULL) ||
         (!arguments.typed && request->values != NULL) ||
@@ -682,12 +686,14 @@ static ta_tinyscript_status ta_invoke(ta_invocation_call arguments, ta_tinyscrip
     }
     if (request->host_protocol > TA_HOST_PROTOCOL_NEWEST) return TA_TINYSCRIPT_INVALID;
     ta_tinyscript_invocation *session;
-    ta_tinyscript_status init = ta_open_state(
-        &(ta_tinyscript_realm_request){.module = module, .workspace = request->workspace,
-            .host_protocol = request->host_protocol},
-        (ta_session_setup){.executor = request->executor, .input = request->input,
+    ta_tinyscript_realm_request realm = {.module = module, .workspace = request->workspace, .executor = request->executor,
+        .host_protocol = request->host_protocol};
+    /* No data: a heap from the executor's allocator, growing up to the workspace's capacity, as a realm's. */
+    ta_tinyscript_status init = !request->workspace.data ? ta_open_growing(&realm, request->input, &session) :
+        ta_open_state(&realm, (ta_session_setup){.executor = request->executor, .input = request->input,
             .record = {request->workspace.data, request->workspace.capacity, 0, NULL}}, &session);
     if (init != TA_TINYSCRIPT_OK) return init;
+    if (!request->workspace.data) ++request->executor->realms; /* ta_tinyscript_close_realm closes it. */
     ta_tinyscript_executor *state = session->executor;
     state->hot.status = TA_TINYSCRIPT_YIELD;
     if (function) state->result_type = function->source_signature ? function->source_signature[0] : function->type->result;
@@ -1815,6 +1821,19 @@ static ta_bytes ta_exception_text(const ta_tinyscript_executor *state, ta_binary
         return (ta_bytes){0};
     return view.units;
 }
+/* The source position of a frame's instruction, in the module or in code compiled at run time;
+ * false (and line 0) when it has none, as a driver's instructions have none. */
+static bool ta_frame_position(const ta_tinyscript_executor *state, const ta_prepared_function *function, ta_throw_position *position)
+{
+    const ta_tinyscript_module *module = state->module;
+    if (function == NULL) return false;
+    if (function >= module->functions && function < module->functions + module->function_count) {
+        position->function = (uint32_t)(function - module->functions);
+        if (!module->position_records.length || !ta_find_position(module->position_records, position)) return false;
+    } else if (!ta_linked_position(state, function, position)) return false;
+    return position->line != 0;
+}
+
 
 static ta_tinyscript_status ta_executor_read_exception(const ta_tinyscript_invocation *invocation,
                                                        ta_buffer *storage, ta_tinyscript_exception *exception)
@@ -1835,15 +1854,17 @@ static ta_tinyscript_status ta_executor_read_exception(const ta_tinyscript_invoc
         exception->name = (ta_bytes){storage->data, name.length};
         exception->message = (ta_bytes){storage->data + name.length, message.length};
     }
-    const ta_tinyscript_module *module = state->module;
     if (state->thrown.owner != invocation || state->thrown.bits != state->result_bits || state->thrown.function == NULL)
         return TA_TINYSCRIPT_OK;
+    /* Where it was thrown, or made (an error's, ta_error_site): the frame, else the first below it
+     * with a source position. */
     ta_throw_position position = {.instruction = state->thrown.instruction};
-    if (state->thrown.function >= module->functions && state->thrown.function < module->functions + module->function_count) {
-        position.function = (uint32_t)(state->thrown.function - module->functions);
-        if (!module->position_records.length || !ta_find_position(module->position_records, &position)) return TA_TINYSCRIPT_OK;
-    } else if (!ta_linked_position(state, state->thrown.function, &position)) return TA_TINYSCRIPT_OK;
-    if (position.line == 0) return TA_TINYSCRIPT_OK;
+    bool found = ta_frame_position(state, state->thrown.function, &position);
+    for (uint32_t index = 0; !found && index < TA_ERROR_SITE_FRAMES; ++index) {
+        position = (ta_throw_position){.instruction = state->thrown.below[index].instruction};
+        found = ta_frame_position(state, state->thrown.below[index].function, &position);
+    }
+    if (!found) return TA_TINYSCRIPT_OK;
     exception->file = position.file;
     exception->line = position.line;
     exception->column = position.column;
@@ -2090,6 +2111,7 @@ bool ta_collect_paused(ta_tinyscript_executor *state, ta_buffer scratch, ta_tiny
     if (state->overrides) ta_heap_root(&trace, (ta_binary64){.number = state->overrides});
     if (state->hot.pending) ta_heap_root(&trace, (ta_binary64){.number = state->hot.pending});
     if (state->promise_jobs) ta_heap_root(&trace, (ta_binary64){.number = state->promise_jobs});
+    if (state->call_overflow) ta_heap_root(&trace, (ta_binary64){.number = state->call_overflow});
     if (state->pending_requests) ta_heap_root(&trace, (ta_binary64){.number = state->pending_requests});
     if (state->host_buffers) ta_heap_root(&trace, (ta_binary64){.number = state->host_buffers});
     if (state->nonextensible_natives) ta_heap_root(&trace, (ta_binary64){.number = state->nonextensible_natives});

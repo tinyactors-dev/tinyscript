@@ -92,6 +92,17 @@ static void ta_restore_search_index(ta_body *body, ta_last_index index)
     ta_write_byte(w, TA_OP_END);
 }
 
+/* ToString's TypeError for a Symbol in the local (7.1.17), before TA_INTRINSIC_VALUE_TO_STRING, which
+ * converts one as String(value) does. */
+static bool ta_refuse_symbol(ta_place *reader, ta_body *body, uint32_t local)
+{
+    ta_search_type(body, local, TA_NAME_SYMBOL);
+    ta_empty_block(&body->writer, TA_OP_IF);
+    if (!ta_throw_error((ta_emitter){reader, body}, TA_ERROR_TYPEERROR, ta_text("Cannot convert a Symbol to a string"))) return false;
+    ta_write_byte(&body->writer, TA_OP_END);
+    return true;
+}
+
 static bool ta_emit_regexp_methods(ta_place *reader, ta_body *body)
 {
     ta_writer *w = &body->writer;
@@ -119,6 +130,7 @@ static bool ta_emit_regexp_methods(ta_place *reader, ta_body *body)
     ta_empty_block(w, TA_OP_IF);
     if (!ta_throw_error((ta_emitter){reader, body}, TA_ERROR_TYPEERROR, ta_text("RegExp method requires an object"))) return false;
     ta_write_byte(w, TA_OP_END);
+    if (!ta_refuse_symbol(reader, body, 2)) return false;
     ta_index_instruction(w, TA_OP_LOCAL_GET, 2);
     ta_call_intrinsic(body, TA_INTRINSIC_VALUE_TO_STRING);
     ta_index_instruction(w, TA_OP_LOCAL_SET, text);
@@ -240,6 +252,7 @@ static bool ta_emit_search_protocol(ta_compilation *compilation, ta_body *body)
     ta_write_byte(w, TA_OP_RETURN);
     ta_write_byte(w, TA_OP_END);
     ta_write_byte(w, TA_OP_END);
+    if (!ta_refuse_symbol(&reader, body, 0) || !ta_refuse_symbol(&reader, body, 2)) return false;
     ta_index_instruction(w, TA_OP_LOCAL_GET, 0);
     ta_call_intrinsic(body, TA_INTRINSIC_VALUE_TO_STRING);
     ta_index_instruction(w, TA_OP_LOCAL_SET, text);
@@ -439,6 +452,19 @@ static bool ta_source_constructs(const char *source)
 bool ta_build_dispatch(ta_compilation *compilation, const struct ta_tree_unit *unit, ta_program *program)
 {
     uint32_t definitions = program->function_count;
+    /* A generator's or async function's body is lowered only as its generic entry (lower-tree.c),
+     * so one of the program's that nothing calls gets an entry too: its early errors are reported
+     * like any function's. Not a body the compiler makes (the module steps' async body has no source
+     * text of its own), nor the library's (the drivers' modules, a builtin module's wrapper). */
+    for (uint32_t i = 0; i < program->definitions; ++i) {
+        const ta_function *fn = &program->functions[i];
+        if (!fn->generator || fn->exported || !fn->body) continue;
+        uint32_t source = fn->source + 1;
+        const uint8_t *text = compilation->sources[fn->source].text.data;
+        if (source == program->promise_source || source == program->async_generator_source ||
+            text == ta_host_source || text == ta_compiler_source) continue;
+        program->addressed[i] = true;
+    }
     bool needs_dispatch = program->needs_descriptors || program->intrinsic_slots[TA_INTRINSIC_CALL_UNARY] != 0;
     for (ta_call_site *site = program->calls; site; site = site->previous)
         if (site->function >= TA_CALL_DISPATCH) needs_dispatch = true;
@@ -480,6 +506,7 @@ bool ta_build_dispatch(ta_compilation *compilation, const struct ta_tree_unit *u
             ta_body body = {.function = fn, .generic_source = source, .lexical = lexical, .owner = i, .program = program, .writer = {&program->code, false}};
             ta_place reader = {compilation, program->sources[source->source], source->source, source->body};
             if (!ta_describe_callable((ta_emitter){&reader, &body}, source, fn)) return false;
+            if (lexical && lexical->implicit_derived) fn->argument_reach = 0; /* It passes them all to super. */
             size_t start = program->code.length;
             if (!ta_tree_function(unit, &reader, &body)) return false;
             fn->code = (ta_bytes){program->code.data + start, program->code.length - start};
@@ -604,11 +631,13 @@ static bool ta_member_prefix(const char *member, const char *name)
  * visitor's names that starts with the body's member (replaceAll reaches @@replace), or the String or Number global. */
 static bool ta_lowered_named(const ta_program *p, const char *member)
 {
-    _Static_assert(TA_WIDE_VISITOR_NAMES <= 64, "one bit per name of the wider visitor");
+    _Static_assert(TA_WIDE_VISITOR_NAMES <= 128, "one bit per name of the wider visitor");
+    /* The Proxy internal methods (Proxy.handler.ownKeys, ...) go with the proxy family (d-intrinsic-families). */
+    if (ta_member_prefix("handler.", member)) return (p->families & TA_FAMILY_PROXY) != 0;
     if (p->names_string && ta_member_prefix(member, "String")) return true;
     if (p->names_number && ta_member_prefix(member, "Number")) return true;
     for (unsigned k = 0; k < TA_WIDE_VISITOR_NAMES; ++k)
-        if ((p->wide_named >> k & 1u) && ta_member_prefix(member, ta_wide_visitor_names[k])) return true;
+        if ((p->wide_named[k / 64] >> k % 64 & 1u) && ta_member_prefix(member, ta_wide_visitor_names[k])) return true;
     return false;
 }
 
@@ -625,9 +654,28 @@ void ta_note_wide_names(ta_program *p, const ta_name_use *use)
         (ta_equal(name, ta_text("parse")) ? "jsonParse" : ta_equal(name, ta_text("stringify")) ? "jsonStringify" : NULL) : NULL;
     for (unsigned k = 0; k < TA_WIDE_VISITOR_NAMES; ++k)
         if (ta_equal(name, ta_text(ta_wide_visitor_names[k])) || (json && ta_equal(ta_text(json), ta_text(ta_wide_visitor_names[k])))) {
+            /* Object.keys, Reflect.ownKeys and the own-property listings have bodies only for a Proxy: their
+             * names link the visitor only in a program that can reach one, so map.keys() alone links nothing
+             * (ta_note_proxy_names). */
+            static const char *const proxy_only[] = {"keys", "ownKeys", "getOwnPropertyNames", "getOwnPropertySymbols",
+                "getOwnPropertyDescriptor", "getOwnPropertyDescriptors"};
+            bool gated = false;
+            for (size_t i = 0; i < sizeof proxy_only / sizeof proxy_only[0]; ++i) gated = gated || ta_equal(name, ta_text(proxy_only[i]));
+            if (gated) {
+                p->proxy_named[k / 64] |= UINT64_C(1) << k % 64;
+                continue;
+            }
             p->extended_visitors = true;
-            p->wide_named |= UINT64_C(1) << k;
+            p->wide_named[k / 64] |= UINT64_C(1) << k % 64;
         }
+}
+
+void ta_note_proxy_names(ta_program *p)
+{
+    if (!(p->families & TA_FAMILY_PROXY) || !(p->proxy_named[0] | p->proxy_named[1])) return;
+    p->wide_named[0] |= p->proxy_named[0];
+    p->wide_named[1] |= p->proxy_named[1];
+    p->extended_visitors = true;
 }
 
 static void ta_library_text(ta_buffer *units, const char *text)
@@ -652,7 +700,8 @@ void ta_library_source(ta_buffer *units)
         ta_library_text(units, name);
         ta_library_text(units, ",");
     }
-    ta_library_text(units, "String(x), Number(x)];");
+    /* Proxy links the proxy family's bodies (the Proxy internal methods, d-intrinsic-families). */
+    ta_library_text(units, "String(x), Number(x), Proxy];");
 }
 
 bool ta_build_visitors(const ta_tree_unit *unit, ta_program *p)

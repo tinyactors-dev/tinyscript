@@ -143,7 +143,7 @@ static int generator(regions memory)
     ta_tinyscript_compile_result compiled = {.image = {memory.image, IMAGE_BYTES, 0}};
     if (!check(ta_tinyscript_compile(&request, &compiled) == TA_TINYSCRIPT_OK, "compile generator")) return 0;
     ta_tinyscript_prepare_request prepare = {
-        {memory.image, compiled.image.length}, {memory.module, RUN_BYTES, 0},
+        {memory.image, compiled.image.length}, {memory.module, MODULE_BYTES, 0},
     };
     ta_tinyscript_prepare_result prepared;
     if (!check(ta_tinyscript_prepare(&prepare, &prepared) == TA_TINYSCRIPT_OK, "prepare generator")) return 0;
@@ -205,7 +205,7 @@ static int generator_arguments(regions memory)
     };
     ta_tinyscript_compile_result compiled = {.image = {memory.image, IMAGE_BYTES, 0}};
     if (!check(ta_tinyscript_compile(&request, &compiled) == TA_TINYSCRIPT_OK, "compile host generator with arguments")) return 0;
-    ta_tinyscript_prepare_request prepare = {{memory.image, compiled.image.length}, {memory.module, RUN_BYTES, 0}};
+    ta_tinyscript_prepare_request prepare = {{memory.image, compiled.image.length}, {memory.module, MODULE_BYTES, 0}};
     ta_tinyscript_prepare_result prepared;
     if (!check(ta_tinyscript_prepare(&prepare, &prepared) == TA_TINYSCRIPT_OK, "prepare host generator with arguments")) return 0;
     const ta_tinyscript_value values[2] = {{.kind = TA_TINYSCRIPT_NUMBER_VALUE, .number = 9}, {.kind = TA_TINYSCRIPT_UNDEFINED_VALUE}};
@@ -275,7 +275,7 @@ static int fuel(regions memory)
         if (!check(compiled.image.data[byte] == repeated.image.data[byte], "deterministic compiler output")) return 0;
     }
     const ta_tinyscript_prepare_request prepare = {
-        {memory.image, compiled.image.length}, {memory.module, RUN_BYTES, 0},
+        {memory.image, compiled.image.length}, {memory.module, MODULE_BYTES, 0},
     };
     ta_tinyscript_prepare_result prepared;
     if (!check(ta_tinyscript_prepare(&prepare, &prepared) == TA_TINYSCRIPT_OK, "prepare loop")) return 0;
@@ -794,10 +794,10 @@ static int native_extensible(regions memory)
 static int unsupported_reason(regions memory)
 {
     static const char source[] =
-        "export function planned() { return Atomics.load(null, 0); } "
+        "export function planned() { return Temporal.Now.instant(); } "
         "export function bare() { return Array.from.call(function () {}, [1]); }";
     static const char *const names[] = {"planned", "bare"};
-    static const char *const reasons[] = {"Atomics", ""};
+    static const char *const reasons[] = {"Temporal", ""};
     const ta_tinyscript_module *module = prepare_source(memory,
         (ta_tinyscript_source){ta_text("unsupported.js"), {(const uint8_t *)source, sizeof source - 1}});
     if (!module) return 0;
@@ -837,7 +837,7 @@ static int script_lexicals(regions memory)
         .workspace={memory.compilation, COMPILE_BYTES, 0}};
     ta_tinyscript_compile_result image = {.image={memory.image, IMAGE_BYTES, 0}};
     if (!check(ta_tinyscript_compile(&request, &image) == TA_TINYSCRIPT_OK, "compile script lexical declarations")) return 0;
-    ta_tinyscript_prepare_request prepare = {{memory.image, image.image.length}, {memory.module, RUN_BYTES, 0}};
+    ta_tinyscript_prepare_request prepare = {{memory.image, image.image.length}, {memory.module, MODULE_BYTES, 0}};
     ta_tinyscript_prepare_result module;
     ta_tinyscript_invocation *realm;
     ta_tinyscript_outcome out;
@@ -890,7 +890,7 @@ static int stored_globals(regions memory)
         .workspace = {memory.compilation, COMPILE_BYTES, 0}};
     ta_tinyscript_compile_result image = {.image = {memory.image, IMAGE_BYTES, 0}};
     if (!check(ta_tinyscript_compile(&request, &image) == TA_TINYSCRIPT_OK, "compile a script with a declare entry")) return 0;
-    ta_tinyscript_prepare_request prepare = {{memory.image, image.image.length}, {memory.module, RUN_BYTES, 0}};
+    ta_tinyscript_prepare_request prepare = {{memory.image, image.image.length}, {memory.module, MODULE_BYTES, 0}};
     ta_tinyscript_prepare_result module;
     if (!check(ta_tinyscript_prepare(&prepare, &module) == TA_TINYSCRIPT_OK, "prepare a script with a declare entry")) return 0;
     static uint8_t stored[4096], scratch[65536], name[8];
@@ -1057,6 +1057,41 @@ static int unzeroed_executor(regions memory)
         .allocator = {&count, counted_allocate, counted_release}}, &executor) == TA_TINYSCRIPT_OK &&
         ta_tinyscript_close_executor(executor) == TA_TINYSCRIPT_OK && count.blocks == 0 && count.bytes == 0,
         "an executor on a workspace of 0xff bytes closes with no block of its allocator");
+}
+
+/* An invocation with no workspace data takes a heap from its executor's allocator that grows up to
+ * the workspace's capacity, as a realm's does: a program that needs far more than the opening block
+ * finishes, and closing it gives every block back. Without an allocator it is INVALID; a ceiling
+ * too low for the program is a LIMIT. */
+static int growing_invocation(regions memory)
+{
+    const ta_tinyscript_module *module = prepare_fixture(memory, "tests/growing-invocation.js");
+    if (!module) return 0;
+    ta_tinyscript_invocation *invocation = NULL;
+    if (!check(ta_tinyscript_invoke(module, &(ta_tinyscript_invoke_request){.host_protocol = host_protocol,
+            .name = ta_text("main"), .workspace = {NULL, 64u << 20, 0}}, &invocation) == TA_TINYSCRIPT_INVALID,
+            "an invocation with no workspace data and no executor is INVALID")) return 0;
+    for (int round = 0; round < 2; ++round) {
+        heap_count count = {0};
+        ta_tinyscript_executor *executor;
+        if (!check(ta_tinyscript_open_executor(&(ta_tinyscript_executor_request){.workspace = {memory.other_frames, RUN_BYTES, 0},
+            .allocator = {&count, counted_allocate, counted_release}}, &executor) == TA_TINYSCRIPT_OK, "an executor for a growing invocation"))
+            return 0;
+        size_t ceiling = round == 0 ? (size_t)64 << 20 : (size_t)64 << 10;
+        if (!check(ta_tinyscript_invoke(module, &(ta_tinyscript_invoke_request){.host_protocol = host_protocol,
+                .name = ta_text("main"), .workspace = {NULL, ceiling, 0}, .executor = executor}, &invocation) == TA_TINYSCRIPT_OK,
+                "an invocation whose heap grows from the executor's allocator")) return 0;
+        ta_tinyscript_outcome out;
+        ta_tinyscript_status status;
+        do status = ta_tinyscript_run(invocation, 100000000, &out);
+        while (status == TA_TINYSCRIPT_YIELD);
+        bool ran = round == 0 ? status == TA_TINYSCRIPT_DONE && out.number == 228889 && count.most > (1u << 20) :
+            status == TA_TINYSCRIPT_LIMIT;
+        if (!check(ran, round == 0 ? "a growing invocation finishes past a megabyte" : "a growing invocation stops at its ceiling with LIMIT") ||
+            !check(ta_tinyscript_close_realm(invocation) == TA_TINYSCRIPT_OK && ta_tinyscript_close_executor(executor) == TA_TINYSCRIPT_OK &&
+                   count.blocks == 0 && count.bytes == 0, "closing a growing invocation gives every block back")) return 0;
+    }
+    return 1;
 }
 
 /* A realm opened without a workspace takes its heap from the executor's allocator: it opens at 1
@@ -1417,6 +1452,30 @@ static int paced_library(ta_tinyscript_invocation *realm, const heap_count *coun
 /* A compile workspace too small for the parse is LIMIT, a retry with more room, not a parser that
  * failed. The grammar takes no room (the generated parser reads its static tables in place): 16 KiB's
  * half for the parser is too small for the parse itself, 32 KiB is enough. */
+/* A compile whose workspace runs out while a function is lowered is a LIMIT, which a caller meets
+ * with a larger workspace, never a refusal ("not lowered yet"): every size from too small to enough. */
+static int lowering_workspace(regions memory)
+{
+    static const uint8_t filename[] = "queue.js";
+    char source[4096];
+    size_t length = (size_t)snprintf(source, sizeof source, "export function drain(queue, events) {\n  const done = [];\n");
+    for (int i = 0; i < 10; ++i)
+        length += (size_t)snprintf(source + length, sizeof source - length,
+            "  if (events?.length > %d) { queue.push(...events, ...[%d]); done.push(...queue.slice(%d)); }\n", i, i, i);
+    length += (size_t)snprintf(source + length, sizeof source - length, "  return done.length;\n}\n");
+    ta_tinyscript_source input = {{filename, sizeof filename - 1}, {(const uint8_t *)source, length}};
+    bool compiled_once = false;
+    for (size_t size = 16u << 10; size <= COMPILE_BYTES; size += size / 4) {
+        ta_tinyscript_compile_result compiled = {.image = {memory.image, IMAGE_BYTES, 0}};
+        ta_tinyscript_status status = ta_tinyscript_compile(&(ta_tinyscript_compile_request){.sources = &input, .source_count = 1,
+            .workspace = {memory.compilation, size, 0}}, &compiled);
+        if (!check(status == TA_TINYSCRIPT_OK || status == TA_TINYSCRIPT_LIMIT, "a lowering short of workspace is LIMIT, not a refusal"))
+            return 0;
+        compiled_once = compiled_once || status == TA_TINYSCRIPT_OK;
+    }
+    return check(compiled_once, "the lowering sweep's largest workspace compiles");
+}
+
 static int small_compile_workspace(regions memory)
 {
     static const uint8_t filename[] = "order.js", source[] = "export function total(): number { return 3; }";
@@ -2461,7 +2520,7 @@ static int retained_realm(regions memory)
                ta_tinyscript_read_exception(realm, &room, &thrown) == TA_TINYSCRIPT_OK &&
                ta_equal(thrown.name, (ta_bytes){(const uint8_t *)u"TypeError", 18}) &&
                ta_equal(thrown.message, (ta_bytes){(const uint8_t *)u"disconnected", 24}) &&
-               ta_equal(thrown.file, ta_text("tests/realm.ts")) && thrown.line == 29 && thrown.column == 34,
+               ta_equal(thrown.file, ta_text("tests/realm.ts")) && thrown.line == 29 && thrown.column == 40,
                "an uncaught error reads as its name, message, file, line and column")) return 0;
     if (!check(run_export(realm, (export_call){.name = "failWithType"}, &out) == TA_TINYSCRIPT_THROWN &&
                ta_tinyscript_collect(realm, scratch, &after) == TA_TINYSCRIPT_OK &&
@@ -2652,7 +2711,7 @@ static int literal_images(regions memory)
         .sources = &input, .source_count = 1, .workspace = {memory.compilation, COMPILE_BYTES, 0}};
     ta_tinyscript_compile_result code = {.image = {memory.image, IMAGE_BYTES, 0}};
     if (!check(ta_tinyscript_compile(&request, &code) == TA_TINYSCRIPT_OK, "compile record descriptor")) return 0;
-    ta_tinyscript_prepare_request prepare = {{code.image.data, code.image.length}, {memory.module, RUN_BYTES, 0}};
+    ta_tinyscript_prepare_request prepare = {{code.image.data, code.image.length}, {memory.module, MODULE_BYTES, 0}};
     ta_tinyscript_prepare_result image;
     /* Edit specific WASM encodings in a known-good compiler-produced image. */
     ta_bytes section = ta_text("tinyscript.layouts");
@@ -2696,7 +2755,7 @@ static int typed_exports(regions memory)
         .sources = &input, .source_count = 1, .workspace = {memory.compilation, COMPILE_BYTES, 0}};
     ta_tinyscript_compile_result code = {.image = {memory.image, IMAGE_BYTES, 0}};
     if (!check(ta_tinyscript_compile(&request, &code) == TA_TINYSCRIPT_OK, "compile managed exports")) return 0;
-    ta_tinyscript_prepare_request prepare = {{code.image.data, code.image.length}, {memory.module, RUN_BYTES, 0}};
+    ta_tinyscript_prepare_request prepare = {{code.image.data, code.image.length}, {memory.module, MODULE_BYTES, 0}};
     ta_tinyscript_prepare_result image;
     if (!check(ta_tinyscript_prepare(&prepare, &image) == TA_TINYSCRIPT_OK, "validate typed export ABI")) return 0;
     if (!dynamic_roundtrip(image.module, memory)) return 0;
@@ -2758,7 +2817,7 @@ static int exact_wasm_words(regions memory)
         10,28,2,4,0,32,0,11,
         21,1,1,126,32,0,16,0,33,1,2,126,66,42,32,1,191,189,12,0,11,11
     };
-    ta_tinyscript_prepare_request prepare = {{module, sizeof module}, {memory.module, RUN_BYTES, 0}};
+    ta_tinyscript_prepare_request prepare = {{module, sizeof module}, {memory.module, MODULE_BYTES, 0}};
     ta_tinyscript_prepare_result image;
     if (!check(ta_tinyscript_prepare(&prepare, &image) == TA_TINYSCRIPT_OK, "prepare two i64 functions")) return 0;
     ta_tinyscript_invoke_request request = {.host_protocol = host_protocol, 
@@ -2809,7 +2868,7 @@ static int wasm_globals(regions memory)
         7,8,1,4,'s','t','e','p',0,0,
         10,14,1,12,0,35,0,35,1,106,36,1,35,1,183,11
     };
-    ta_tinyscript_prepare_request prepare = {{bytes, sizeof bytes}, {memory.module, RUN_BYTES, 0}};
+    ta_tinyscript_prepare_request prepare = {{bytes, sizeof bytes}, {memory.module, MODULE_BYTES, 0}};
     ta_tinyscript_prepare_result module;
     ta_tinyscript_invocation *a, *b;
     ta_buffer first = {memory.frames, RUN_BYTES, 0}, second = {memory.other_frames, RUN_BYTES, 0};
@@ -2902,7 +2961,7 @@ static int image_sections(regions memory)
         7,8,1,4,'m','a','i','n',0,0,
         10,13,1,11,0,68,0,0,0,0,0,0,69,64,11
     };
-    ta_tinyscript_prepare_request prepare = {{bytes, sizeof bytes}, {memory.module, RUN_BYTES, 0}};
+    ta_tinyscript_prepare_request prepare = {{bytes, sizeof bytes}, {memory.module, MODULE_BYTES, 0}};
     ta_tinyscript_prepare_result module;
     if (!check(ta_tinyscript_prepare(&prepare, &module) == TA_TINYSCRIPT_INVALID && module.diagnostic.message &&
                strcmp(module.diagnostic.message, "unknown image section tinyscript.future") == 0,
@@ -2977,7 +3036,7 @@ static int many_functions(regions memory)
     memcpy(body.data + body.length, main_code, code.length);
     body.length += code.length;
     wasm_section(&out, 10, &body);
-    ta_tinyscript_prepare_request prepare = {{image, out.length}, {memory.module, RUN_BYTES, 0}};
+    ta_tinyscript_prepare_request prepare = {{image, out.length}, {memory.module, MODULE_BYTES, 0}};
     ta_tinyscript_prepare_result module;
     ta_tinyscript_invocation *realm;
     ta_tinyscript_outcome result;
@@ -2997,7 +3056,7 @@ static int wasm_start(regions memory)
         7,8,1,4,'s','t','e','p',0,1,8,1,0,
         10,21,2,6,0,65,40,36,0,11,12,0,35,0,65,1,106,36,0,35,0,183,11
     };
-    ta_tinyscript_prepare_request prepare = {{bytes, sizeof bytes}, {memory.module, RUN_BYTES, 0}};
+    ta_tinyscript_prepare_request prepare = {{bytes, sizeof bytes}, {memory.module, MODULE_BYTES, 0}};
     ta_tinyscript_prepare_result module;
     ta_tinyscript_invocation *realm;
     ta_buffer workspace = {memory.frames, RUN_BYTES, 0};
@@ -3045,7 +3104,7 @@ static int wasm_memory(regions memory)
         19,0,65,255,255,3,65,42,54,0,0,65,255,255,3,40,0,0,184,11,
         11,15,2,0,65,4,11,2,1,2,2,0,65,5,11,1,40,
     };
-    ta_tinyscript_prepare_request prepare = {{bytes, sizeof bytes}, {memory.module, RUN_BYTES, 0}};
+    ta_tinyscript_prepare_request prepare = {{bytes, sizeof bytes}, {memory.module, MODULE_BYTES, 0}};
     ta_tinyscript_prepare_result module;
     ta_tinyscript_invocation *a, *b;
     ta_buffer first = {memory.frames, RUN_BYTES, 0}, second = {memory.other_frames, RUN_BYTES, 0};
@@ -3105,7 +3164,7 @@ static int wasm_numbers(regions memory)
         image[33] = (uint8_t)(4 + n);
         ta_copy(image + body, cases[i].ops, n);
         image[body + n] = 0x0b;
-        ta_tinyscript_prepare_request prepare = {{image, body + n + 1}, {memory.module, RUN_BYTES, 0}};
+        ta_tinyscript_prepare_request prepare = {{image, body + n + 1}, {memory.module, MODULE_BYTES, 0}};
         ta_tinyscript_prepare_result module;
         ta_tinyscript_invoke_request request = {.host_protocol = host_protocol, .name = ta_text("main"), .arguments = &cases[i].input,
             .argument_count = 1, .workspace = {memory.frames, RUN_BYTES, 0}};
@@ -3135,7 +3194,7 @@ static int indirect_calls(regions memory)
         9,21,2,2,1,65,1,11,0,3,1,0,2,6,1,65,4,11,112,1,208,112,11,
         10,21,2,11,0,68,0,0,0,0,0,128,49,64,11,7,0,32,0,17,0,1,11,
     };
-    ta_tinyscript_prepare_request prepare = {{bytes, sizeof bytes}, {memory.module, RUN_BYTES, 0}};
+    ta_tinyscript_prepare_request prepare = {{bytes, sizeof bytes}, {memory.module, MODULE_BYTES, 0}};
     ta_tinyscript_prepare_result image;
     if (!check(ta_tinyscript_prepare(&prepare, &image) == TA_TINYSCRIPT_OK, "prepare two function tables")) return 0;
     for (int i = -1; i < 6; ++i) {
@@ -3243,12 +3302,12 @@ static int clock_sequence_v1(ta_tinyscript_invocation *first, ta_tinyscript_invo
                ta_tinyscript_reply(first, (ta_bytes){output_reply, sizeof output_reply}) == TA_TINYSCRIPT_OK,
                "accept first log")) return 0;
     static const uint8_t integer_request[] = {0x84, 0x01, 0x03, 0x6d,
-        'c', 'o', 'n', 's', 'o', 'l', 'e', '.', 'w', 'r', 'i', 't', 'e', 0x81, 0xc3, 0x40};
+        'c', 'o', 'n', 's', 'o', 'l', 'e', '.', 'w', 'r', 'i', 't', 'e', 0x81, 0x43, '-', '1', 'n'};
     static const uint8_t integer_reply[] = {0x83, 0x01, 0x03, 0xf6};
     if (!check(ta_tinyscript_run(first, 1000, &outcome) == TA_TINYSCRIPT_EFFECT &&
                ta_equal(outcome.message, (ta_bytes){integer_request, sizeof integer_request}) &&
                ta_tinyscript_reply(first, (ta_bytes){integer_reply, sizeof integer_reply}) == TA_TINYSCRIPT_OK,
-               "encode minus one as an empty tag-3 magnitude")) return 0;
+               "a bigint is logged as its formatted text, -1n")) return 0;
     if (!check(ta_tinyscript_run(first, 1000, &outcome) == TA_TINYSCRIPT_EFFECT &&
                check_request(outcome, "random.next", (ta_wire_reply){.id = 4}), "request random")) return 0;
     if (!check(reply(first, (ta_wire_reply){4, {TA_WIRE_NUMBER, 1, {0}}}) == TA_TINYSCRIPT_INVALID &&
@@ -3296,10 +3355,10 @@ static int clock_sequence_v2(ta_tinyscript_invocation *first, ta_tinyscript_invo
                ta_tinyscript_reply(first, (ta_bytes){output_reply, sizeof output_reply}) == TA_TINYSCRIPT_INVALID,
                "a log is a notification, which refuses a reply")) return 0;
     static const uint8_t integer_notification[] = {0x83, 0x04, 0x6d,
-        'c', 'o', 'n', 's', 'o', 'l', 'e', '.', 'w', 'r', 'i', 't', 'e', 0x81, 0xc3, 0x40};
+        'c', 'o', 'n', 's', 'o', 'l', 'e', '.', 'w', 'r', 'i', 't', 'e', 0x81, 0x43, '-', '1', 'n'};
     if (!check(ta_tinyscript_run(first, 1000, &outcome) == TA_TINYSCRIPT_NOTIFY &&
                ta_equal(outcome.message, (ta_bytes){integer_notification, sizeof integer_notification}),
-               "encode minus one as an empty tag-3 magnitude")) return 0;
+               "a bigint is logged as its formatted text, -1n")) return 0;
     if (!check(ta_tinyscript_run(first, 1000, &outcome) == TA_TINYSCRIPT_EFFECT && outcome.request == 2 &&
                check_request(outcome, "random.next", (ta_wire_reply){.id = 2}), "request random")) return 0;
     if (!check(reply(first, (ta_wire_reply){2, {TA_WIRE_NUMBER, 1, {0}}}) == TA_TINYSCRIPT_INVALID &&
@@ -3334,7 +3393,7 @@ static int run_all(void)
     };
     ta_tinyscript_compile_result compiled = {.image = {image, IMAGE_BYTES, 0}};
     if (!check(ta_tinyscript_compile(&request, &compiled) == TA_TINYSCRIPT_OK, "compile")) return 1;
-    ta_tinyscript_prepare_request prepare = {{image, compiled.image.length}, {module, RUN_BYTES, 0}};
+    ta_tinyscript_prepare_request prepare = {{image, compiled.image.length}, {module, MODULE_BYTES, 0}};
     ta_tinyscript_prepare_result prepared;
     if (!check(ta_tinyscript_prepare(&prepare, &prepared) == TA_TINYSCRIPT_OK, "prepare")) return 1;
 
@@ -3346,7 +3405,7 @@ static int run_all(void)
     if (!check(ta_tinyscript_invoke(prepared.module, &invoke, &second) == TA_TINYSCRIPT_OK, "start second")) return 1;
     if (!(host_protocol == 2 ? clock_sequence_v2(first, second) : clock_sequence_v1(first, second))) return 1;
     regions memory = {compilation, image, module, frames, other_frames, compiler};
-    if (!uri_workspace() || !unicode_boundary() || !unzeroed_executor(memory) || !growing_heap(memory) || !runtime_compiler(memory) || !library_image(memory) || !library_stub(memory) || !small_compile_workspace(memory) || !alternating_heap(memory) || !layouts_across_swaps(memory) || !string_room(memory) || !packed_at_park(memory) || !call_depth(memory) || !current_session_calls(memory) || !closed_while_current(memory) || !next_driven_generators(memory) || !paused_matches(memory) || !pinned_and_young(memory) || !number_text_in_packed_heap(memory) || !kept_well_known_roots(memory) || !global_environment(memory) || !image_isolation(memory) || !boxed_roots(memory) || !host_globals(memory) || !supplied_layouts(memory) || !effect_natives(memory) || !date_policies(memory) || !function_property_roots(memory) || !retained_session_records(memory, "sessions", "inspect") || !retained_session_records(memory, "connections", "inspectConnections") || !script_units(memory) || !session_variables(memory) || !compiled_session_variables(memory) || !native_extensible(memory) || !unsupported_reason(memory) || !script_lexicals(memory) || !stored_globals(memory) || !host_request(memory) || !request_files(memory) || !aggregate_effects(memory) || !collection(memory) || !weak_collection(memory) || !weak_reference_jobs(memory) || !structured_slots(memory) || !retained_realm(memory) || !module_binding_roots(memory) || !module_evaluation(memory) || !indirect_calls(memory) || !wasm_start(memory) || !many_functions(memory) || !wasm_globals(memory) || !image_sections(memory) || !module_namespace(memory) || !wasm_memory(memory) || !wasm_numbers(memory) || !exact_wasm_words(memory) || !literal_images(memory) || !typed_exports(memory) || !generator(memory) || !generator_arguments(memory) || !generator_cleanup(memory) || !fuel(memory) || !abandoned_runs(memory)) return 1;
+    if (!uri_workspace() || !unicode_boundary() || !unzeroed_executor(memory) || !growing_heap(memory) || !growing_invocation(memory) || !runtime_compiler(memory) || !library_image(memory) || !library_stub(memory) || !small_compile_workspace(memory) || !lowering_workspace(memory) || !alternating_heap(memory) || !layouts_across_swaps(memory) || !string_room(memory) || !packed_at_park(memory) || !call_depth(memory) || !current_session_calls(memory) || !closed_while_current(memory) || !next_driven_generators(memory) || !paused_matches(memory) || !pinned_and_young(memory) || !number_text_in_packed_heap(memory) || !kept_well_known_roots(memory) || !global_environment(memory) || !image_isolation(memory) || !boxed_roots(memory) || !host_globals(memory) || !supplied_layouts(memory) || !effect_natives(memory) || !date_policies(memory) || !function_property_roots(memory) || !retained_session_records(memory, "sessions", "inspect") || !retained_session_records(memory, "connections", "inspectConnections") || !script_units(memory) || !session_variables(memory) || !compiled_session_variables(memory) || !native_extensible(memory) || !unsupported_reason(memory) || !script_lexicals(memory) || !stored_globals(memory) || !host_request(memory) || !request_files(memory) || !aggregate_effects(memory) || !collection(memory) || !weak_collection(memory) || !weak_reference_jobs(memory) || !structured_slots(memory) || !retained_realm(memory) || !module_binding_roots(memory) || !module_evaluation(memory) || !indirect_calls(memory) || !wasm_start(memory) || !many_functions(memory) || !wasm_globals(memory) || !image_sections(memory) || !module_namespace(memory) || !wasm_memory(memory) || !wasm_numbers(memory) || !exact_wasm_words(memory) || !literal_images(memory) || !typed_exports(memory) || !generator(memory) || !generator_arguments(memory) || !generator_cleanup(memory) || !fuel(memory) || !abandoned_runs(memory)) return 1;
     free(compiler);
     free(other_frames);
     free(frames);

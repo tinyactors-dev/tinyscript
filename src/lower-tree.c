@@ -15,6 +15,7 @@ enum { TA_TREE_FRAMES = 4096, TA_TREE_VALUES = 4096 };
 static const ta_tree_case ta_tree_frame_rows[] = {
     {TA_GRAMMAR_line_comment, TA_TREE_OPAQUE, NULL, NULL},
     {TA_GRAMMAR_block_comment, TA_TREE_OPAQUE, NULL, NULL},
+    {TA_GRAMMAR_html_comment, TA_TREE_OPAQUE, NULL, NULL}, /* A Script's; a module refuses it (binding.c). */
     {TA_GRAMMAR_Space, TA_TREE_OPAQUE, NULL, NULL},
     {TA_GRAMMAR_TOKEN_LEFT_PARENTHESIS, TA_TREE_WALKED, NULL, NULL},
     {TA_GRAMMAR_TOKEN_RIGHT_PARENTHESIS, TA_TREE_WALKED, NULL, NULL},
@@ -914,7 +915,12 @@ static uint32_t ta_tree_build(ta_tree_lowering *lowering, const tinyparse_tree_c
         if (!ends && type != TA_VOID) type = TA_DYNAMIC;
         if (type == TA_NULL) type = TA_DYNAMIC;
         function->result_type = type;
-    } else if (!ends && function->result_type != TA_VOID && function->result_type != TA_DYNAMIC) return 0;
+    } else if (!ends && function->result_type != TA_VOID && function->result_type != TA_DYNAMIC) {
+        /* A body typed to give a number, a string or a boolean that can end without a return would give
+         * undefined, which its type cannot hold (tsc refuses it too: a missing ending return). */
+        ta_tree_unsupported(lowering, &body, "a function typed to return a scalar must return a value on all normal paths");
+        return 0;
+    }
     ir->result = function->result_type;
     uint32_t root = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_IR_NEVER});
     ta_ir_attach(ir, root, prologue);
@@ -934,6 +940,16 @@ static uint32_t ta_tree_build(ta_tree_lowering *lowering, const tinyparse_tree_c
     /* After a body's last return, as every body ends: the call inliner reads it. */
     ta_ir_attach(ir, root, ta_ir_unreachable(ir, (ta_ir_unreachable_fields){0}));
     return ta_tree_class_returns(lowering) ? root : 0;
+}
+
+bool ta_tree_exhausted(ta_place *reader, const ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *whole)
+{
+    ta_compilation *compilation = reader->compilation;
+    compilation->status = TA_TINYSCRIPT_OK;
+    *compilation->diagnostic = (ta_tinyscript_diagnostic){0};
+    const tinyparse_tree_cursor_storage *at = lowering->has_refused ? &lowering->refused : whole;
+    reader->offset = tinyparse_tree_cursor_start_byte((const tinyparse_tree_cursor *)at);
+    return ta_limit(reader, "compilation workspace exhausted");
 }
 
 bool ta_tree_unlowered_at(const ta_tree_unlowered *error, const tinyparse_tree_cursor_storage *node)
@@ -1050,7 +1066,7 @@ static bool ta_tree_attempt(ta_tree_lowering *lowering, const tinyparse_tree_cur
     ta_arena *arena = body->program->scratch;
     size_t top = arena->capacity;
     uint8_t *stacks = ta_grow_table(arena, (ta_bytes){0}, TA_TREE_FRAMES * sizeof(ta_tree_frame) + TA_TREE_VALUES * sizeof(uint32_t));
-    if (stacks == NULL) return false;
+    if (stacks == NULL) return lowering->ir.exhausted = true, false; /* LIMIT, never "not lowered yet". */
     size_t bottom = arena->capacity;
     lowering->frames = (ta_tree_frame *)stacks;
     lowering->values = (uint32_t *)(stacks + TA_TREE_FRAMES * sizeof(ta_tree_frame));
@@ -1068,6 +1084,7 @@ static bool ta_tree_attempt(ta_tree_lowering *lowering, const tinyparse_tree_cur
     written = written && !body->writer.failed && lowering->compilation->status == TA_TINYSCRIPT_OK;
     if (!written) body->function->inline_nodes = NULL;
     body->place = saved;
+    lowering->image_full = body->writer.failed;
     ta_ir_end(&lowering->ir);
     /* The stacks went first at the top; given back when nothing took the top since. */
     if (arena->capacity == bottom) arena->capacity = top;
@@ -1127,6 +1144,11 @@ bool ta_tree_function(const ta_tree_unit *unit, ta_place *reader, ta_body *body)
         if (ta_tree_attempt(&lowering, &declaration)) return true;
         if (compilation->status != TA_TINYSCRIPT_OK && compilation->status != TA_TINYSCRIPT_UNSUPPORTED) return false;
         ta_restore_emission(body, &mark);
+        if (lowering.ir.exhausted) return ta_tree_exhausted(reader, &lowering, &declaration);
+        if (lowering.image_full) { /* The image's buffer ran out: a LIMIT too, which compiler.c names. */
+            compilation->status = TA_TINYSCRIPT_LIMIT;
+            return false;
+        }
         if (lowering.early) { /* An early error, or a refusal with its reason, stands whatever the types. */
             compilation->status = TA_TINYSCRIPT_OK;
             reader->offset = tinyparse_tree_cursor_start_byte((const tinyparse_tree_cursor *)&lowering.refused);

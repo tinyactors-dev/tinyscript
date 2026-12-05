@@ -139,6 +139,7 @@ struct ta_tree_lowering {
     ta_tree_local locals[TA_MAX_LOCALS];
     uint32_t local_count;
     uint32_t arguments; /* The arguments object's slot, one-based; 0 when the function makes none. */
+    uint32_t overflow; /* The slot of the arguments past the width (d-call-overflow), one-based; 0 when it takes none. */
     uint8_t returns; /* The type the returns give so far, 0 before the first. */
     ta_tree_widening *widening; /* The bindings this function lowers as dynamic, kept across its lowerings. */
     tinyparse_tree_cursor_storage refused; /* The first node whose case refused, for the error. */
@@ -166,6 +167,7 @@ struct ta_tree_lowering {
     uint32_t dead_read_count;
     uint32_t parameter_zone; /* Where the parameters' dead zone begins (ta_tree_prologue); UINT32_MAX for none. */
     ta_tree_frame *top_using; /* A module's top level with using declarations: the frame holding its resources, or NULL. */
+    bool image_full; /* The last attempt's code found its writer full: a LIMIT (ta_tree_function). */
     uint32_t spare[TA_TREE_SPARE]; /* Frame slots no pattern or statement uses any more (ta_tree_take_temporary). */
     /* The frame slots every new Map(x) and its kin, and every spread of an iterable, of the function
      * share for the iterator protocol (ta_tree_collection_from, ta_tree_spread): that code runs no
@@ -250,6 +252,9 @@ bool ta_tree_sloppy_this(const ta_tree_lowering *lowering);
 uint32_t ta_tree_frame_full(ta_tree_lowering *lowering);
 /* The diagnostic of a lowering that kept a message: an early error, a limit, or a refusal. */
 bool ta_tree_report(const ta_place *reader, const ta_tree_lowering *lowering);
+/* A lowering whose IR ran out of the compilation's arena: LIMIT at the node it stopped at (a larger
+ * workspace compiles it), never "not lowered yet". */
+bool ta_tree_exhausted(ta_place *reader, const ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *whole);
 
 /* lower-tree-function.c: what runs before the function's body (its statement_block at body), its
  * hoisted function declarations, as one statement in *prologue (0 for none); false refuses. */
@@ -447,6 +452,9 @@ uint32_t ta_tree_name_string(ta_tree_lowering *lowering, const tinyparse_tree_cu
 typedef struct {
     uint32_t object, key;
 } ta_tree_reference;
+/* Whether node is a chain whose every tail is TypeScript's non-null assertion (x!, x!!), which
+ * erases; its head in *head then. */
+bool ta_tree_bang_only(const ta_syntax *syntax, const tinyparse_tree_cursor_storage *node, tinyparse_tree_cursor_storage *head);
 /* The member target at node (member_or_call: o.name, o[key], o any chain of property reads): its
  * object with every tail but the last read, and the last tail's key, not read. A dot's key is its
  * name's constant (ta_tree_name_string), an index's key its value as it is. false when node is not

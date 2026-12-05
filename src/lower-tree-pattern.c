@@ -419,6 +419,22 @@ static bool ta_pattern_prepare(ta_pattern_walk *walk, const tinyparse_tree_curso
 
 /* A target's node with what wraps it taken off: a binding target's name or pattern, and in an
  * assignment the parentheses around a name or a member. */
+/* A TypeScript assertion, x as T or x satisfies T (an expression whose last child past trivia is its
+ * assertion_suffix): node moves to x, and true. */
+static bool ta_pattern_asserted_expression(const ta_pattern_walk *walk, tinyparse_tree_cursor_storage *node)
+{
+    tinyparse_tree_cursor_storage last = *node;
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&last;
+    if (!tinyparse_tree_cursor_goto_last_child(cursor)) return false;
+    while (ta_trivia_symbol(ta_pattern_symbol(walk, &last)))
+        if (!tinyparse_tree_cursor_goto_previous_sibling(cursor)) return false;
+    if (ta_pattern_symbol(walk, &last) != TA_GRAMMAR_assertion_suffix) return false;
+    tinyparse_tree_cursor_storage first = *node;
+    if (!ta_pattern_first_child(walk, &first)) return false;
+    *node = first;
+    return true;
+}
+
 static void ta_pattern_unwrap(const ta_pattern_walk *walk, tinyparse_tree_cursor_storage *target)
 {
     for (;;) {
@@ -427,11 +443,15 @@ static void ta_pattern_unwrap(const ta_pattern_walk *walk, tinyparse_tree_cursor
             ta_pattern_first_child(walk, target);
             continue;
         }
+        /* x! in an assignment pattern ([x!] = v): the assertion erases. */
+        if (walk->kind == TA_TREE_BIND_ASSIGN && ta_tree_bang_only(walk->lowering->syntax, target, target)) continue;
         if (symbol != TA_GRAMMAR_parenthesized_expression || walk->kind != TA_TREE_BIND_ASSIGN) return;
         tinyparse_tree_cursor_storage inner = *target;
         if (!ta_pattern_first_child(walk, &inner)) return;
         while (ta_pattern_symbol(walk, &inner) == TA_GRAMMAR_TOKEN_LEFT_PARENTHESIS)
             if (!tinyparse_tree_cursor_goto_next_sibling((tinyparse_tree_cursor *)&inner)) return;
+        /* TypeScript's (x as T) and (x satisfies T) erase to x. */
+        while (ta_pattern_asserted_expression(walk, &inner)) {}
         ta_grammar_symbol within = ta_pattern_symbol(walk, &inner);
         /* ([a]) = v is not a pattern: only a name or a member may be parenthesized. */
         if (within != TA_GRAMMAR_identifier && within != TA_GRAMMAR_member_or_call && within != TA_GRAMMAR_parenthesized_expression) return;
@@ -509,15 +529,43 @@ static bool ta_pattern_optional_chain(const ta_pattern_walk *walk, const tinypar
     return false;
 }
 
-/* An element's target that is not a name, a pattern or (in an assignment) a member: an early error
- * where the grammar says it is one (13.15.1: a parenthesized pattern or expression, an optional
- * chain, a rest with an initializer), else a refusal. False either way. */
+/* Whether a member chain ends in a call (f(), a.b(), a.b``): a value, never an assignment target. */
+static bool ta_pattern_call_chain(const ta_pattern_walk *walk, const tinyparse_tree_cursor_storage *target)
+{
+    tinyparse_tree_cursor_storage link = *target;
+    bool call = false;
+    for (bool more = ta_pattern_first_child(walk, &link); more; more = tinyparse_tree_cursor_goto_next_sibling((tinyparse_tree_cursor *)&link)) {
+        if (ta_pattern_symbol(walk, &link) != TA_GRAMMAR_call_tail) continue;
+        tinyparse_tree_cursor_storage token = link;
+        ta_grammar_symbol first = ta_pattern_first_child(walk, &token) ? ta_pattern_symbol(walk, &token) : TA_GRAMMAR_call_tail;
+        /* TypeScript's a! and a<T> are erased: they leave the chain what it was. */
+        if (first == TA_GRAMMAR_non_null_bang || first == TA_GRAMMAR_type_arguments_instantiation) continue;
+        call = first != TA_GRAMMAR_TOKEN_DOT && first != TA_GRAMMAR_TOKEN_LEFT_BRACKET && first != TA_GRAMMAR_TOKEN_QUESTION_DOT;
+    }
+    return call;
+}
+
+/* Whether a target is TypeScript's assertion of one (a!, a as T, a satisfies T, <T>a), which this
+ * compiler does not take as a target: refused, not an early error. */
+static bool ta_pattern_asserted(const ta_pattern_walk *walk, const tinyparse_tree_cursor_storage *target)
+{
+    tinyparse_tree_cursor_storage child = *target;
+    ta_grammar_symbol symbol = ta_pattern_symbol(walk, target);
+    for (bool more = ta_pattern_first_child(walk, &child); more; more = tinyparse_tree_cursor_goto_next_sibling((tinyparse_tree_cursor *)&child))
+        symbol = ta_pattern_symbol(walk, &child);
+    ta_grammar_symbol own = ta_pattern_symbol(walk, target);
+    return own == TA_GRAMMAR_type_assertion || symbol == TA_GRAMMAR_non_null_bang || symbol == TA_GRAMMAR_assertion_suffix ||
+        symbol == TA_GRAMMAR_as || symbol == TA_GRAMMAR_satisfies || own == TA_GRAMMAR_as || own == TA_GRAMMAR_satisfies;
+}
+
+/* An element's target that is not a name, a pattern or (in an assignment) a member: in an
+ * assignment an early error (13.15.1: AssignmentTargetType of anything else is invalid: a call,
+ * import.meta, an operator, a literal, a parenthesized pattern, an optional chain, a rest with an
+ * initializer), but TypeScript's assertions, which are refused; in a binding a refusal (the grammar
+ * takes only names and patterns there). False either way. */
 static bool ta_pattern_bad_target(ta_pattern_walk *walk, const ta_pattern_element *element)
 {
-    ta_grammar_symbol target = ta_pattern_symbol(walk, &element->target);
-    bool invalid = walk->kind == TA_TREE_BIND_ASSIGN &&
-        (target == TA_GRAMMAR_parenthesized_expression || (element->rest && target == TA_GRAMMAR_assignment_expression) ||
-         (target == TA_GRAMMAR_member_or_call && ta_pattern_optional_chain(walk, &element->target)));
+    bool invalid = walk->kind == TA_TREE_BIND_ASSIGN && !ta_pattern_asserted(walk, &element->target);
     return invalid ? ta_tree_early_error(walk->lowering, &element->target, "Invalid destructuring assignment target") : false;
 }
 
@@ -973,7 +1021,8 @@ static bool ta_pattern_advance(ta_pattern_walk *walk)
     ta_grammar_symbol target = ta_pattern_symbol(walk, &element.target);
     if (!nested && target != TA_GRAMMAR_identifier && !(walk->kind == TA_TREE_BIND_ASSIGN && target == TA_GRAMMAR_member_or_call))
         return ta_pattern_bad_target(walk, &element);
-    if (!nested && target == TA_GRAMMAR_member_or_call && ta_pattern_optional_chain(walk, &element.target))
+    if (!nested && target == TA_GRAMMAR_member_or_call &&
+        (ta_pattern_optional_chain(walk, &element.target) || ta_pattern_call_chain(walk, &element.target)))
         return ta_pattern_bad_target(walk, &element);
     ta_pattern_reference reference;
     if (!nested && !ta_pattern_prepare(walk, &element.target, &reference)) return false;

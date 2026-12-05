@@ -509,6 +509,18 @@ static uint32_t ta_tree_rest_array(ta_tree_lowering *lowering, uint32_t index, u
         ta_tree_prologue_add(lowering, prologue, ta_ir_if(ir, (ta_ir_if_fields){.type = TA_VOID, .condition = supplied,
             .consequent = ta_ir_then(ir, (ta_ir_then_fields){.body = {&append, 1}})}));
     }
+    if (lowering->overflow) {
+        /* The arguments past the width, which every lane above was supplied before (ta_tree_overflow_take). */
+        uint32_t past = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_I32_GT_S, .type = TA_BOOLEAN,
+            .left = ta_ir_local_get(ir, (ta_ir_local_get_fields){.local = arity + 3, .type = TA_BOOLEAN}),
+            .right = ta_ir_i32_const(ir, (ta_ir_i32_const_fields){.i32 = (int32_t)arity, .type = TA_BOOLEAN})});
+        uint32_t appended[2] = {ta_ir_local_get(ir, (ta_ir_local_get_fields){.local = list, .type = TA_ARRAY}),
+                                ta_ir_box(ir, ta_ir_local_get(ir, (ta_ir_local_get_fields){.local = lowering->overflow - 1, .type = TA_ARRAY}), 0)};
+        uint32_t append = ta_ir_drop(ir, (ta_ir_drop_fields){.value = ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){
+            .intrinsic = TA_INTRINSIC_ARRAY_CONCAT_ITEM, .type = TA_BOOLEAN, .arguments = {appended, 2}})});
+        ta_tree_prologue_add(lowering, prologue, ta_ir_if(ir, (ta_ir_if_fields){.type = TA_VOID, .condition = past,
+            .consequent = ta_ir_then(ir, (ta_ir_then_fields){.body = {&append, 1}})}));
+    }
     return ta_ir_local_get(ir, (ta_ir_local_get_fields){.local = list, .type = TA_ARRAY});
 }
 
@@ -762,6 +774,29 @@ static uint32_t ta_tree_intrinsic(ta_tree_lowering *lowering, const ta_ir_call_i
     return ta_ir_call_intrinsic(&lowering->ir, *call);
 }
 
+/* A generic entry that reads its arguments or has a rest parameter takes the arguments past its
+ * width first in its prologue, when its count is past it (d-call-overflow): the array its dispatch
+ * left, before any of its code can make another call. */
+static bool ta_tree_overflow_take(ta_tree_lowering *lowering, uint32_t *prologue)
+{
+    lowering->overflow = 0;
+    const ta_function *source = lowering->body->generic_source;
+    if (!source || (!source->names_arguments && !source->rest_parameter)) return true;
+    uint32_t slot = ta_tree_frame_slot(lowering, TA_ARRAY);
+    if (slot == UINT32_MAX) return false;
+    ta_ir *ir = &lowering->ir;
+    uint32_t arity = lowering->body->program->arity;
+    uint32_t past = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_I32_GT_S, .type = TA_BOOLEAN,
+        .left = ta_ir_local_get(ir, (ta_ir_local_get_fields){.local = arity + 3, .type = TA_BOOLEAN}),
+        .right = ta_ir_i32_const(ir, (ta_ir_i32_const_fields){.i32 = (int32_t)arity, .type = TA_BOOLEAN})});
+    uint32_t take = ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = slot, .variable = TA_ARRAY,
+        .value = ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_CALL_OVERFLOW, .type = TA_ARRAY})});
+    ta_tree_prologue_add(lowering, prologue, ta_ir_if(ir, (ta_ir_if_fields){.type = TA_VOID, .condition = past,
+        .consequent = ta_ir_then(ir, (ta_ir_then_fields){.body = {&take, 1}})}));
+    lowering->overflow = slot + 1;
+    return !ir->failed;
+}
+
 /* A function that names arguments makes its arguments object in its prologue, before its
  * parameters are bound (10.2.11 step 22; CreateUnmappedArgumentsObject, 10.4.4.6): the lanes the
  * call supplied, in an array the object is made from. Only a generic entry has the lanes. */
@@ -844,6 +879,7 @@ bool ta_tree_prologue(ta_tree_lowering *lowering, const tinyparse_tree_cursor_st
     /* A class constructor called without new throws before anything else (lower-tree-class.c). */
     uint32_t check = ta_tree_class_prologue(lowering);
     if (check != 0) ta_tree_prologue_add(lowering, prologue, check);
+    if (!ta_tree_overflow_take(lowering, prologue)) return false;
     /* A nested function's captures: the cells its closure holds, in its closure's order, each
      * bound to the enclosing function's binding its body refers to by that name. */
     const ta_lexical *lexical = body_of->lexical;
@@ -868,10 +904,11 @@ bool ta_tree_prologue(ta_tree_lowering *lowering, const tinyparse_tree_cursor_st
             .value = ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_CLOSURE_CELL,
                 .type = TA_BOOLEAN, .arguments = {arguments, 2}})}));
     }
-    /* A function expression's own name is its function object (ECMA-262 15.2.5). */
+    /* A function expression's own name is its function object (ECMA-262 15.2.5). A class that is a field's
+     * value opens its initializer with the class's scope (resolve.c): its name is the class's. */
     uint32_t scope = resolved->functions[lowering->function].scope;
     for (uint32_t binding = resolved->scopes[scope].first_binding; binding != TA_RESOLVE_NONE; binding = resolved->bindings[binding].next) {
-        if (resolved->bindings[binding].kind != TA_BIND_SELF) continue;
+        if (resolved->bindings[binding].kind != TA_BIND_SELF || resolved->scopes[scope].kind == TA_SCOPE_CLASS) continue;
         if (!body_of->generic_source || lowering->local_count >= TA_MAX_LOCALS) return false;
         lowering->locals[lowering->local_count++] = (ta_tree_local){binding, callee, TA_DYNAMIC, false};
     }
@@ -1309,6 +1346,10 @@ static bool ta_tree_meta_property(ta_tree_lowering *lowering, ta_tree_frame *fra
     tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&child;
     if (!tinyparse_tree_cursor_goto_first_child(cursor)) return false;
     if (ta_symbol(lowering->syntax, cursor) == TA_GRAMMAR_kw_import) {
+        /* Code compiled at run time is a function body or eval code, never a module's (20.2.1.1.1,
+         * 19.2.1.1): import.meta there is an early error. */
+        if (lowering->compilation->wrapped.body_close)
+            return ta_tree_early_error(lowering, &frame->node, "import.meta outside a module");
         frame->visit = TA_TREE_NONE;
         return ta_tree_push(lowering, ta_tree_import_meta(lowering, ta_tree_site(lowering, &frame->node)));
     }

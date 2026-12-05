@@ -71,9 +71,13 @@ class Checks
       FileUtils.rm_rf(@directory)
       FileUtils.mkdir_p(@directory)
       Workspace.export(@workspace.git, @tree, @directory, PROJECTS)
+      return false unless core_libraries
       passed = if @fast
-                 # --fast: the C build only (all and the test programs); no counts, no sanitizers.
-                 check('compile', 'all', 'build/v/embedding-test', 'build/v/scxml-test', 'build/v/datamodel-test')
+                 # --fast: the C build and the suites that take seconds (the command-line cases,
+                 # the embedding and datamodel tests), counted; no gates, no sanitizers. A compile
+                 # alone let a broken embedding test reach main (4248095a, 2026-12-05).
+                 check('compile', 'all', 'build/v/embedding-test', 'build/v/scxml-test', 'build/v/datamodel-test') &&
+                   fast_counted
                else
                  acronyms &&
                    check('gates', 'test-gates') &&
@@ -87,26 +91,42 @@ class Checks
 
 private
 
+# The SCXML test programs link tinyactors-core's release build from the
+# workspace's repository (Tinyscript.make_variables' CORE_LIB). Built once
+# when it is missing, so a link error never reads as a failure of the change.
+def core_libraries
+  core = @workspace.repository.join('tinyactors-core')
+  return true if core.join('build/release/lib').directory?
+
+  log = @directory.join('core.log')
+  started = Time.now
+  passed = File.open(log, 'w') { |file| system('mise', 'run', 'build', '--release', chdir: core.to_s, out: file, err: file) }
+  report('core.release', passed, log, started)
+end
+
 # The counted suites: each runs to its end and is counted, never refused here.
 def counted
+  fast_counted
   tinyscript = @directory.join('tinyscript')
+  count('fixtures.passed') do |log|
+    fixtures = tinyscript.join('Makefile').read[%r{^\t\./\$\(BUILD\)/scxml-test ((?:tests/\S+\.scxml ?)+)$}, 1].to_s.split
+    File.write(log, '')
+    fixtures.count { |fixture| run_logged(log, 'timeout', '600', './build/v/scxml-test', fixture, chdir: tinyscript, append: true) }
+  end
+  slow_counted
+end
+
+# The suites that take seconds, counted in --fast too.
+def fast_counted
+  tinyscript = @directory.join('tinyscript')
+  # The command-line cases of tests/cases/ (d-cli-cases): each failing case
+  # counts, known or not. A run that does not report (a timeout, an invalid
+  # file) counts as UNFINISHED, worse than any count, so the ratchet refuses it.
   count('cli.failures') do |log|
-    script = @directory.join('cli-counted.sh')
-    trap = %(set -Eu\ntrap 'echo "cli: a check failed at line $LINENO" >&2' ERR)
-    # An `if ...; then exit 1; fi` check fails by exiting, which would end
-    # the count early: it is made a failing command, which the trap counts.
-    # A run that does not reach the end (an exit, a timeout) counts as
-    # UNFINISHED, worse than any count, so the ratchet refuses it.
-    text = tinyscript.join('tests/cli.sh').read.sub(/^set -eu$/) { trap }.gsub('then exit 1; fi', 'then false; fi')
-    File.write(script, "#{text}\necho 'cli: reached the end'\n")
-    run_logged(log, 'timeout', '1800', 'bash', script.to_s, './build/v/tinyscript', chdir: tinyscript)
-    output = log.read
-    shell = output.include?("cli: reached the end\n") ? output.scan(/^cli: a check failed at line/).size : UNFINISHED
-    # The cases of tests/cases/ (d-cli-cases): each failing case counts, known or not.
     run_logged(log, { 'SXML' => Tinyscript.sxml(@workspace) }, 'timeout', '1800', 'ruby', 'mise/tasks/cases',
-               '--build', 'build/v', chdir: tinyscript, append: true)
+               '--build', 'build/v', chdir: tinyscript)
     summary = log.read[/^cases: \d+ run, \d+ passed, (\d+) known failures, (\d+) failed/]
-    summary ? shell + Regexp.last_match(1).to_i + Regexp.last_match(2).to_i : UNFINISHED
+    summary ? Regexp.last_match(1).to_i + Regexp.last_match(2).to_i : UNFINISHED
   end
   count('embedding.passed') do |log|
     run_logged(log, 'timeout', '1800', './build/v/embedding-test', chdir: tinyscript)
@@ -116,11 +136,11 @@ def counted
     run_logged(log, 'timeout', '1800', './build/v/datamodel-test', chdir: tinyscript)
     log.read[/datamodel-test: (\d+) checks passed/, 1].to_i
   end
-  count('fixtures.passed') do |log|
-    fixtures = tinyscript.join('Makefile').read[%r{^\t\./\$\(BUILD\)/scxml-test ((?:tests/\S+\.scxml ?)+)$}, 1].to_s.split
-    File.write(log, '')
-    fixtures.count { |fixture| run_logged(log, 'timeout', '600', './build/v/scxml-test', fixture, chdir: tinyscript, append: true) }
-  end
+end
+
+# The suites that take minutes, counted only without --fast.
+def slow_counted
+  tinyscript = @directory.join('tinyscript')
   count('w3c.passed') do |log|
     make(log, 'count-w3c')
     log.read.scan(%r{^(\d+)/\d+ fixtures passed}).last&.first.to_i

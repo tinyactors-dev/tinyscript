@@ -514,11 +514,13 @@ bool ta_effect(ta_tinyscript_executor *invocation, uint32_t intrinsic)
     if (intrinsic == TA_INTRINSIC_LOG_VALUE) {
         ta_binary64 value = invocation->hot.values[--invocation->hot.value_count];
         uint8_t kind = ta_tag_kind(value.bits);
-        if (kind == TA_NUMBER || kind == TA_BIGINT) {
-            intrinsic = kind == TA_NUMBER ? TA_INTRINSIC_LOG_NUMBER : TA_INTRINSIC_BIGINT_LOG;
+        /* A number but -0 goes as a number; a string as it is; anything else as util.inspect
+         * formats it (d-console-inspect): 1n, -0, [ 1, 2 ], { a: 1 }. */
+        if (kind == TA_NUMBER && !(value.number == 0 && 1 / value.number < 0)) {
+            intrinsic = TA_INTRINSIC_LOG_NUMBER;
             if (!ta_push(invocation, ta_unpack_scalar(value))) return false;
         } else {
-            if (!ta_value_string(invocation, value)) return false;
+            if (!(kind == TA_STRING ? ta_value_string(invocation, value) : ta_console_inspect(invocation, value))) return false;
             intrinsic = TA_INTRINSIC_STRING_LOG;
         }
     }
@@ -1017,6 +1019,30 @@ static bool ta_step_f32(ta_tinyscript_executor *state, const ta_instruction *op)
     return true;
 }
 
+/* Where an error is made, recorded as where it is first thrown (ta_unwind keeps the site of a value
+ * thrown again): an uncaught error is reported where it was constructed, as V8 reports its stack's
+ * top, the new or the call of its constructor: the top frame, and the ones below it, the first of
+ * which with a source position the report takes when the top is a driver's (a construction's). An error a class
+ * that extends Error makes (a class constructor among the top frames, between drivers) keeps its
+ * throw site. A different value thrown first replaces it. */
+void ta_error_site(ta_tinyscript_executor *state, uint64_t bits)
+{
+    uint32_t depth = state->frame_count;
+    if (depth == 0) return;
+    for (uint32_t above = 0; above < 3 && above < depth; ++above)
+        if (ta_frame_at(state, depth - 1 - above)->function->callable_kind >= TA_JS_CLASS) return;
+    const ta_frame *frame = ta_frame_at(state, depth - 1);
+    state->thrown.owner = state->current;
+    state->thrown.bits = bits;
+    state->thrown.function = frame->function;
+    state->thrown.instruction = frame->position - 1;
+    for (uint32_t index = 0; index < TA_ERROR_SITE_FRAMES; ++index) {
+        const ta_frame *below = index + 1 < depth ? ta_frame_at(state, depth - 2 - index) : NULL;
+        state->thrown.below[index].function = below ? below->function : NULL;
+        state->thrown.below[index].instruction = below ? below->position - 1 : 0;
+    }
+}
+
 static bool ta_unwind(ta_tinyscript_executor *state, uint32_t tag, ta_promise_outcome outcome)
 {
     ta_binary64 payload = outcome.value;
@@ -1028,6 +1054,7 @@ static bool ta_unwind(ta_tinyscript_executor *state, uint32_t tag, ta_promise_ou
         state->thrown.bits = payload.bits;
         state->thrown.function = top->function;
         state->thrown.instruction = top->position - 1;
+        state->thrown.below[0].function = NULL;
     }
     for (uint32_t depth = state->frame_count; depth; --depth) {
         ta_frame *frame = ta_frame_at(state, depth - 1);
@@ -1362,10 +1389,17 @@ static bool ta_step(ta_tinyscript_executor *invocation, ta_frame *frame, const t
                 if (intrinsic >= TA_INTRINSIC_SYMBOL_NEW && intrinsic <= TA_INTRINSIC_SYMBOL_DESCRIPTION) return ta_symbol_operation(invocation, intrinsic);
                 if (intrinsic == TA_INTRINSIC_OWN_ENUMERABLE) {
                     ta_binary64 name = invocation->hot.values[--invocation->hot.value_count], source = invocation->hot.values[--invocation->hot.value_count];
+                    if (__builtin_expect(ta_tag_kind(source.bits) == TA_PROXY, 0) || (ta_tag_kind(source.bits) == TA_FUNCTION && ta_proxy_object(invocation, source)))
+                        return ta_unsupported(invocation, "a for-in or a key listing of a Proxy (its ownKeys and getOwnPropertyDescriptor traps are guest calls)");
                     return ta_own_test(invocation, TA_NATIVE_PROPERTYISENUMERABLE, (ta_property_query){source, name});
                 }
                 if (intrinsic == TA_INTRINSIC_COLLECT_OWN_VALUE) return ta_collect_own_value(invocation);
                 if (intrinsic >= TA_INTRINSIC_OBJECT_KEYS && intrinsic <= TA_INTRINSIC_REFLECT_KEYS) {
+                    ta_binary64 listed = invocation->hot.values[invocation->hot.value_count - 1];
+                    uint8_t kind = ta_tag_kind(listed.bits); /* A Proxy, or a callable one (a negative function reference). */
+                    if (__builtin_expect((kind == TA_PROXY || kind == TA_FUNCTION) && intrinsic != TA_INTRINSIC_OBJECT_VALUES &&
+                        intrinsic != TA_INTRINSIC_OBJECT_ENTRIES && ta_proxy_object(invocation, listed), 0))
+                        return ta_proxy_listing(invocation, intrinsic);
                     if ((intrinsic == TA_INTRINSIC_OBJECT_VALUES || intrinsic == TA_INTRINSIC_OBJECT_ENTRIES) &&
                         ta_needs_own_visits(invocation, invocation->hot.values[invocation->hot.value_count - 1])) {
                         ta_binary64 source = invocation->hot.values[--invocation->hot.value_count];
@@ -1640,6 +1674,8 @@ static bool ta_step(ta_tinyscript_executor *invocation, ta_frame *frame, const t
                 if (intrinsic == TA_INTRINSIC_SESSION_READ || intrinsic == TA_INTRINSIC_SESSION_WRITE)
                     return ta_session_variable(invocation, intrinsic);
                 if (intrinsic == TA_INTRINSIC_PRIVATE_NAME) return ta_private_name(invocation); /* Once per name per class evaluation. */
+                /* Only a call past its width reaches it (d-call-overflow): last, so no other intrinsic tests it. */
+                if (intrinsic == TA_INTRINSIC_CALL_OVERFLOW) return ta_take_overflow(invocation);
                 return ta_effect(invocation, intrinsic);
             }
             if (!ta_start_frame(invocation, &invocation->module->functions[callee])) {

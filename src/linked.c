@@ -253,6 +253,7 @@ bool ta_unreachable(ta_tinyscript_executor *state, const ta_instruction *op)
     state->module = (const ta_tinyscript_module *)(uintptr_t)frame->locals[0].bits;
     uint32_t base = frame->value_base;
     bool truth_result = frame->truth_result;
+    uint8_t mode = frame->return_mode; /* TA_RETURN_HANDLE: a listing intrinsic's, which answers the array's handle. */
     ta_pop_frame(state);
     if (op == &cache->bridge_code[3]) {
         state->hot.value_count = base;
@@ -264,6 +265,8 @@ bool ta_unreachable(ta_tinyscript_executor *state, const ta_instruction *op)
     /* A compilation's main returns its function as a closure handle; the program takes a value. */
     if (frame->locals[1].bits == TA_LINKED_BOX_FUNCTION) value = ta_pack_value(TA_FUNCTION, value.number);
     state->hot.value_count = base;
+    if (mode == TA_RETURN_HANDLE)
+        return ta_tag_kind(value.bits) == TA_ARRAY ? ta_push(state, ta_unpack_scalar(value)) : ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
     if (!ta_push_slot(state, value)) return false;
     return !truth_result || ta_boolean_result(state);
 }
@@ -284,6 +287,8 @@ bool ta_linked_call(ta_tinyscript_executor *state, const ta_linked_site *site)
      * wider linked image's call with more is refused as the program's apply with more is. */
     uint32_t width = fn->type->count - 4u, count = site->count;
     uint32_t base = site->base;
+    /* More than it takes, from a wider image: a function that reads only its formals gets those. */
+    if (count > width && fn->argument_reach && fn->argument_reach - 1u <= width) count = fn->argument_reach - 1u;
     if (count > width || base + width + 4u > TA_VALUE_DEPTH) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
     /* The window becomes the callee's generic entry's: each value moves down or stays. */
     ta_binary64 *values = state->hot.values;
@@ -315,7 +320,7 @@ bool ta_linked_function(const ta_tinyscript_executor *state, ta_binary64 value, 
     const ta_prepared_function *fn = &code->functions[code->tables[0].slots[slot] - 1];
     /* Its name is a literal of its image: a reference in the image's range. */
     *info = (ta_guest_function){fn->callable_kind, fn->source_arity, entry->literal_base + fn->name_offset,
-        code->source_text ? code->source_text[slot] : (ta_bytes){0}};
+        code->source_text ? code->source_text[slot] : (ta_bytes){0}, fn->argument_reach};
     return true;
 }
 
@@ -672,9 +677,7 @@ static ta_linked_entry *ta_linked_build(ta_tinyscript_executor *state, const ta_
             cache->next_base >= TA_LINKED_RANGE_END || module->data.length > TA_LINKED_RANGE_END - cache->next_base) {
             ta_linked_release(state, scratch, bytes);
             if (status == TA_TINYSCRIPT_LIMIT) continue;
-            bool async_kind = source->kind == TA_LINKED_KIND_ASYNC || source->kind == TA_LINKED_KIND_ASYNC_GENERATOR;
-            ta_unsupported(state, async_kind ? "an async function or async generator compiled at run time (linked images hold no promise driver yet)" :
-                "the source uses what compiling at run time does not support");
+            ta_unsupported(state, "the source uses what compiling at run time does not support");
             return NULL;
         }
         size_t header = (sizeof(ta_linked_entry) + 7u) & ~(size_t)7u;
@@ -969,7 +972,11 @@ static ta_linked_entry *ta_linked_library_entry(ta_tinyscript_executor *state, c
     if (cost > *fuel && !call->resumed) return ta_library_pause(state, call);
     uint8_t *key = ta_linked_allocate(state, key_length);
     if (!key) { ta_runtime_error(state, TA_TINYSCRIPT_LIMIT); return NULL; }
-    const uint8_t header[TA_LINKED_KEY_HEADER] = {TA_LINKED_KIND_LIBRARY, TA_LINKED_VERSION, 0, 2, 0, 0, 0};
+    /* As wide as its program's calls, so a callback the visitors call with more arguments than they
+     * name (a replacer's captures) gets each one it reads (d-wide-spread). */
+    const ta_tinyscript_module *program = ta_linked_program(state->module);
+    uint32_t arity = program->dispatch ? program->functions[program->dispatch - 1].type->count - 3u : 0;
+    const uint8_t header[TA_LINKED_KEY_HEADER] = {TA_LINKED_KIND_LIBRARY, TA_LINKED_VERSION, (uint8_t)arity, 2, 0, 0, 0};
     ta_copy(key, header, sizeof header);
     key[sizeof header] = 'x';
     key[sizeof header + 1] = 0;
@@ -977,7 +984,7 @@ static ta_linked_entry *ta_linked_library_entry(ta_tinyscript_executor *state, c
     ta_library_source(&text);
     *fuel = cost > *fuel ? 0 : *fuel - cost;
     ta_linked_entry *entry = ta_linked_build(state, &(ta_linked_source){{key, key_length}, {key + sizeof header, 2},
-        {key + sizeof header + 2, key_length - sizeof header - 2}, {NULL, 0}, 0, false, TA_LINKED_KIND_LIBRARY});
+        {key + sizeof header + 2, key_length - sizeof header - 2}, {NULL, 0}, arity, false, TA_LINKED_KIND_LIBRARY});
     ta_linked_release(state, key, key_length);
     cache->library = entry;
     return entry;

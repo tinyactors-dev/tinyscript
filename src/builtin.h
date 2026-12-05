@@ -259,13 +259,15 @@ typedef struct {
     uint32_t store, offset; /* The store's handle (0 for none) and where the view starts in it. */
     uint32_t buffer; /* The ArrayBuffer's handle, 0 until it is first read: views that share a store share it. */
     uint8_t type; /* The element type (TA_ELEMENT_UINT8 to TA_ELEMENT_FLOAT64); bytes.length is a multiple of its size. */
+    bool detached; /* Its ArrayBuffer was detached: no store, no bytes (ta_detach_store). */
 } ta_byte_box;
 
 /* An ArrayBuffer (ECMA-262 25.1): an ordinary record and the store of its bytes (0 for none), the
- * same store the typed arrays made from it view. */
+ * same store the typed arrays made from it view; a detached one has neither store nor length. */
 typedef struct {
     ta_record ordinary;
     uint32_t store, length;
+    bool detached;
 } ta_buffer_box;
 
 /* A DataView (25.3): an ordinary record, the handle of its ArrayBuffer and the stretch it views. */
@@ -482,7 +484,7 @@ typedef struct {
  * when falsy, else a raw true (strict code); a construct's to a TypeError when not an object. */
 enum { TA_TRAP_NONE, TA_TRAP_GET, TA_TRAP_HAS, TA_TRAP_SET, TA_TRAP_DELETE, TA_TRAP_CONSTRUCT };
 /* A frame's return_mode for a setter: the value of TA_TRAP_GET, whose trap needs no conversion. */
-enum { TA_RETURN_PLAIN = TA_TRAP_NONE, TA_RETURN_SAVED = TA_TRAP_GET };
+enum { TA_RETURN_PLAIN = TA_TRAP_NONE, TA_RETURN_SAVED = TA_TRAP_GET, TA_RETURN_HANDLE = TA_TRAP_CONSTRUCT + 1 };
 
 /* OwnPropertyKeys visits integer indices numerically, the remaining strings
  * in creation order, then symbols in creation order. The order buffer is the
@@ -557,8 +559,9 @@ typedef struct { ta_own_source own; ta_property_order order; } ta_json_object_me
 
 /* What its image says about a guest function value (ta_function_info): its kind (0: none, or a
  * bound function), its source arity, its name's literal reference, and its source text when the
- * image keeps it (UTF-8; empty otherwise). A function compiled at run time reads its own image. */
-typedef struct { uint8_t callable_kind, source_arity; uint32_t name; ta_bytes source; } ta_guest_function;
+ * image keeps it (UTF-8; empty otherwise), and its argument reach (ta_prepared_function). A function
+ * compiled at run time reads its own image. */
+typedef struct { uint8_t callable_kind, source_arity; uint32_t name; ta_bytes source; uint8_t argument_reach; } ta_guest_function;
 
 /* The heap and the image (object.c, prepare.c, realm.c). */
 ta_ordered_table *ta_symbol_registry(ta_tinyscript_executor *state);
@@ -742,6 +745,7 @@ bool ta_define_class_method(ta_tinyscript_executor *state);
 /* builtin-array.c */
 bool ta_array_number_span(ta_tinyscript_executor *state);
 bool ta_array_instruction(ta_tinyscript_executor *state, uint32_t intrinsic);
+bool ta_function_parameter_list(ta_tinyscript_executor *state, ta_binary64 list);
 bool ta_generic_array_iterator(ta_tinyscript_executor *state, ta_binary64 receiver, uint32_t mode);
 bool ta_array_from_arguments(ta_tinyscript_executor *state, ta_native_arguments args, bool constructor);
 bool ta_array_like_length(ta_tinyscript_executor *state, ta_binary64 receiver, uint64_t *length);
@@ -772,8 +776,18 @@ bool ta_array_mutate(ta_tinyscript_executor *state, const ta_array_call *call);
 
 /* builtin-string.c */
 bool ta_join_text_parts(ta_tinyscript_executor *state, uint32_t first);
+/* A join's parts gather on the value stack in levels: TA_JOIN_BATCH parts collapse into one string of
+ * level 1, TA_JOIN_BATCH of those into one of level 2, and so on, so the stack stays bounded and each
+ * unit is copied once per level rather than once per batch (one running string made a long join
+ * quadratic). ta_join_levels_settle counts the parts just pushed and collapses the full levels;
+ * ta_join_text_parts from the join's first part ends it. */
+enum { TA_JOIN_BATCH = 64, TA_JOIN_LEVELS = 10 /* TA_JOIN_BATCH ** 10 = 2 ** 60 parts. */ };
+typedef struct { uint32_t count[TA_JOIN_LEVELS]; } ta_join_levels;
+bool ta_join_levels_settle(ta_tinyscript_executor *state, ta_join_levels *levels, uint32_t added);
 /* builtin-global.c: console's message for other than one argument (WHATWG Console, Logger). */
 bool ta_console_message(ta_tinyscript_executor *state, ta_native_arguments args);
+/* A value as console text, as util.inspect formats it (builtin-inspect.c, d-console-inspect): pushes the string. */
+bool ta_console_inspect(ta_tinyscript_executor *state, ta_binary64 value);
 /* IsRegExp (7.2.6): an object's defined Symbol.match by its truth, else whether it is a RegExp. */
 bool ta_is_regexp(ta_tinyscript_executor *state, ta_binary64 value, bool *regexp);
 /* A string written into the room at the heap's end: the main gap, or, when the text outgrows it,
@@ -824,6 +838,8 @@ bool ta_map_get_or_insert(ta_tinyscript_executor *state, ta_binary64 receiver, t
 /* The collection a subclass's instance boxes (TA_BRAND_COLLECTION), or receiver itself. */
 ta_binary64 ta_collection_value(const ta_tinyscript_executor *state, ta_binary64 receiver);
 bool ta_collection_size(ta_tinyscript_executor *state, uint32_t id, ta_binary64 receiver);
+/* The record of a collection's own properties in place of the collection, made when make is set. */
+bool ta_collection_properties(ta_tinyscript_executor *state, ta_binary64 *receiver, bool make);
 
 /* builtin-iterator.c */
 bool ta_string_iter_element(ta_tinyscript_executor *state);
@@ -873,6 +889,8 @@ bool ta_error_cause(ta_tinyscript_executor *state, ta_error_options given, ta_bi
 /* An error constructor's kind, its arguments and the prototype (not an object: the kind's own). */
 typedef struct { unsigned kind; ta_native_arguments args; ta_binary64 prototype; } ta_error_construction;
 bool ta_invoke_error(ta_tinyscript_executor *state, const ta_error_construction *construction);
+/* Where an error is made, recorded for its uncaught report (interpreter.c). */
+void ta_error_site(ta_tinyscript_executor *state, uint64_t bits);
 bool ta_error_operation(ta_tinyscript_executor *state, uint32_t intrinsic);
 bool ta_error_from_reply(ta_tinyscript_executor *state, ta_binary64 data);
 
@@ -885,6 +903,11 @@ bool ta_json_raw(ta_tinyscript_executor *state, uint32_t id, ta_binary64 argumen
 /* What a clock effect's reply makes of the time it reads (ta_clock_effect): new Date()'s object, or
  * Date()'s string. */
 enum ta_date_form { TA_DATE_OBJECT = 1, TA_DATE_TEXT };
+/* What a string form of a time value writes: which parts. */
+enum { TA_DATE_PART_DATE = 1, TA_DATE_PART_TIME = 2, TA_DATE_PART_UTC = 4, TA_DATE_PART_ISO = 8 };
+/* The string of a time value in a form (toString, toDateString, toTimeString, toUTCString or
+ * toISOString), pushed; Invalid Date for NaN. */
+bool ta_date_string(ta_tinyscript_executor *state, double time, unsigned parts);
 bool ta_date_prototype(ta_tinyscript_executor *state);
 bool ta_date_construct(ta_tinyscript_executor *state, ta_binary64 new_target, ta_native_arguments args);
 /* A Date native's call: its id, its receiver, its arguments. */
@@ -958,6 +981,10 @@ bool ta_typedarray_method(ta_tinyscript_executor *state, const ta_typedarray_cal
 bool ta_typedarray_store(ta_tinyscript_executor *state, ta_record *record, const ta_map_pair *pair);
 /* The Uint8Array a value is, or NULL. */
 ta_byte_box *ta_byte_array_at(const ta_tinyscript_executor *state, ta_binary64 value);
+/* Whether a value is a typed array whose ArrayBuffer is detached, and the TypeError reading or
+ * writing its elements gives (IsTypedArrayOutOfBounds, IsDetachedBuffer). */
+bool ta_detached_view(const ta_tinyscript_executor *state, ta_binary64 value);
+bool ta_detached_error(ta_tinyscript_executor *state);
 /* A new Uint8Array of length zero bytes with the prototype (Uint8Array.prototype when it is not an
  * object), pushed; its record, or NULL when it failed (a RangeError for a length out of range). */
 ta_byte_box *ta_new_byte_array(ta_tinyscript_executor *state, double length, ta_binary64 prototype);

@@ -1240,6 +1240,26 @@ bool ta_read_dynamic_import(const ta_module_reader *reader, const ta_syntax_node
 }
 
 
+static const ta_resolved_source *ta_reader_resolved(const ta_module_reader *reader);
+static bool ta_typescript_name(ta_bytes name);
+
+/* Whether a module-scope import binding of this name is read or called anywhere in the source as a
+ * value: a reference the resolver made to it. A name used only in types has none. */
+static bool ta_value_used(const ta_module_reader *reader, ta_bytes name)
+{
+    const ta_resolved_source *resolved = ta_reader_resolved(reader);
+    for (uint32_t b = 0; b < resolved->binding_count; ++b) {
+        const ta_resolved_binding *binding = &resolved->bindings[b];
+        if (binding->kind != TA_BIND_IMPORT || resolved->scopes[binding->scope].kind != TA_SCOPE_MODULE ||
+            !ta_equal(binding->name, name)) continue;
+        for (uint32_t r = 0; r < resolved->reference_count; ++r)
+            if (resolved->references[r].binding == b) return true;
+        return false;
+    }
+    /* No binding found: keep the import, as before. */
+    return true;
+}
+
 bool ta_imports(const ta_module_reader *reader, const ta_syntax_node *statement)
 {
     ta_program *program = reader->program;
@@ -1251,10 +1271,20 @@ bool ta_imports(const ta_module_reader *reader, const ta_syntax_node *statement)
     for (bool more = ta_node_first(&child); more; more = ta_node_next(&child)) {
         ta_grammar_symbol symbol = ta_node_symbol(&child);
         if (symbol == TA_GRAMMAR_kw_type) type_only = true;
-        /* An import phase (import defer, import source): its deferred or source-only evaluation is not built. */
-        else if (symbol == TA_GRAMMAR_kw_defer || symbol == TA_GRAMMAR_kw_source) {
+        /* An import phase (import defer, import source): its deferred or source-only evaluation is not
+         * built. import defer * as ns reads its module as an eager import would, and the compile refuses
+         * it once the graph has read (ta_compile_program), so a module that does not parse is reported
+         * first (LoadRequestedModules loads deferred modules too). import source binds no namespace
+         * to read with, and is refused here. */
+        else if (symbol == TA_GRAMMAR_kw_source) {
             ta_place place = ta_reader_place(reader, ta_node_start(&child));
             return ta_error(&place, "import defer and import source are not supported");
+        } else if (symbol == TA_GRAMMAR_kw_defer) {
+            ta_place place = ta_reader_place(reader, ta_node_start(&child));
+            if (!program->phase_import_at) {
+                program->phase_import_source = place.source_index;
+                program->phase_import_at = place.offset + 1;
+            }
         } else if (symbol == TA_GRAMMAR_import_attributes) {
             attributes = child;
             has_attributes = true;
@@ -1291,8 +1321,14 @@ bool ta_imports(const ta_module_reader *reader, const ta_syntax_node *statement)
     ta_module_request request = {.offset = ta_node_start(&specifier)};
     if (has_attributes && !ta_attributes(reader, &attributes, &request)) return false;
     /* An import of types only is erased with its module, as TypeScript
-     * erases it: import type, and braces whose every specifier is a type. */
-    if (type_only || (bindings && program->import_count == start)) {
+     * erases it: import type, and braces whose every specifier is a type. In
+     * a TypeScript module, so is one none of whose bindings is used as a
+     * value (tsc's default, without verbatimModuleSyntax): `import "x"`,
+     * which binds nothing, stays. */
+    bool used = !bindings || !ta_typescript_name(reader->compilation->sources[reader->tree->source].name);
+    for (uint32_t index = start; !used && index < program->import_count; ++index)
+        used = ta_value_used(reader, program->imports[index].name);
+    if (type_only || (bindings && program->import_count == start) || !used) {
         program->import_count = start;
         return true;
     }

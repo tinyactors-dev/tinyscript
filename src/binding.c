@@ -20,6 +20,7 @@ typedef struct {
     uint32_t owners[2];
     uint32_t owner_count;
     uint32_t default_value;
+    bool module; /* A module's source, not a Script's. */
 } ta_source_scan;
 
 static ta_syntax_node ta_root(const ta_source_tree *tree)
@@ -401,7 +402,10 @@ static void ta_note_families(const ta_leaf_list *list, uint32_t j, ta_source_fac
     bool member = ta_leaf_is(list, j + 1, ".") || ta_leaf_is(list, j + 1, "?.");
     for (size_t i = 0; i < sizeof typed / sizeof typed[0]; ++i)
         if (ta_text_is(text, typed[i])) facts->families |= TA_FAMILY_TYPED;
-    if (ta_text_is(text, "Proxy")) facts->families |= TA_FAMILY_PROXY;
+    if (ta_text_is(text, "Proxy")) {
+        facts->families |= TA_FAMILY_PROXY;
+        facts->names_proxy = true;
+    }
     if (ta_text_is(text, "Date")) facts->families |= TA_FAMILY_DATE;
     /* A DOMException is thrown by atob and btoa, and made from a host's error reply (tinyscript:host). */
     static const char *const web[] = {"DOMException", "atob", "btoa", "structuredClone", "AbortController", "AbortSignal",
@@ -482,7 +486,14 @@ static bool ta_read_leaves(const ta_source_tree *tree, ta_source_scan *scan)
     ta_node_walk walk;
     uint32_t count = 0;
     ta_walk_begin(&walk, &root);
+    /* HTML-like comments (<!-- and a line's -->) are Annex B's, for Script code only (B.1.1): in a
+     * module they are a SyntaxError. */
     for (bool skip = false; ta_walk_next(&walk, skip);) {
+        ta_grammar_symbol symbol = ta_node_symbol(&walk.node);
+        if (scan->module && (symbol == TA_GRAMMAR_html_comment || symbol == TA_GRAMMAR_html_comment_statement)) {
+            ta_place place = ta_tree_place(compilation, tree, ta_node_start(&walk.node));
+            return ta_early_error(&place, "an HTML-like comment in a module");
+        }
         skip = ta_leaf_node(&walk.node);
         count += skip;
     }
@@ -498,6 +509,15 @@ static bool ta_read_leaves(const ta_source_tree *tree, ta_source_scan *scan)
         if (skip) leaves[count++] = (ta_leaf){ta_node_start(&walk.node), ta_node_end(&walk.node), (uint16_t)ta_node_symbol(&walk.node)};
     }
     ta_leaf_list list = {tree, leaves, count};
+    /* A legacy octal (07) or a leading-zero decimal (08) is sloppy code's; all code here is strict,
+     * where either is an early error (ECMA-262 12.9.3.1). */
+    for (uint32_t i = 0; i < count; ++i) {
+        ta_bytes text = ta_leaf_text(&list, i);
+        if (leaves[i].symbol != TA_GRAMMAR_number || text.length < 2 || text.data[0] != '0' ||
+            text.data[1] < '0' || text.data[1] > '9') continue;
+        ta_place place = ta_tree_place(compilation, tree, leaves[i].start);
+        return ta_early_error(&place, "a number with a leading zero (07, 08) in strict code");
+    }
     ta_note_visitors(scan->program, &list, tree->facts);
     ta_note_async(&list, tree->facts);
     return ta_note_patterns(compilation, &list, tree->facts);
@@ -1231,6 +1251,9 @@ static bool ta_read_source(const ta_source_tree *tree, ta_source_scan *scan)
 static bool ta_read_module(const ta_source_tree *tree, void *context)
 {
     ta_source_scan *scan = context;
+    /* Code compiled at run time (eval, Function: its source 0) is no module, though it is read as one. */
+    const ta_wrapped_function *wrapped = &scan->compilation->wrapped;
+    scan->module = !(scan->index == 0 && (wrapped->eval || wrapped->body_close != 0));
     return ta_module_statements(tree, scan) && ta_read_source(tree, scan);
 }
 
@@ -1250,7 +1273,7 @@ typedef struct {
 
 static bool ta_inventory_module(const ta_module_inventory *module)
 {
-    ta_source_scan scan = {module->compilation, module->program, module->index, {TA_OWNER_MODULE, 0}, 1, 0};
+    ta_source_scan scan = {module->compilation, module->program, module->index, {TA_OWNER_MODULE, 0}, 1, 0, false};
     return ta_scan(module->scanner, (ta_scan_request){module->compilation, module->program->sources[module->index], module->index,
         ta_read_module, &scan});
 }
@@ -1278,16 +1301,36 @@ static bool ta_link_library(ta_compilation *compilation, ta_program *program, co
     if (!ta_reserve_sources(compilation, program, compilation->source_count + 1)) return false;
     uint32_t index = compilation->source_count++;
     ta_bytes generated = ta_text(ta_lowered_visitors[link->lowered].source), header = ta_text(link->header);
-    size_t line = 0;
+    /* The body's module-level helpers come first; the driver's own first line, which the header
+     * replaces, is the line that opens its function. */
+    ta_bytes opening = ta_text(ta_lowered_visitors[link->lowered].name);
+    size_t start = 0;
+    while (start < generated.length &&
+           !(generated.length - start > 9 + opening.length && ta_equal((ta_bytes){generated.data + start, 9}, ta_text("function ")) &&
+             ta_equal((ta_bytes){generated.data + start + 9, opening.length}, opening) && generated.data[start + 9 + opening.length] == '(')) {
+        while (start < generated.length && generated.data[start] != '\n') ++start;
+        if (start < generated.length) ++start;
+    }
+    size_t line = start;
     while (line < generated.length && generated.data[line] != '\n') ++line;
-    size_t length = header.length + generated.length - line;
+    size_t length = start + 1 + header.length + generated.length - line;
     uint8_t *text = ta_allocate(&compilation->arena, length, 1);
     if (!text) {
         ta_fail(compilation, TA_TINYSCRIPT_LIMIT, (ta_tinyscript_diagnostic){"compilation workspace exhausted", 0, 0, {0}});
         return false;
     }
-    ta_copy(text, header.data, header.length);
-    length = header.length;
+    /* Ahead of time, the helpers are the module's functions, made once. A linked image reads a
+     * direct function reference as its program's (d-linked-images), so in code compiled at run
+     * time they are declared inside the driver's function, made at each call. */
+    if (program->linked) {
+        ta_copy(text, header.data, header.length);
+        text[header.length] = '\n';
+        ta_copy(text + header.length + 1, generated.data, start);
+    } else {
+        ta_copy(text, generated.data, start);
+        ta_copy(text + start, header.data, header.length);
+    }
+    length = start + header.length + (program->linked ? 1 : 0);
     for (size_t at = line; at < generated.length; ++at) {
         /* Without its indentation: a shorter text lets the parser's pool reuse the chunks it freed. */
         if (generated.data[at] == ' ' && text[length - 1] == '\n') continue;
@@ -1464,7 +1507,7 @@ bool ta_inventory(ta_compilation *compilation, ta_program *program, ta_tinyscrip
         if (!ta_reserve_functions(program, program->function_count + 2)) return ta_error(&at, "script entries exceed compilation workspace");
         program->wanted[unit.source] = true;
         uint32_t entry = program->function_count;
-        ta_source_scan scan = {compilation, program, unit.source, {entry, entry + 1}, unit.declare_name.length ? 2u : 1u, 0};
+        ta_source_scan scan = {compilation, program, unit.source, {entry, entry + 1}, unit.declare_name.length ? 2u : 1u, 0, false};
         if (!ta_scan(scanner, (ta_scan_request){compilation, program->sources[unit.source], unit.source, ta_read_script, &scan}))
             return false;
         uint32_t end = (uint32_t)compilation->sources[unit.source].text.length;

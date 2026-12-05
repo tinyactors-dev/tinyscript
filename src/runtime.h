@@ -14,6 +14,8 @@ enum {
     TA_FRAME_INLINE = 128,
     TA_FRAME_CHUNK = 128,
     TA_FRAME_DEFAULT_LIMIT = 20002,
+    /* The frames below an error's maker kept for its uncaught report (ta_error_site). */
+    TA_ERROR_SITE_FRAMES = 3,
     /* A frame's locals (ta_frame.locals): in the executor's inline segment of TA_LOCAL_INLINE slots,
      * then in segments of TA_LOCAL_CHUNK from its allocator; a frame never spans two. */
     TA_LOCAL_INLINE = 2048,
@@ -102,6 +104,10 @@ typedef struct {
     ta_bytes name;
     uint32_t name_offset;
     uint8_t callable_kind, source_arity;
+    /* The arguments a call can pass it that it reads, plus one: its formals; 0 for every argument (it
+     * names arguments, has a rest parameter or is an implicit derived constructor). A spread call
+     * wider than the frame drops the rest (d-wide-spread). */
+    uint8_t argument_reach;
     /* The adapter's arguments start coercion_depth values below the top: bit 0 of coercion_mask that
      * value, bit 1 the next. */
     uint8_t coercion_depth, coercion_mask;
@@ -178,6 +184,7 @@ struct ta_tinyscript_module {
     bool memory_writable;
     uint32_t import_count;
     uint8_t imports[TA_ALL_INTRINSICS + TA_LITERAL_FIELDS];
+    uint8_t callable_version; /* tinyscript.functions: 1 without argument reaches, 2 with them. */
     ta_bytes abi_records, callable_records, source_records, layout_records, coercion_records;
     ta_bytes regexp_records; /* tinyscript.regexp after its version: each program, checked at prepare. */
     const uint32_t *regexp_offsets; /* Each program's offset in regexp_records and its length. */
@@ -298,6 +305,11 @@ struct ta_tinyscript_executor {
     ta_ordered_table *symbols;
     uint32_t nonextensible_natives; /* A set handle: the native ids made non-extensible, once one was. */
     uint32_t pending_intrinsic;
+    /* A call's arguments past its frame's width (d-call-overflow): an array handle, from where a
+     * call makes it to the frame that takes it, with no guest code between. A spread call's list sets
+     * it for the dispatch or a direct call's callee; the dispatch sets it for a guest callee that
+     * reads its arguments or a rest parameter, whose prologue takes it. Zero when none is under way. */
+    uint32_t call_overflow;
     bool effect_truth_result;
     bool effect_undefined_result; /* An effect native's void effect: the reply leaves undefined. */
     uint8_t effect_date_result; /* A clock effect of Date's: the reply makes its ta_date_form, or 0. */
@@ -334,6 +346,10 @@ struct ta_tinyscript_executor {
         uint64_t bits;
         const ta_prepared_function *function;
         uint32_t instruction;
+        /* An error's creation site has the frames below too: an image's drivers (a construction's, a
+         * native's) have no source position, and the first frame below them that has one is where the
+         * error was made (ta_error_site). */
+        struct { const ta_prepared_function *function; uint32_t instruction; } below[TA_ERROR_SITE_FRAMES];
     } thrown;
     ta_tinyscript_allocator allocator; /* The heaps of realms opened without a workspace. */
     /* Code compiled at run time: its cache, from the allocator at the first compile (NULL before),
@@ -659,6 +675,12 @@ bool ta_proxy_access(ta_tinyscript_executor *state, const ta_proxy_request *requ
 /* delete of a Proxy's property in guest code: the deleteProperty trap, or the target's. */
 bool ta_proxy_delete(ta_tinyscript_executor *state, ta_binary64 proxy, ta_binary64 name);
 /* The frame of a planned trap (ta_complete_access), whose arguments are on the value stack. */
+/* proxySlots(value) in the Proxy internal methods' bodies: [target, handler] of a proxy, undefined for
+ * any other value, a TypeError once the proxy is revoked. */
+bool ta_proxy_slots(ta_tinyscript_executor *state, ta_binary64 value);
+/* Object.keys, getOwnPropertyNames, getOwnPropertySymbols or Reflect.ownKeys (op, the listing intrinsic) given a proxy: the native's generic call,
+ * which runs their guest body (d-native-reentry). */
+bool ta_proxy_listing(ta_tinyscript_executor *state, uint32_t op);
 bool ta_enter_trap(ta_tinyscript_executor *state, const ta_accessor_call *call);
 /* The return of a trap's frame (ta_leave_frame): its result converted by its mode and pushed, or a
  * set's saved value; false when the conversion threw. */
@@ -711,6 +733,9 @@ bool ta_value_update(ta_tinyscript_executor *state);
 
 /* native.c */
 bool ta_argument_length(ta_tinyscript_executor *state, bool checked);
+/* The arguments past a generic entry's width, which its prologue takes once its count is past it
+ * (d-call-overflow): the array handle the dispatch left for this frame. */
+bool ta_take_overflow(ta_tinyscript_executor *state);
 /* A native call's frame: the arguments it holds (width), whether a count follows them, whether it
  * constructs, and whether a bound receiver lies below it. */
 typedef struct { uint32_t width; bool counted, construct, has_receiver; } ta_native_frame;

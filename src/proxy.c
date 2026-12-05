@@ -104,6 +104,14 @@ static bool ta_proxy_parts(ta_tinyscript_executor *state, ta_binary64 proxy, ta_
         ta_language_error(state, TA_ERROR_TYPEERROR, "Cannot perform an operation on a proxy that has been revoked");
 }
 
+bool ta_proxy_slots(ta_tinyscript_executor *state, ta_binary64 value)
+{
+    if (!ta_proxy_object(state, value)) return ta_push_slot(state, ta_pack_value(TA_VOID, 0));
+    ta_binary64 parts[2];
+    return ta_proxy_parts(state, value, parts) && ta_iterator_pair(state, parts[0].bits, parts[1].bits) &&
+        ta_push_slot(state, ta_pack_value(TA_ARRAY, ta_pop(state)));
+}
+
 bool ta_proxy_access(ta_tinyscript_executor *state, const ta_proxy_request *request, ta_accessor_call *call)
 {
     ta_binary64 parts[2];
@@ -163,6 +171,8 @@ bool ta_enter_trap(ta_tinyscript_executor *state, const ta_accessor_call *call)
 
 __attribute__((noinline, cold)) bool ta_trap_return(ta_tinyscript_executor *state, uint8_t mode, ta_binary64 value)
 {
+    if (mode == TA_RETURN_HANDLE) /* A guest body answering a listing intrinsic, whose result is the array's handle. */
+        return ta_tag_kind(value.bits) == TA_ARRAY ? ta_push(state, ta_unpack_scalar(value)) : ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
     if (mode == TA_TRAP_CONSTRUCT)
         return ta_object_type(ta_tag_kind(value.bits)) ? ta_push_slot(state, value) :
             ta_language_error(state, TA_ERROR_TYPEERROR, "'construct' on proxy: trap returned a value that is not an object");
