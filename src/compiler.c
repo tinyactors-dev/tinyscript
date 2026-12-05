@@ -582,7 +582,9 @@ static ta_tinyscript_status ta_compile_program(const ta_compile_call *compile, t
     if (!program->arity) program->arity = 1;
     if (program->arity < program->scan_arity) program->arity = program->scan_arity;
     if (program->calls_number && program->names_conversion) program->dynamic_visitors = true;
-    if (program->dynamic_visitors && program->arity < 4) program->arity = 4;
+    /* The visitors' bodies call guest callbacks with up to four arguments (a replacer's match, one
+     * capture, position and string; flatMap's value, index and array), within the program's width. */
+    if ((program->dynamic_visitors || program->extended_visitors) && program->arity < 4) program->arity = 4;
     /* Where the program first asks for the visitors, which a visitor's refusal is reported at (the
      * visitor is library code, no source of the program's). */
     ta_tinyscript_diagnostic asked = {.source = UINT32_MAX};
@@ -630,7 +632,7 @@ static ta_tinyscript_status ta_compile_program(const ta_compile_call *compile, t
      * the image format's limit. */
     if (program->function_count + program->intrinsic_count >= (1u << 14)) {
         ta_fail(&compilation, TA_TINYSCRIPT_LIMIT, (ta_tinyscript_diagnostic){
-            "functions and intrinsics exceed the image's 16384 call targets", request->entry_source, 0});
+            "functions and intrinsics exceed the image's 16384 call targets", request->entry_source, 0, {0}});
         return TA_TINYSCRIPT_LIMIT;
     }
     for (ta_call_site *call = program->calls; call != NULL; call = call->previous) {
@@ -683,6 +685,13 @@ static ta_tinyscript_status ta_compile_module(const ta_compile_call *compile)
     ta_program *program = NULL;
     ta_tinyscript_status status = ta_compile_program(compile, &program);
     ta_tinyscript_diagnostic *diagnostic = &compile->result->diagnostic;
+    /* A limit names what ran out (d-no-arbitrary-limits): the image's buffer when it bounded the
+     * code and data the program is written into, else the compilation's workspace. */
+    if (status == TA_TINYSCRIPT_LIMIT && diagnostic->message == NULL) {
+        bool image = program != NULL && program->code.data != NULL && program->code.capacity == compile->result->image.capacity;
+        *diagnostic = (ta_tinyscript_diagnostic){image ? "the image exceeds its output buffer" : "compilation workspace exhausted",
+            compile->request->entry_source, 0, {0}};
+    }
     if (status == TA_TINYSCRIPT_INVALID && program && program->dynamic_imports && diagnostic->source < program->source_capacity &&
         !ta_statically_reached(program, compile->request->entry_source, diagnostic->source)) {
         diagnostic->message = "an import()ed module with an early error rejects its import(), which is not supported";

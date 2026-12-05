@@ -9,7 +9,16 @@
 
 enum {
     TA_CONTROL_DEPTH = 256,
-    TA_FRAME_DEPTH = 128,
+    /* Guest frames: the first ones inline in the executor; deeper ones in chunks from its allocator,
+     * up to its frame limit (a guest call takes two frames: its generic entry's and its body's). */
+    TA_FRAME_INLINE = 128,
+    TA_FRAME_CHUNK = 128,
+    TA_FRAME_DEFAULT_LIMIT = 20002,
+    /* A frame's locals (ta_frame.locals): in the executor's inline segment of TA_LOCAL_INLINE slots,
+     * then in segments of TA_LOCAL_CHUNK from its allocator; a frame never spans two. */
+    TA_LOCAL_INLINE = 2048,
+    TA_LOCAL_CHUNK = 4096,
+    TA_VALUE_HEADROOM = 256, /* Value slots a call leaves free: a RangeError past them. */
     TA_REGION_OPERATIONS = 8,
     TA_REGION_INSTRUCTIONS = 24,
     TA_REGEXP_WORDS = 8192,
@@ -102,6 +111,9 @@ typedef struct {
     const ta_numeric_block **blocks;
     const double *constants;
     uint32_t constant_count;
+    /* The slots a frame of it takes: its locals, then with blocks its region's temporaries and
+     * constants (ta_prepare_regions); at most TA_MAX_LOCALS. */
+    uint32_t frame_width;
     uint8_t local_types[TA_MAX_LOCALS];
 } ta_prepared_function;
 
@@ -229,9 +241,14 @@ typedef struct {
     uint32_t generator; /* The handle of the generator object whose body runs here, or 0. */
     uint32_t value_base;
     bool truth_result; /* Return conversion for bound target @@hasInstance. */
-    bool return_saved; /* A setter returns the assignment value saved below its frame. */
-    uint8_t trap_check; /* A Proxy trap's result conversion (TA_TRAP_HAS to TA_TRAP_DELETE), else TA_TRAP_NONE. */
-    ta_binary64 locals[TA_MAX_LOCALS];
+    /* What a return does beyond pushing the result, one byte the common return tests once:
+     * TA_RETURN_SAVED, a setter's, returns the assignment value saved below its frame; a Proxy
+     * trap's mode (TA_TRAP_HAS to TA_TRAP_CONSTRUCT, ta_trap_result) converts the result, and a
+     * set's then returns the saved value too. */
+    uint8_t return_mode;
+    /* Its function's frame_width slots, in a segment of the executor's locals that ends at
+     * segment_end: where the executor's next locals start again once the frame is left. */
+    ta_binary64 *locals, *segment_end;
 } ta_frame;
 
 /* A block of payloads beside the main block: an overflow block, whose header this is, or a main
@@ -315,8 +332,18 @@ struct ta_tinyscript_executor {
     ta_linked_cache *linked;
     size_t compile_cache_bytes;
     uint32_t realms; /* Realms open on the executor: it closes only when none is. */
+    /* The frames past frames[]: chunks of TA_FRAME_CHUNK from the allocator, made as a call first goes
+     * that deep and kept until the executor closes; frame_limit frames in all (a RangeError past it). */
+    ta_frame **frame_chunks;
+    uint32_t frame_chunk_count, frame_chunk_capacity, frame_limit;
+    /* Where the next frame's locals go, and the end of their segment: local_inline, or a segment of
+     * local_chunks, from the allocator as calls first need it and kept until the executor closes. */
+    ta_binary64 *local_top, *local_end;
+    ta_binary64 **local_chunks;
+    uint32_t local_chunk_count, local_chunk_capacity;
     /* The workspace after this header is initialized by live range or cache sentinel. */
-    ta_frame frames[TA_FRAME_DEPTH];
+    ta_frame frames[TA_FRAME_INLINE];
+    ta_binary64 local_inline[TA_LOCAL_INLINE];
     /* A regular expression match's captures, registers and backtrack stack (ta_regexp_workspace),
      * and in its last words the journal of a native that may pause (ta_native_journal_of). */
     union {
@@ -327,6 +354,82 @@ struct ta_tinyscript_executor {
         } native;
     };
 };
+
+/* The frame at depth index past the inline ones, in its chunk. */
+ta_frame *ta_chunk_frame(ta_tinyscript_executor *state, uint32_t index) __attribute__((cold));
+
+/* The frame at depth index (0 the outermost): inline, or in its chunk. */
+static inline ta_frame *ta_frame_at(ta_tinyscript_executor *state, uint32_t index)
+{
+    if (__builtin_expect(index < TA_FRAME_INLINE, 1)) return &state->frames[index];
+    return ta_chunk_frame(state, index);
+}
+
+/* The running frame. */
+static inline ta_frame *ta_frame_top(ta_tinyscript_executor *state)
+{
+    return ta_frame_at(state, state->frame_count - 1);
+}
+
+/* A frame past the inline ones, in a chunk made from the allocator; NULL with a RangeError raised
+ * past the executor's frame limit, with the value stack nearly full, or with no allocator. */
+ta_frame *ta_grow_frames(ta_tinyscript_executor *state) __attribute__((cold));
+
+/* A segment of locals with room for width slots past the current one's: the next one, made from the
+ * allocator the first time; NULL with a RangeError raised without an allocator or room. */
+ta_binary64 *ta_grow_locals(ta_tinyscript_executor *state, uint32_t width) __attribute__((cold));
+
+/* A new frame on top, frame_count counting it, with width slots of locals; NULL with a RangeError
+ * raised past the frame limit or the locals the executor can have. */
+static inline ta_frame *ta_push_frame(ta_tinyscript_executor *state, uint32_t width)
+{
+    uint32_t index = state->frame_count;
+    ta_binary64 *locals = state->local_top;
+    if (__builtin_expect(index >= TA_FRAME_INLINE || (size_t)(state->local_end - locals) < width, 0)) {
+        if ((size_t)(state->local_end - locals) < width && (locals = ta_grow_locals(state, width)) == NULL) return NULL;
+        ta_frame *frame = index >= TA_FRAME_INLINE ? ta_grow_frames(state) : &state->frames[state->frame_count++];
+        if (frame == NULL) return NULL;
+        frame->locals = locals;
+        frame->segment_end = state->local_end;
+        state->local_top = locals + width;
+        return frame;
+    }
+    state->frame_count = index + 1;
+    ta_frame *frame = &state->frames[index];
+    frame->locals = locals;
+    frame->segment_end = state->local_end;
+    state->local_top = locals + width;
+    return frame;
+}
+
+/* Leaves the top frame: its locals are the next frame's to take. */
+static inline const ta_frame *ta_pop_frame(ta_tinyscript_executor *state)
+{
+    const ta_frame *frame = ta_frame_at(state, --state->frame_count);
+    state->local_top = frame->locals;
+    state->local_end = frame->segment_end;
+    return frame;
+}
+
+/* Leaves every frame from depth up (frame_count becomes depth). */
+static inline void ta_cut_frames(ta_tinyscript_executor *state, uint32_t depth)
+{
+    if (depth >= state->frame_count) return;
+    const ta_frame *frame = ta_frame_at(state, depth);
+    state->local_top = frame->locals;
+    state->local_end = frame->segment_end;
+    state->frame_count = depth;
+}
+
+/* No frames: the locals start at the inline segment again. */
+static inline void ta_clear_frames(ta_tinyscript_executor *state)
+{
+    state->frame_count = 0;
+    state->local_top = state->local_inline;
+    state->local_end = state->local_inline + TA_LOCAL_INLINE;
+}
+/* The chunks back to the allocator (ta_tinyscript_close_executor). */
+void ta_release_frames(ta_tinyscript_executor *state);
 
 enum {
     TA_SESSION_HOT_BYTES = offsetof(ta_hot_state, fields),
@@ -451,6 +554,12 @@ bool ta_linked_call(ta_tinyscript_executor *state, const ta_linked_site *site);
  * the call runs in the library image's wider visitor, compiled at the executor's first such call. */
 typedef struct { ta_binary64 list, callback, option; uint32_t mode, base; bool truth_result, resumed; } ta_library_call;
 bool ta_linked_library(ta_tinyscript_executor *state, const ta_library_call *call);
+/* new Function(...) and its kin: the call's arguments, where its result goes, the kind
+ * (ta_dynamic_kind of the native), and whether a truth result is wanted. */
+typedef struct { ta_native_arguments args; uint32_t base, kind; bool truth_result; } ta_dynamic_call;
+bool ta_dynamic_function(ta_tinyscript_executor *state, const ta_dynamic_call *call);
+uint32_t ta_dynamic_kind(uint32_t native);
+bool ta_indirect_eval(ta_tinyscript_executor *state, const ta_dynamic_call *call);
 /* compile_source, linked_function and linked_call_frame, from the run loop. */
 bool ta_linked_intrinsic(ta_tinyscript_executor *state, uint32_t intrinsic);
 /* The compile that paused for fuel (TA_ERROR_PAUSED with no resume object), its operands still on
@@ -519,10 +628,11 @@ typedef struct { uint32_t intrinsic; ta_binary64 proxy, name, value, receiver; }
 bool ta_proxy_access(ta_tinyscript_executor *state, const ta_proxy_request *request, ta_accessor_call *call);
 /* delete of a Proxy's property in guest code: the deleteProperty trap, or the target's. */
 bool ta_proxy_delete(ta_tinyscript_executor *state, ta_binary64 proxy, ta_binary64 name);
-/* The frame of a planned trap (ta_complete_access). */
+/* The frame of a planned trap (ta_complete_access), whose arguments are on the value stack. */
 bool ta_enter_trap(ta_tinyscript_executor *state, const ta_accessor_call *call);
-/* A trap frame's result converted by its mode, on return: false when it threw. */
-bool ta_trap_result(ta_tinyscript_executor *state, uint8_t mode, ta_binary64 *value);
+/* The return of a trap's frame (ta_leave_frame): its result converted by its mode and pushed, or a
+ * set's saved value; false when the conversion threw. */
+bool ta_trap_return(ta_tinyscript_executor *state, uint8_t mode, ta_binary64 value);
 bool ta_call_unary(ta_tinyscript_executor *state);
 bool ta_read_getter(ta_tinyscript_executor *state, ta_binary64 receiver, uint64_t *bits);
 bool ta_read_field(ta_tinyscript_executor *state, ta_field_read *read);
@@ -575,6 +685,7 @@ bool ta_argument_length(ta_tinyscript_executor *state, bool checked);
  * constructs, and whether a bound receiver lies below it. */
 typedef struct { uint32_t width; bool counted, construct, has_receiver; } ta_native_frame;
 bool ta_call_native(ta_tinyscript_executor *state, ta_native_frame shape);
+bool ta_json_call(ta_tinyscript_executor *state, uint8_t intrinsic);
 /* Finishes the native that paused (hot.pending), its result pushed as its call would have, or the
  * compile that paused without a resume object (ta_linked_resume). */
 bool ta_native_resume(ta_tinyscript_executor *state);

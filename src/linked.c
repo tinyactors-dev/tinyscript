@@ -14,6 +14,10 @@ enum {
     TA_LINKED_KEY_HEADER = 7,
     TA_LINKED_KIND_FUNCTION = 1,
     TA_LINKED_KIND_LIBRARY = 2,
+    TA_LINKED_KIND_ASYNC = 3, /* AsyncFunction(...): an async function. */
+    TA_LINKED_KIND_GENERATOR = 4, /* GeneratorFunction(...): a generator function. */
+    TA_LINKED_KIND_ASYNC_GENERATOR = 5, /* AsyncGeneratorFunction(...): an async generator function. */
+    TA_LINKED_KIND_EVAL = 6, /* Indirect eval: strict global code, whose completion value main returns. */
     TA_LINKED_KIND_DEBUG = 0x80, /* Beside a program that keeps its functions' source text (a debug image). */
     TA_LINKED_VERSION = 1,
     TA_LINKED_FIRST_LINKS = 8,
@@ -30,6 +34,17 @@ static const size_t TA_LINKED_SOURCE_LIMIT = (size_t)256 << 10;
  * image gets a 32nd of the workspace, which a larger image outgrows into the second. */
 static const size_t ta_linked_workspaces[] = {(size_t)16 << 20, (size_t)64 << 20};
 static const char ta_linked_head[] = "export function main(){return function anonymous(";
+/* Eval code: a function main calls with the global this, which the compiler knows as eval code
+ * (ta_wrapped_function.eval) and makes return its completion value. */
+static const char ta_eval_head[] = "export function main(){return function(){";
+static const char ta_eval_tail[] = "\n}.call(globalThis);}";
+/* The heads of the other kinds CreateDynamicFunction makes (20.2.1.1.1), by TA_LINKED_KIND_ minus the
+ * async kind's: the same prefix, then the kind's keywords. */
+static const char *const ta_linked_kind_heads[] = {
+    "export function main(){return async function anonymous(",
+    "export function main(){return function* anonymous(",
+    "export function main(){return async function* anonymous(",
+};
 static const char ta_linked_middle[] = "\n) {\n";
 static const char ta_linked_tail[] = "\n};}";
 /* The head's text before "function anonymous(": what CreateDynamicFunction's source text (20.2.1.1.1)
@@ -55,6 +70,7 @@ struct ta_linked_entry {
     const ta_prepared_function *main;
     ta_linked_instance *instances; /* None: no session holds it, and it may be evicted. */
     uint32_t literal_base;
+    uint32_t first_line_shift; /* The wrapper's text before the source on its first line (positions). */
 };
 
 static void *ta_linked_allocate(ta_tinyscript_executor *state, size_t bytes)
@@ -81,7 +97,7 @@ static ta_linked_cache *ta_linked_open(ta_tinyscript_executor *executor)
     cache->bridge.handler_count = 1;
     cache->bridge.instructions = cache->bridge_code;
     cache->bridge.count = 4;
-    cache->bridge.local_count = 2;
+    cache->bridge.local_count = cache->bridge.frame_width = 2;
     cache->bridge.local_types[0] = cache->bridge.local_types[1] = TA_I64;
     executor->linked = cache;
     return cache;
@@ -113,15 +129,14 @@ static ta_linked_instance *ta_linked_closure(const ta_tinyscript_executor *state
 /* A bridge frame under the frame a call is about to start: it keeps the module to go back to. */
 static ta_frame *ta_push_bridge(ta_tinyscript_executor *state, uint32_t base, ta_binary64 callee)
 {
-    if (state->frame_count == TA_FRAME_DEPTH) return NULL;
-    ta_frame *frame = &state->frames[state->frame_count++];
+    ta_frame *frame = ta_push_frame(state, state->linked->bridge.frame_width);
+    if (frame == NULL) return NULL;
     frame->function = &state->linked->bridge;
     frame->position = 2;
     frame->generator = 0;
     frame->value_base = base;
     frame->truth_result = false;
-    frame->return_saved = false;
-    frame->trap_check = TA_TRAP_NONE;
+    frame->return_mode = TA_RETURN_PLAIN;
     frame->locals[0].bits = (uint64_t)(uintptr_t)state->module;
     frame->locals[1] = callee;
     return frame;
@@ -131,11 +146,11 @@ bool ta_unreachable(ta_tinyscript_executor *state, const ta_instruction *op)
 {
     const ta_linked_cache *cache = state->linked;
     if (!cache || (op != &cache->bridge_code[2] && op != &cache->bridge_code[3])) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
-    ta_frame *frame = &state->frames[state->frame_count - 1];
+    ta_frame *frame = ta_frame_top(state);
     state->module = (const ta_tinyscript_module *)(uintptr_t)frame->locals[0].bits;
     uint32_t base = frame->value_base;
     bool truth_result = frame->truth_result;
-    --state->frame_count;
+    ta_pop_frame(state);
     if (op == &cache->bridge_code[3]) {
         state->hot.value_count = base;
         return ta_throw_value(state, (ta_binary64){.bits = state->thrown.bits});
@@ -177,7 +192,7 @@ bool ta_linked_call(ta_tinyscript_executor *state, const ta_linked_site *site)
     if (!bridge) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
     bridge->truth_result = site->truth_result;
     if (!ta_start_frame(state, fn)) {
-        --state->frame_count;
+        ta_pop_frame(state);
         return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
     }
     state->module = &instance->module;
@@ -206,7 +221,7 @@ bool ta_linked_position(const ta_tinyscript_executor *state, const ta_prepared_f
         if (function < code->functions || function >= code->functions + code->function_count) continue;
         position->function = (uint32_t)(function - code->functions);
         if (!code->position_records.length || !ta_find_position(code->position_records, position)) return false;
-        if (position->line == 1 && position->column > TA_LINKED_FUNCTION_START) position->column -= TA_LINKED_FUNCTION_START;
+        if (position->line == 1 && position->column > entry->first_line_shift) position->column -= entry->first_line_shift;
         return true;
     }
     return false;
@@ -257,7 +272,7 @@ static bool ta_linked_closure_new(ta_tinyscript_executor *state)
  * the program's width. */
 static bool ta_linked_call_out(ta_tinyscript_executor *state)
 {
-    const ta_frame *top = &state->frames[state->frame_count - 1];
+    const ta_frame *top = ta_frame_top(state);
     const ta_prepared_function *import = &state->module->functions[top->function->instructions[top->position - 1].argument];
     uint32_t original = import->name_offset;
     bool counted = original != TA_INTRINSIC_CALL_NATIVE && original != TA_INTRINSIC_CALL_NATIVE_PAIR;
@@ -377,6 +392,7 @@ typedef struct {
     ta_bytes variables; /* The program's session-variable records (d-eval-session-variables), or empty. */
     uint32_t arity; /* The program's frame width: a call of the program's fits the function's. */
     bool debug; /* Keep the source text, as the program does (Function.prototype.toString). */
+    uint8_t kind; /* TA_LINKED_KIND_ASYNC, _GENERATOR or _ASYNC_GENERATOR; any other an ordinary function. */
 } ta_linked_source;
 
 static ta_bytes ta_carve(uint8_t **at, size_t bytes)
@@ -409,7 +425,11 @@ static size_t ta_linked_decoding_room(ta_bytes image)
 static ta_linked_entry *ta_linked_build(ta_tinyscript_executor *state, const ta_linked_source *source)
 {
     ta_linked_cache *cache = state->linked;
-    size_t text_bytes = sizeof ta_linked_head + sizeof ta_linked_middle + sizeof ta_linked_tail +
+    bool other_kind = source->kind >= TA_LINKED_KIND_ASYNC && source->kind <= TA_LINKED_KIND_ASYNC_GENERATOR;
+    ta_bytes head = other_kind ? ta_text(ta_linked_kind_heads[source->kind - TA_LINKED_KIND_ASYNC]) :
+        (ta_bytes){(const uint8_t *)ta_linked_head, sizeof ta_linked_head - 1};
+    bool eval = source->kind == TA_LINKED_KIND_EVAL;
+    size_t text_bytes = head.length + 1 + sizeof ta_linked_middle + sizeof ta_linked_tail + sizeof ta_eval_head + sizeof ta_eval_tail +
         (source->parameters.length + source->body.length) / 2 * 3;
     for (unsigned attempt = 0; attempt < sizeof ta_linked_workspaces / sizeof ta_linked_workspaces[0]; ++attempt) {
         size_t bytes = ta_linked_workspaces[attempt];
@@ -418,23 +438,38 @@ static ta_linked_entry *ta_linked_build(ta_tinyscript_executor *state, const ta_
         if (!scratch) { ta_runtime_error(state, TA_TINYSCRIPT_LIMIT); return NULL; }
         ta_buffer text = {scratch, text_bytes, 0};
         ta_buffer part;
-        ta_copy(text.data, ta_linked_head, sizeof ta_linked_head - 1);
-        text.length = sizeof ta_linked_head - 1;
-        ta_wrapped_function wrapped = {.function_start = TA_LINKED_FUNCTION_START,
-            .parameters_open = (uint32_t)text.length - 1};
-        part = (ta_buffer){text.data + text.length, text.capacity - text.length, 0};
-        bool encoded = ta_tinyscript_encode_utf8(source->parameters, &part) == TA_TINYSCRIPT_OK;
-        text.length += part.length;
-        wrapped.parameters_close = (uint32_t)text.length + 1;
-        wrapped.body_open = (uint32_t)text.length + 3;
-        ta_copy(text.data + text.length, ta_linked_middle, sizeof ta_linked_middle - 1);
-        text.length += sizeof ta_linked_middle - 1;
-        part = (ta_buffer){text.data + text.length, text.capacity - text.length, 0};
-        encoded = encoded && ta_tinyscript_encode_utf8(source->body, &part) == TA_TINYSCRIPT_OK;
-        text.length += part.length;
-        wrapped.body_close = (uint32_t)text.length + 1;
-        ta_copy(text.data + text.length, ta_linked_tail, sizeof ta_linked_tail - 1);
-        text.length += sizeof ta_linked_tail - 1;
+        ta_wrapped_function wrapped = {.function_start = TA_LINKED_FUNCTION_START};
+        bool encoded;
+        if (eval) {
+            /* function(){ then the source: its parameters (), its body's braces around the source. */
+            ta_copy(text.data, ta_eval_head, sizeof ta_eval_head - 1);
+            text.length = sizeof ta_eval_head - 1;
+            wrapped = (ta_wrapped_function){TA_LINKED_FUNCTION_START, (uint32_t)text.length - 3, (uint32_t)text.length - 2,
+                (uint32_t)text.length - 1, 0, true};
+            part = (ta_buffer){text.data + text.length, text.capacity - text.length, 0};
+            encoded = ta_tinyscript_encode_utf8(source->body, &part) == TA_TINYSCRIPT_OK;
+            text.length += part.length;
+            wrapped.body_close = (uint32_t)text.length + 1;
+            ta_copy(text.data + text.length, ta_eval_tail, sizeof ta_eval_tail - 1);
+            text.length += sizeof ta_eval_tail - 1;
+        } else {
+            ta_copy(text.data, head.data, head.length);
+            text.length = head.length;
+            wrapped.parameters_open = (uint32_t)text.length - 1;
+            part = (ta_buffer){text.data + text.length, text.capacity - text.length, 0};
+            encoded = ta_tinyscript_encode_utf8(source->parameters, &part) == TA_TINYSCRIPT_OK;
+            text.length += part.length;
+            wrapped.parameters_close = (uint32_t)text.length + 1;
+            wrapped.body_open = (uint32_t)text.length + 3;
+            ta_copy(text.data + text.length, ta_linked_middle, sizeof ta_linked_middle - 1);
+            text.length += sizeof ta_linked_middle - 1;
+            part = (ta_buffer){text.data + text.length, text.capacity - text.length, 0};
+            encoded = encoded && ta_tinyscript_encode_utf8(source->body, &part) == TA_TINYSCRIPT_OK;
+            text.length += part.length;
+            wrapped.body_close = (uint32_t)text.length + 1;
+            ta_copy(text.data + text.length, ta_linked_tail, sizeof ta_linked_tail - 1);
+            text.length += sizeof ta_linked_tail - 1;
+        }
         uint8_t *at = scratch + ((text_bytes + 7u) & ~(size_t)7u);
         size_t rest = bytes - (size_t)(at - scratch);
         ta_buffer image = {at, rest / 32, 0};
@@ -475,11 +510,12 @@ static ta_linked_entry *ta_linked_build(ta_tinyscript_executor *state, const ta_
         const ta_tinyscript_module *module = trial.result->module;
         if (status != TA_TINYSCRIPT_OK || !ta_linked_supported(module) ||
             !ta_find_export(module, ta_text("main")) || ta_find_export(module, ta_text("main"))->type->count != 0 ||
-            ta_find_export(module, ta_text("main"))->type->result != TA_LINKED_HANDLE_RESULT ||
+            (!eval && ta_find_export(module, ta_text("main"))->type->result != TA_LINKED_HANDLE_RESULT) ||
             cache->next_base >= TA_LINKED_RANGE_END || module->data.length > TA_LINKED_RANGE_END - cache->next_base) {
             ta_linked_release(state, scratch, bytes);
             if (status == TA_TINYSCRIPT_LIMIT) continue;
-            ta_unsupported(state, "the source uses what compiling at run time does not support");
+            ta_unsupported(state, other_kind ? "an async or generator function compiled at run time (linked images hold no generator yet)" :
+                "the source uses what compiling at run time does not support");
             return NULL;
         }
         size_t header = (sizeof(ta_linked_entry) + 7u) & ~(size_t)7u;
@@ -509,7 +545,8 @@ static ta_linked_entry *ta_linked_build(ta_tinyscript_executor *state, const ta_
         ta_tinyscript_module *prepared = final.result->module;
         ta_link_imports(prepared);
         *entry = (ta_linked_entry){.next = cache->entries, .bytes = total, .key = key, .module = prepared,
-            .main = ta_find_export(prepared, ta_text("main")), .literal_base = cache->next_base};
+            .main = ta_find_export(prepared, ta_text("main")), .literal_base = cache->next_base,
+            .first_line_shift = eval ? (uint32_t)sizeof ta_eval_head - 1 : TA_LINKED_FUNCTION_START};
         cache->next_base += (prepared->data.length + 7u) & ~7u;
         if (cache->next_base == entry->literal_base) cache->next_base += 8;
         cache->ranges[cache->range_count++] = (ta_heap_literal_range){entry->literal_base, (uint32_t)prepared->data.length, false};
@@ -598,14 +635,21 @@ static ta_linked_instance *ta_linked_instance_for(ta_tinyscript_executor *state,
  * the cost is above it. */
 static bool ta_compile_source(ta_tinyscript_executor *state, bool resumed)
 {
+    /* compile's operands are the parameters and the body; CreateDynamicFunction's (ta_dynamic_function)
+     * put a word between them: the function's kind, and 256 when the call wants a truth result. */
     ta_binary64 body = state->hot.values[state->hot.value_count - 1];
-    ta_binary64 parameters = state->hot.values[state->hot.value_count - 2];
+    ta_binary64 word = state->hot.values[state->hot.value_count - 2];
+    bool dynamic = ta_tag_kind(word.bits) == TA_NUMBER;
+    uint32_t operands = dynamic ? 3 : 2, kind = dynamic ? (uint32_t)word.number & 255u : TA_LINKED_KIND_FUNCTION;
+    bool truth_result = dynamic && ((uint32_t)word.number & 256u) != 0;
+    ta_binary64 parameters = state->hot.values[state->hot.value_count - operands];
     ta_string_view first, second;
     bool strings = ta_tag_kind(parameters.bits) == TA_STRING && ta_tag_kind(body.bits) == TA_STRING &&
         ta_string_view_at(state, ta_unpack_scalar(parameters), &first) && ta_string_view_at(state, ta_unpack_scalar(body), &second);
-    if (!state->compile_cache_bytes || !strings) {
-        state->hot.value_count -= 2;
-        if (!state->compile_cache_bytes)
+    bool compiles = state->compile_cache_bytes && state->allocator.allocate;
+    if (!compiles || !strings) {
+        state->hot.value_count -= operands;
+        if (!compiles)
             return ta_unsupported(state, "compiling at run time without an executor allocator and compile_cache_bytes");
         return ta_language_error(state, TA_ERROR_TYPEERROR, "compile takes the parameters and the body as strings");
     }
@@ -615,20 +659,20 @@ static bool ta_compile_source(ta_tinyscript_executor *state, bool resumed)
     ta_bytes variables = ta_linked_program(state->module)->session_variable_records;
     size_t key_length = TA_LINKED_KEY_HEADER + params.length + text.length + variables.length;
     if (params.length > TA_LINKED_SOURCE_LIMIT || text.length > TA_LINKED_SOURCE_LIMIT || key_length > TA_LINKED_SOURCE_LIMIT) {
-        state->hot.value_count -= 2;
+        state->hot.value_count -= operands;
         return ta_unsupported(state, "compiling at run time a source above 256 KiB");
     }
     ta_linked_cache *cache = ta_linked_open(state);
     if (!cache) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
     if (state->module->image.count >= TA_LINKED_BASE - TA_IMAGE_BASE) {
-        state->hot.value_count -= 2;
+        state->hot.value_count -= operands;
         return ta_unsupported(state, "compiling at run time beside an image heap that reaches the linked range");
     }
     const ta_tinyscript_module *program = ta_linked_program(state->module);
     bool debug = program->source_text != NULL;
     /* The program calls with its dispatch's width; the function takes as many arguments. */
     uint32_t arity = program->dispatch ? program->functions[program->dispatch - 1].type->count - 3u : 0;
-    uint8_t header[TA_LINKED_KEY_HEADER] = {TA_LINKED_KIND_FUNCTION | (debug ? TA_LINKED_KIND_DEBUG : 0), TA_LINKED_VERSION,
+    uint8_t header[TA_LINKED_KEY_HEADER] = {(uint8_t)(kind | (debug ? TA_LINKED_KIND_DEBUG : 0)), TA_LINKED_VERSION,
         (uint8_t)arity, (uint8_t)params.length, (uint8_t)(params.length >> 8), (uint8_t)(params.length >> 16),
         (uint8_t)(params.length >> 24)};
     ta_linked_entry **at = &cache->entries;
@@ -647,7 +691,7 @@ static bool ta_compile_source(ta_tinyscript_executor *state, bool resumed)
         return false;
     }
     *fuel = cost > *fuel ? 0 : *fuel - cost;
-    state->hot.value_count -= 2;
+    state->hot.value_count -= operands;
     if (entry) {
         *at = entry->next;
         entry->next = cache->entries;
@@ -662,7 +706,7 @@ static bool ta_compile_source(ta_tinyscript_executor *state, bool resumed)
             ta_copy(spare + sizeof header, params.data, params.length);
             ta_copy(spare + sizeof header + params.length, text.data, text.length);
             ta_copy(spare + sizeof header + params.length + text.length, variables.data, variables.length);
-            entry = ta_linked_build(state, &(ta_linked_source){{spare, key_length}, params, text, variables, arity, debug});
+            entry = ta_linked_build(state, &(ta_linked_source){{spare, key_length}, params, text, variables, arity, debug, (uint8_t)kind});
             ta_linked_release(state, spare, key_length);
         } else {
             uint8_t *key = heap->data + heap->used;
@@ -670,17 +714,66 @@ static bool ta_compile_source(ta_tinyscript_executor *state, bool resumed)
             ta_copy(key + sizeof header, params.data, params.length);
             ta_copy(key + sizeof header + params.length, text.data, text.length);
             ta_copy(key + sizeof header + params.length + text.length, variables.data, variables.length);
-            entry = ta_linked_build(state, &(ta_linked_source){{key, key_length}, params, text, variables, arity, debug});
+            entry = ta_linked_build(state, &(ta_linked_source){{key, key_length}, params, text, variables, arity, debug, (uint8_t)kind});
         }
         if (!entry) return false;
     }
     ta_linked_instance *instance = ta_linked_instance_for(state, entry);
     if (!instance) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
-    if (!ta_push_bridge(state, state->hot.value_count, (ta_binary64){.bits = TA_LINKED_BOX_FUNCTION}))
-        return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    /* Eval code's main returns its completion value, which the program takes as it is. */
+    ta_frame *bridge = ta_push_bridge(state, state->hot.value_count,
+        (ta_binary64){.bits = kind == TA_LINKED_KIND_EVAL ? 0 : TA_LINKED_BOX_FUNCTION});
+    if (!bridge) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    bridge->truth_result = truth_result;
     state->module = &instance->module;
     if (!ta_start_frame(state, entry->main)) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
     return true;
+}
+
+/* Function, AsyncFunction, GeneratorFunction and AsyncGeneratorFunction, called or constructed
+ * (CreateDynamicFunction, 20.2.1.1.1): every argument but the last converted to a string and joined
+ * with commas, the parameters; the last converted, the body; then compiled as compile does, with the
+ * kind between them. A conversion that would run guest code refuses (ta_value_string). */
+bool ta_dynamic_function(ta_tinyscript_executor *state, const ta_dynamic_call *call)
+{
+    uint32_t count = call->args.count, first = ta_stack_depth(state);
+    for (uint32_t i = 0; i + 1 < count; ++i) {
+        if (i && !ta_ascii_value(state, ta_text(","))) return false;
+        if (i) ta_stack_at(state, ta_stack_depth(state) - 1)->number = ta_unpack_scalar(*ta_stack_at(state, ta_stack_depth(state) - 1));
+        if (!ta_value_string(state, call->args.values[i])) return false;
+    }
+    if (!ta_join_text_parts(state, first)) return false;
+    ta_binary64 parameters = ta_pop_slot(state);
+    ta_binary64 body = ta_pack_value(TA_STRING, (double)INT32_MIN);
+    if (count) {
+        if (!ta_value_string(state, call->args.values[count - 1])) return false;
+        body = ta_pack_value(TA_STRING, ta_pop(state));
+    }
+    state->hot.value_count = call->base;
+    if (!ta_push_slot(state, parameters) || !ta_push(state, call->kind + (call->truth_result ? 256u : 0u)) || !ta_push_slot(state, body))
+        return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    return ta_compile_source(state, false);
+}
+
+/* Indirect eval (PerformEval, 19.2.1.1, strict): a value that is not a string is the result as it
+ * is; a string is compiled as eval code, whose main returns its completion value. */
+bool ta_indirect_eval(ta_tinyscript_executor *state, const ta_dynamic_call *call)
+{
+    ta_binary64 source = call->args.count ? call->args.values[0] : ta_pack_value(TA_VOID, 0);
+    state->hot.value_count = call->base;
+    if (ta_tag_kind(source.bits) != TA_STRING)
+        return ta_push_slot(state, source) && (!call->truth_result || ta_boolean_result(state));
+    if (!ta_push_slot(state, ta_pack_value(TA_STRING, (double)INT32_MIN)) ||
+        !ta_push(state, TA_LINKED_KIND_EVAL + (call->truth_result ? 256u : 0u)) || !ta_push_slot(state, source))
+        return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    return ta_compile_source(state, false);
+}
+
+uint32_t ta_dynamic_kind(uint32_t native)
+{
+    return native == TA_NATIVE_GLOBAL_FUNCTION ? TA_LINKED_KIND_FUNCTION : native == TA_NATIVE_ASYNC_FUNCTION ? TA_LINKED_KIND_ASYNC :
+        native == TA_NATIVE_GENERATOR_FUNCTION ? TA_LINKED_KIND_GENERATOR :
+        native == TA_NATIVE_ASYNC_GENERATOR_FUNCTION ? TA_LINKED_KIND_ASYNC_GENERATOR : 0;
 }
 
 /* A library call that pauses for fuel keeps its values on the stack at its base, the mode and
@@ -721,7 +814,7 @@ static ta_linked_entry *ta_linked_library_entry(ta_tinyscript_executor *state, c
     ta_library_source(&text);
     *fuel = cost > *fuel ? 0 : *fuel - cost;
     ta_linked_entry *entry = ta_linked_build(state, &(ta_linked_source){{key, key_length}, {key + sizeof header, 2},
-        {key + sizeof header + 2, key_length - sizeof header - 2}, {NULL, 0}, 0, false});
+        {key + sizeof header + 2, key_length - sizeof header - 2}, {NULL, 0}, 0, false, TA_LINKED_KIND_LIBRARY});
     ta_linked_release(state, key, key_length);
     cache->library = entry;
     return entry;
@@ -743,7 +836,7 @@ bool ta_linked_library(ta_tinyscript_executor *state, const ta_library_call *cal
     if (!ta_push_slot(state, call->list) || !ta_push_slot(state, call->callback) || !ta_push_slot(state, call->option) ||
         !ta_push(state, 0) || !ta_push(state, call->mode) || !ta_push(state, 1) ||
         !ta_start_frame(state, visitor)) {
-        --state->frame_count;
+        ta_pop_frame(state);
         return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
     }
     state->module = &instance->module;
@@ -816,8 +909,8 @@ void ta_linked_collected(ta_tinyscript_executor *state)
     for (uint32_t i = 0; i < cache->link_count; ++i) cache->links[i].instance->seen = false;
     ta_linked_mark_module(state->module);
     for (uint32_t i = 0; i < state->frame_count; ++i)
-        if (state->frames[i].function == &cache->bridge)
-            ta_linked_mark_module((const ta_tinyscript_module *)(uintptr_t)state->frames[i].locals[0].bits);
+        if (ta_frame_at(state, i)->function == &cache->bridge)
+            ta_linked_mark_module((const ta_tinyscript_module *)(uintptr_t)ta_frame_at(state, i)->locals[0].bits);
     for (uint32_t id = 1; id <= state->hot.object_count; ++id) {
         const ta_object *object = &state->hot.objects[-(ptrdiff_t)id];
         ta_linked_instance *instance = object->kind == TA_OBJECT_CLOSURE ? ta_linked_closure_instance(object->value.closure) : NULL;

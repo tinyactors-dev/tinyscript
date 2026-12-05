@@ -51,6 +51,9 @@ enum {
     TA_TEXTDECODER = 259, /* methods (builtin-encoding.c). */
     TA_ARRAYBUFFER = 260, /* Method owner of ArrayBuffer.prototype's methods (builtin-typedarray.c). */
     TA_DATAVIEW = 261, /* Method owner of DataView.prototype's methods (builtin-typedarray.c). */
+    TA_ASYNCFUNCTION = 262, /* Owners of %AsyncFunction%, %GeneratorFunction% and */
+    TA_GENERATORFUNCTION = 263, /* %AsyncGeneratorFunction% themselves (builtin-function.c): */
+    TA_ASYNCGENERATORFUNCTION = 264, /* each is its prototype's constructor, never a global. */
     TA_REGEXPSTRING = 21, /* Iterator source only: a RegExp String Iterator. */
     TA_NAMESPACE = 22, /* A module namespace object (d-namespace-object). */
     TA_PROXY = 23, /* A Proxy exotic object (d-proxy-slice): a handle naming its target and handler. */
@@ -77,7 +80,7 @@ enum {
 typedef enum { TA_HINT_STRING, TA_HINT_NUMBER, TA_HINT_DEFAULT, TA_HINT_TEXT } ta_primitive_hint;
 
 enum { TA_PROTO_NAME_REFERENCE = TA_NATIVE_NAME_REFERENCE + 65536, /* Native ids are 16 bits (d-native-block-globals). */
-    TA_FIELD_LENGTH, TA_FIELD_NAME, TA_FIELD_VALUE, TA_FIELD_DONE, TA_FIELD_MESSAGE, TA_FIELD_CAUSE, TA_FIELD_GLOBAL_THIS, TA_FIELD_PROTOTYPE, TA_FIELD_CONSTRUCTOR, TA_FIELD_MATH, TA_FIELD_LAST_INDEX, TA_FIELD_REGEX_SOURCE, TA_FIELD_REGEX_FLAGS, TA_FIELD_EMPTY_REGEX, TA_FIELD_WRITABLE, TA_FIELD_ENUMERABLE, TA_FIELD_CONFIGURABLE, TA_FIELD_GET, TA_FIELD_SET, TA_FIELD_ERROR, TA_FIELD_SUPPRESSED, TA_FIELD_ERRORS, TA_FIELD_NEXT, TA_FIELD_CALLEE, TA_FIELD_INDEX, TA_FIELD_INPUT, TA_FIELD_GROUPS, TA_FIELD_INDICES, TA_FIELD_JSON, TA_FIELD_REFLECT, TA_FIELD_CONSOLE, TA_FIELD_MODULE, TA_ERROR_NAME_REFERENCE };
+    TA_FIELD_LENGTH, TA_FIELD_NAME, TA_FIELD_VALUE, TA_FIELD_DONE, TA_FIELD_MESSAGE, TA_FIELD_CAUSE, TA_FIELD_GLOBAL_THIS, TA_FIELD_PROTOTYPE, TA_FIELD_CONSTRUCTOR, TA_FIELD_MATH, TA_FIELD_LAST_INDEX, TA_FIELD_REGEX_SOURCE, TA_FIELD_REGEX_FLAGS, TA_FIELD_EMPTY_REGEX, TA_FIELD_WRITABLE, TA_FIELD_ENUMERABLE, TA_FIELD_CONFIGURABLE, TA_FIELD_GET, TA_FIELD_SET, TA_FIELD_ERROR, TA_FIELD_SUPPRESSED, TA_FIELD_ERRORS, TA_FIELD_NEXT, TA_FIELD_CALLEE, TA_FIELD_INDEX, TA_FIELD_INPUT, TA_FIELD_GROUPS, TA_FIELD_INDICES, TA_FIELD_JSON, TA_FIELD_REFLECT, TA_FIELD_CONSOLE, TA_FIELD_MODULE, TA_FIELD_PERFORMANCE, TA_FIELD_PERFORMANCE_TAG, TA_FIELD_TIME_ORIGIN, TA_ERROR_NAME_REFERENCE };
 
 /* The other own-value modes are intrinsic ids for values, entries and spread. */
 enum { TA_VISIT_DEFINE = 0, TA_VISIT_ASSIGN_SOURCES, TA_VISIT_ASSIGN_KEYS };
@@ -146,7 +149,14 @@ enum { TA_WORD, TA_LITERAL_NUMBER, TA_LITERAL_STRING, TA_LITERAL_REGEX, TA_TEMPL
  * and the body's braces, as byte offsets in source 0. Its parameters and body are each valid alone
  * (CreateDynamicFunction, 20.2.1.1.1) when the parse of the whole has the function's
  * formal_parameters and statement_block at exactly these. All zero: not such a compilation. */
-typedef struct { uint32_t function_start, parameters_open, parameters_close, body_open, body_close; } ta_wrapped_function;
+/* planned_global's index for a direct eval (eval called by its name), refused where it runs until it
+ * keeps its caller's variables in environment records (p2-dynamic-code); the others name ta_planned_globals. */
+enum { TA_PLANNED_DIRECT_EVAL = 65535 };
+
+typedef struct {
+    uint32_t function_start, parameters_open, parameters_close, body_open, body_close;
+    bool eval; /* The function is eval code (PerformEval, 19.2.1.1): its value is the completion value. */
+} ta_wrapped_function;
 
 typedef struct {
     const ta_tinyscript_compile_request *request;

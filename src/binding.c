@@ -60,7 +60,10 @@ static bool ta_module_function(const ta_module_reader *reader, const ta_syntax_n
     ta_function *function = &program->functions[program->function_count];
     *function = (ta_function){.source = reader->tree->source, .text_start = ta_node_start(node), .exported = kind.exported,
         .generator = generator};
-    if (async && generator && kind.exported) return ta_error(&place, "an exported async generator has no host form");
+    /* The entry module's exports are the embedder's to call; an async generator has no host form there.
+     * Another module's is a value its importers take, as any function. */
+    if (async && generator && kind.exported && reader->tree->source == reader->compilation->request->entry_source)
+        return ta_error(&place, "an exported async generator has no host form");
     function->async_generator = async && generator;
     function->async = async;
     function->generator = generator || async;
@@ -740,6 +743,18 @@ static bool ta_class_initializer(ta_closure_walk *walk, const ta_syntax_node *el
     return true;
 }
 
+/* Whether a class heritage extends anything: TypeScript's class A implements I has an implements
+ * clause alone, erased, and the class is no derived class. */
+static bool ta_heritage_extends(const ta_syntax_node *heritage)
+{
+    ta_syntax_node child = *heritage;
+    if (ta_node_field(&child, TA_GRAMMAR_FIELD_value)) return true;
+    child = *heritage;
+    for (bool more = ta_node_first(&child); more; more = ta_node_next(&child))
+        if (ta_node_symbol(&child) == TA_GRAMMAR_extends_clause) return true;
+    return false;
+}
+
 /* A class's plan: its fields in their order with their initializers' closures, its private names,
  * and its default constructor when it has no explicit one. */
 static bool ta_open_class(ta_closure_walk *walk, const ta_syntax_node *node)
@@ -759,7 +774,7 @@ static bool ta_open_class(ta_closure_walk *walk, const ta_syntax_node *node)
     bool derived = false, constructor = false;
     ta_syntax_node part = *node;
     for (bool more = ta_node_first(&part); more; more = ta_node_next(&part))
-        if (ta_node_symbol(&part) == TA_GRAMMAR_class_heritage) derived = true;
+        if (ta_node_symbol(&part) == TA_GRAMMAR_class_heritage && ta_heritage_extends(&part)) derived = true;
     ta_syntax_node element = body;
     for (bool more = ta_node_first(&element); more; more = ta_node_next(&element)) {
         ta_grammar_symbol symbol = ta_node_symbol(&element);
@@ -901,7 +916,7 @@ static bool ta_enter_function(ta_closure_walk *walk, const ta_syntax_node *node,
                 ta_node_at(walk->tree->syntax, (ta_node_sought){plan->start, TA_GRAMMAR_abstract_class_declaration}, &class_node)) {
                 ta_syntax_node heritage = class_node;
                 for (bool more = ta_node_first(&heritage); more; more = ta_node_next(&heritage))
-                    if (ta_node_symbol(&heritage) == TA_GRAMMAR_class_heritage) derived = true;
+                    if (ta_node_symbol(&heritage) == TA_GRAMMAR_class_heritage && ta_heritage_extends(&heritage)) derived = true;
                 fn.source.inferred_name = ta_class_name(walk, &class_node);
             }
             fn.source.callable_kind = derived ? TA_JS_DERIVED : TA_JS_CLASS;
@@ -946,8 +961,12 @@ static void ta_names_this(ta_closure_walk *walk, uint32_t offset)
  * field's initializer and a static block make none. */
 static void ta_names_arguments(ta_closure_walk *walk, uint32_t offset)
 {
+    const ta_wrapped_function *wrapped = &walk->scan->compilation->wrapped;
     for (uint32_t at = ta_innermost(walk, offset); at > 0; --at) {
         ta_scope_entry *entry = &walk->scopes[at - 1];
+        /* Eval code is global code: arguments there, or in its arrows, is a global name (19.2.1.1). */
+        if (wrapped->eval && walk->tree->source == 0 && entry->closure && !entry->arrow &&
+            entry->closure->source.text_start == wrapped->function_start) return;
         if (entry->arrow) {
             entry->closure->arrow_arguments = true;
             continue;
@@ -1131,7 +1150,7 @@ static bool ta_link_library(ta_compilation *compilation, ta_program *program, co
     size_t length = header.length + generated.length - line;
     uint8_t *text = ta_allocate(&compilation->arena, length, 1);
     if (!text) {
-        ta_fail(compilation, TA_TINYSCRIPT_LIMIT, (ta_tinyscript_diagnostic){"compilation workspace exhausted", 0, 0});
+        ta_fail(compilation, TA_TINYSCRIPT_LIMIT, (ta_tinyscript_diagnostic){"compilation workspace exhausted", 0, 0, {0}});
         return false;
     }
     ta_copy(text, header.data, header.length);

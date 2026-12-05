@@ -24,6 +24,9 @@ typedef struct {
     const char *message;
     uint32_t source;
     uint32_t offset;
+    /* The source's name, which source cannot be mapped back to: it also counts sources the compiler
+     * adds itself. Borrowed until the workspace is reused; empty when there is no source. */
+    ta_tinyscript_bytes name;
 } ta_tinyscript_diagnostic;
 
 typedef struct { ta_tinyscript_bytes name; ta_tinyscript_bytes text; } ta_tinyscript_source;
@@ -118,10 +121,16 @@ typedef struct {
      * its allocator: entries no session can reach are evicted, least recently used first. Zero, or
      * no allocator: compiling at run time is unsupported. */
     size_t compile_cache_bytes;
+    /* The deepest guest call a session may make: past it, the call throws a RangeError ("Maximum
+     * call stack size exceeded"). Zero: 10,000. The first calls run in the executor's own storage
+     * (64 calls, or fewer with many locals); deeper ones take about 300 bytes per call (more with
+     * many locals) from the allocator, kept until the executor closes. Without an allocator, a
+     * session's calls stop there. */
+    uint32_t max_call_depth;
 } ta_tinyscript_executor_request;
 
 /* The stacks and caches sessions run on: the value stack, the frames and the run loop's caches,
- * about 170 KB. Open one per host thread and give it to every realm that thread runs; a realm
+ * about 90 KB. Open one per host thread and give it to every realm that thread runs; a realm
  * borrows it while a call on it runs, and parks its live frames in its own heap when another
  * realm takes it. The executor retains its workspace, which must outlive every realm on it. */
 ta_tinyscript_status ta_tinyscript_open_executor(const ta_tinyscript_executor_request *request,

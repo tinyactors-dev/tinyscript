@@ -443,6 +443,7 @@ static const struct { uint8_t length; uint8_t units[24]; } ta_field_names[] = {
     {10, "i\0n\0d\0e\0x"}, {10, "i\0n\0p\0u\0t"}, {12, "g\0r\0o\0u\0p\0s"}, {14, "i\0n\0d\0i\0c\0e\0s"},
     {8, "J\0S\0O\0N"}, {14, "R\0e\0f\0l\0e\0c\0t"}, {14, "c\0o\0n\0s\0o\0l\0e"},
     {12, "M\0o\0d\0u\0l\0e"},
+    {22, "p\0e\0r\0f\0o\0r\0m\0a\0n\0c\0e"}, {22, "P\0e\0r\0f\0o\0r\0m\0a\0n\0c\0e"}, {20, "t\0i\0m\0e\0O\0r\0i\0g\0i\0n"},
 };
 
 typedef struct {
@@ -462,17 +463,20 @@ enum { TA_REGEX_FLAGS_IRREGULAR = 1 << TA_REGEX_FLAG_GETTERS, TA_REGEX_FLAGS_NUL
  * the assignment result survive suspension and collection in live VM lanes. */
 /* A guest call a property access plans: an accessor (receiver, the getter or setter, the setter's
  * argument and the assignment's result), or a Proxy's trap (trap is its mode, TA_TRAP_GET to
- * TA_TRAP_DELETE: receiver is the handler, target the trap, and arguments its count arguments). */
+ * TA_TRAP_DELETE: receiver is the handler and target the trap, whose arguments wait on the value
+ * stack below the plan's placeholder). The mode fills the padding after setter: every property
+ * access zeroes one of these, so it must not grow. */
 typedef struct {
     ta_binary64 receiver, target, argument, result;
     bool setter;
-    uint8_t trap, count;
-    ta_binary64 arguments[4];
+    uint8_t trap;
 } ta_accessor_call;
 /* How a trap's frame converts its result on return: a get's as it is; a has's to a raw truth; a
  * set's to a TypeError when falsy, else the assignment's value; a deleteProperty's to a TypeError
- * when falsy, else a raw true (strict code). */
-enum { TA_TRAP_NONE, TA_TRAP_GET, TA_TRAP_HAS, TA_TRAP_SET, TA_TRAP_DELETE };
+ * when falsy, else a raw true (strict code); a construct's to a TypeError when not an object. */
+enum { TA_TRAP_NONE, TA_TRAP_GET, TA_TRAP_HAS, TA_TRAP_SET, TA_TRAP_DELETE, TA_TRAP_CONSTRUCT };
+/* A frame's return_mode for a setter: the value of TA_TRAP_GET, whose trap needs no conversion. */
+enum { TA_RETURN_PLAIN = TA_TRAP_NONE, TA_RETURN_SAVED = TA_TRAP_GET };
 
 /* OwnPropertyKeys visits integer indices numerically, the remaining strings
  * in creation order, then symbols in creation order. The order buffer is the
@@ -1057,7 +1061,6 @@ typedef struct {
     unsigned written;
 } ta_static_call;
 bool ta_call_live_static(ta_tinyscript_executor *state, ta_static_call call);
-bool ta_json_call(ta_tinyscript_executor *state, uint8_t intrinsic);
 bool ta_global_binding(ta_tinyscript_executor *state, uint32_t intrinsic);
 
 /* Small helpers the run loop and the built-ins inline. */
@@ -1145,6 +1148,8 @@ static inline bool ta_throw_pending(ta_tinyscript_executor *state, ta_binary64 v
 /* Ends the invocation as unsupported, with `reason` (a static string) as the outcome's message
  * (d-unsupported-reason). Out of line and cold: only refusals call it. */
 bool ta_unsupported(ta_tinyscript_executor *state, const char *reason);
+bool ta_source_constructor(ta_binary64 value);
+bool ta_refuse_source_constructor(ta_tinyscript_executor *state);
 /* A failed ta_own_source_for: a module namespace object refused by the path's name (namespace.c). */
 bool ta_own_source_refused(ta_tinyscript_executor *state, ta_binary64 receiver, const char *path);
 bool ta_module_namespace_integrity(ta_tinyscript_executor *state, ta_binary64 receiver, uint32_t method);

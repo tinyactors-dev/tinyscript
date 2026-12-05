@@ -3,24 +3,117 @@
  * resumption. */
 #include "runtime.h"
 
+ta_frame *ta_chunk_frame(ta_tinyscript_executor *state, uint32_t index)
+{
+    index -= TA_FRAME_INLINE;
+    return &state->frame_chunks[index / TA_FRAME_CHUNK][index % TA_FRAME_CHUNK];
+}
+
+ta_frame *ta_grow_frames(ta_tinyscript_executor *state)
+{
+    uint32_t index = state->frame_count;
+    /* A call past the inline frames leaves the value stack room to make the RangeError it throws
+     * when the stack is full. */
+    bool values = state->hot.value_count <= TA_VALUE_DEPTH - TA_VALUE_HEADROOM;
+    uint32_t limit = state->frame_limit ? state->frame_limit : TA_FRAME_DEFAULT_LIMIT;
+    uint32_t chunk = (index - TA_FRAME_INLINE) / TA_FRAME_CHUNK;
+    if (!values || index >= limit || !state->allocator.allocate) {
+        ta_language_error(state, TA_ERROR_RANGEERROR, "Maximum call stack size exceeded");
+        return NULL;
+    }
+    if (chunk >= state->frame_chunk_count) {
+        if (chunk == state->frame_chunk_capacity) {
+            /* The table of chunks doubles, from eight. */
+            uint32_t capacity = chunk ? chunk * 2 : 8;
+            ta_frame **table = state->allocator.allocate(state->allocator.context, capacity * sizeof *table, _Alignof(ta_frame *));
+            if (!table) {
+                ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+                return NULL;
+            }
+            for (uint32_t i = 0; i < chunk; ++i) table[i] = state->frame_chunks[i];
+            if (chunk) state->allocator.release(state->allocator.context, state->frame_chunks, chunk * sizeof *table);
+            state->frame_chunks = table;
+            state->frame_chunk_capacity = capacity;
+        }
+        ta_frame *made = state->allocator.allocate(state->allocator.context, TA_FRAME_CHUNK * sizeof(ta_frame), _Alignof(ta_frame));
+        if (!made) {
+            ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+            return NULL;
+        }
+        state->frame_chunks[state->frame_chunk_count++] = made;
+    }
+    ++state->frame_count;
+    return ta_frame_at(state, index);
+}
+
+ta_binary64 *ta_grow_locals(ta_tinyscript_executor *state, uint32_t width)
+{
+    /* The segment after the current one: the inline segment comes first, then the chunks in order. */
+    uint32_t next = 0;
+    if (state->local_end != state->local_inline + TA_LOCAL_INLINE)
+        while (next < state->local_chunk_count && state->local_chunks[next++] + TA_LOCAL_CHUNK != state->local_end) {}
+    if (width > TA_LOCAL_CHUNK || !state->allocator.allocate) {
+        ta_language_error(state, TA_ERROR_RANGEERROR, "Maximum call stack size exceeded");
+        return NULL;
+    }
+    if (next == state->local_chunk_count) {
+        if (next == state->local_chunk_capacity) {
+            uint32_t capacity = next ? next * 2 : 8;
+            ta_binary64 **table = state->allocator.allocate(state->allocator.context, capacity * sizeof *table, _Alignof(ta_binary64 *));
+            if (!table) {
+                ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+                return NULL;
+            }
+            for (uint32_t i = 0; i < next; ++i) table[i] = state->local_chunks[i];
+            if (next) state->allocator.release(state->allocator.context, state->local_chunks, next * sizeof *table);
+            state->local_chunks = table;
+            state->local_chunk_capacity = capacity;
+        }
+        ta_binary64 *made = state->allocator.allocate(state->allocator.context, TA_LOCAL_CHUNK * sizeof *made, _Alignof(ta_binary64));
+        if (!made) {
+            ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+            return NULL;
+        }
+        state->local_chunks[state->local_chunk_count++] = made;
+    }
+    state->local_top = state->local_chunks[next];
+    state->local_end = state->local_top + TA_LOCAL_CHUNK;
+    return state->local_top;
+}
+
+void ta_release_frames(ta_tinyscript_executor *state)
+{
+    for (uint32_t i = 0; i < state->local_chunk_count; ++i)
+        state->allocator.release(state->allocator.context, state->local_chunks[i], TA_LOCAL_CHUNK * sizeof(ta_binary64));
+    if (state->local_chunk_capacity)
+        state->allocator.release(state->allocator.context, state->local_chunks, state->local_chunk_capacity * sizeof *state->local_chunks);
+    state->local_chunks = NULL;
+    state->local_chunk_count = state->local_chunk_capacity = 0;
+    for (uint32_t i = 0; i < state->frame_chunk_count; ++i)
+        state->allocator.release(state->allocator.context, state->frame_chunks[i], TA_FRAME_CHUNK * sizeof(ta_frame));
+    if (state->frame_chunk_capacity)
+        state->allocator.release(state->allocator.context, state->frame_chunks, state->frame_chunk_capacity * sizeof *state->frame_chunks);
+    state->frame_chunks = NULL;
+    state->frame_chunk_count = state->frame_chunk_capacity = 0;
+}
+
 bool ta_start_frame(ta_tinyscript_executor *invocation, const ta_prepared_function *function)
 {
-    if (invocation->frame_count == TA_FRAME_DEPTH || invocation->hot.value_count < function->type->count)
-        return false;
-    ta_frame *frame = &invocation->frames[invocation->frame_count++];
+    if (invocation->hot.value_count < function->type->count) return false;
+    ta_frame *frame = ta_push_frame(invocation, function->frame_width);
+    if (frame == NULL) return false;
     frame->function = function;
     frame->position = 0;
     frame->generator = 0; /* Beside position: one store clears both. */
     frame->truth_result = false;
-    frame->return_saved = false;
-    frame->trap_check = TA_TRAP_NONE;
-    invocation->hot.value_count -= function->type->count;
-    frame->value_base = invocation->hot.value_count;
-    ta_copy(frame->locals, invocation->hot.values + frame->value_base, function->type->count * sizeof(double));
-    ta_zero(frame->locals + function->type->count,
-            (function->local_count - function->type->count) * sizeof(double));
+    frame->return_mode = TA_RETURN_PLAIN;
+    uint32_t base = invocation->hot.value_count -= function->type->count;
+    frame->value_base = base;
+    ta_binary64 *locals = frame->locals;
+    ta_copy(locals, invocation->hot.values + base, function->type->count * sizeof(double));
+    ta_zero(locals + function->type->count, (function->local_count - function->type->count) * sizeof(double));
     if (function->constant_count != 0)
-        ta_copy(frame->locals + function->local_count + TA_REGION_OPERATIONS, function->constants,
+        ta_copy(locals + function->local_count + TA_REGION_OPERATIONS, function->constants,
                 function->constant_count * sizeof(double));
     return true;
 }
@@ -128,7 +221,7 @@ static ta_generator_record *ta_generator_at(ta_tinyscript_executor *state, doubl
 /* Leaves the running generator's frame, its result pushed for the caller as a return pushes it. */
 static bool ta_generator_leave(ta_tinyscript_executor *state, ta_binary64 result)
 {
-    const ta_frame *frame = &state->frames[--state->frame_count];
+    const ta_frame *frame = ta_pop_frame(state);
     state->hot.value_count = frame->value_base;
     if (!ta_push_slot(state, result)) return false;
     return !frame->truth_result || ta_boolean_result(state);
@@ -137,7 +230,7 @@ static bool ta_generator_leave(ta_tinyscript_executor *state, ta_binary64 result
 /* The running frame, and its values above the operands already taken, into the generator's record. */
 static bool ta_generator_save(ta_tinyscript_executor *state, double handle)
 {
-    const ta_frame *frame = &state->frames[state->frame_count - 1];
+    const ta_frame *frame = ta_frame_top(state);
     const ta_prepared_function *fn = frame->function;
     uint32_t locals = fn->local_count, values = state->hot.value_count - frame->value_base;
     ta_generator_record *generator = ta_generator_at(state, handle);
@@ -193,7 +286,7 @@ static bool ta_async_start(ta_tinyscript_executor *state)
             .value.ordinary = {.record = &generator->ordinary, .brand = TA_BRAND_GENERATOR}})) return false;
     double handle = ta_pop(state);
     if (!ta_generator_save(state, handle)) return false;
-    const ta_frame *frame = &state->frames[--state->frame_count];
+    const ta_frame *frame = ta_pop_frame(state);
     state->hot.value_count = frame->value_base;
     return ta_promise_async(state, ta_pack_value(TA_RECORD, handle), frame->truth_result);
 }
@@ -202,7 +295,7 @@ static bool ta_async_start(ta_tinyscript_executor *state)
 static ta_generator_record *ta_running_generator(ta_tinyscript_executor *state, double handle)
 {
     ta_generator_record *generator = ta_generator_at(state, handle);
-    if (generator && state->frames[state->frame_count - 1].generator == (uint32_t)(int32_t)handle) return generator;
+    if (generator && ta_frame_top(state)->generator == (uint32_t)(int32_t)handle) return generator;
     ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
     return NULL;
 }
@@ -249,7 +342,7 @@ bool ta_generator_resume(ta_tinyscript_executor *state, const ta_generator_call 
     if (!generator) return ta_language_error(state, TA_ERROR_TYPEERROR, "Receiver is not a generator");
     if (generator->state == TA_GENERATOR_EXECUTING) {
         /* A body an exception left is complete (27.5.3.3); one still on the stack runs. */
-        if (generator->depth < state->frame_count && state->frames[generator->depth].generator == (uint32_t)(int32_t)handle)
+        if (generator->depth < state->frame_count && ta_frame_at(state, generator->depth)->generator == (uint32_t)(int32_t)handle)
             return ta_language_error(state, TA_ERROR_TYPEERROR, "Generator is already running");
         generator->state = TA_GENERATOR_COMPLETED;
     }
@@ -265,15 +358,15 @@ bool ta_generator_resume(ta_tinyscript_executor *state, const ta_generator_call 
     }
     const ta_generator_frame *saved = generator->frame;
     const ta_prepared_function *fn = &state->module->functions[saved->function];
-    if (state->frame_count == TA_FRAME_DEPTH || saved->value_count + 1u > TA_VALUE_DEPTH - state->hot.value_count)
+    if (saved->value_count + 1u > TA_VALUE_DEPTH - state->hot.value_count)
         return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
-    ta_frame *frame = &state->frames[state->frame_count++];
+    ta_frame *frame = ta_push_frame(state, fn->frame_width);
+    if (frame == NULL) return false;
     frame->function = fn;
     frame->position = saved->position;
     frame->value_base = state->hot.value_count;
     frame->truth_result = call->truth_result;
-    frame->return_saved = false;
-    frame->trap_check = TA_TRAP_NONE;
+    frame->return_mode = TA_RETURN_PLAIN;
     frame->generator = (uint32_t)(int32_t)handle;
     ta_copy(frame->locals, saved->slots, saved->local_count * sizeof *saved->slots);
     if (fn->constant_count != 0)
@@ -324,6 +417,7 @@ __attribute__((noinline, cold)) bool ta_unsupported(ta_tinyscript_executor *stat
 static __attribute__((noinline, cold)) bool ta_refuse_planned_global(ta_tinyscript_executor *state)
 {
     uint32_t index = (uint32_t)(int32_t)ta_pop(state);
+    if (index == TA_PLANNED_DIRECT_EVAL) return ta_unsupported(state, "direct eval (eval called by its name)");
     if (index >= sizeof ta_planned_globals / sizeof ta_planned_globals[0])
         return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
     return ta_unsupported(state, ta_planned_globals[index]);
@@ -409,10 +503,8 @@ bool ta_effect(ta_tinyscript_executor *invocation, uint32_t intrinsic)
          * with more than one argument (d-patched-builtins), off every other intrinsic's path. */
         --invocation->next_request;
         if (intrinsic == TA_INTRINSIC_STATIC_ORIGINAL) return ta_static_original(invocation);
-        bool parse = intrinsic == TA_INTRINSIC_JSON_PARSE_LIBRARY || intrinsic == TA_INTRINSIC_JSON_PARSE_TWO;
-        if (intrinsic >= TA_INTRINSIC_JSON_PARSE_TWO && ta_well_known_id(invocation, TA_WELL_KNOWN_GLOBAL_OBJECT))
-            return ta_json_call(invocation, (uint8_t)intrinsic);
-        return parse ? ta_parse_json(invocation) : ta_stringify_json(invocation);
+        if (intrinsic >= TA_INTRINSIC_JSON_PARSE_TWO) return ta_json_call(invocation, (uint8_t)intrinsic);
+        return intrinsic == TA_INTRINSIC_JSON_PARSE_LIBRARY ? ta_parse_json(invocation) : ta_stringify_json(invocation);
     }
     /* The message is written in the heap's gap; past it, in a block from the overflow path, which a
      * packed session's heap always needs (d-heap-sizing-small). */
@@ -444,12 +536,15 @@ bool ta_effect(ta_tinyscript_executor *invocation, uint32_t intrinsic)
 
 static bool ta_leave_frame(ta_tinyscript_executor *invocation)
 {
-    const ta_frame *frame = &invocation->frames[--invocation->frame_count];
+    const ta_frame *frame = ta_pop_frame(invocation);
     bool has_result = frame->function->type->result != TA_VOID;
     ta_binary64 value = has_result ? invocation->hot.values[--invocation->hot.value_count] : (ta_binary64){0};
     invocation->hot.value_count = frame->value_base;
-    if (__builtin_expect(frame->trap_check != TA_TRAP_NONE, 0) && !ta_trap_result(invocation, frame->trap_check, &value)) return false;
-    if (frame->return_saved) value = invocation->hot.values[--invocation->hot.value_count];
+    if (frame->return_mode) {
+        /* A Proxy trap's frame finishes out of line: it never returns to the host or to a truth test. */
+        if (__builtin_expect(frame->return_mode > TA_RETURN_SAVED, 0)) return ta_trap_return(invocation, frame->return_mode, value);
+        value = invocation->hot.values[--invocation->hot.value_count];
+    }
     if (invocation->frame_count + 1 == invocation->initializing) invocation->initializing = 0;
     if (invocation->frame_count == 0) {
         if (__builtin_expect(invocation->promise_jobs || invocation->promise_draining, 0)) {
@@ -809,14 +904,14 @@ static bool ta_unwind(ta_tinyscript_executor *state, uint32_t tag, ta_promise_ou
     bool carries = outcome.has_result;
     uint8_t lane = outcome.lane;
     if (state->frame_count && (state->thrown.bits != payload.bits || state->thrown.owner != state->current)) {
-        const ta_frame *top = &state->frames[state->frame_count - 1];
+        const ta_frame *top = ta_frame_top(state);
         state->thrown.owner = state->current;
         state->thrown.bits = payload.bits;
         state->thrown.function = top->function;
         state->thrown.instruction = top->position - 1;
     }
     for (uint32_t depth = state->frame_count; depth; --depth) {
-        ta_frame *frame = &state->frames[depth - 1];
+        ta_frame *frame = ta_frame_at(state, depth - 1);
         const ta_prepared_function *fn = frame->function;
         uint32_t site = frame->position - 1;
         const ta_handler *best = NULL;
@@ -827,7 +922,7 @@ static bool ta_unwind(ta_tinyscript_executor *state, uint32_t tag, ta_promise_ou
                 (!best || entry->opening > best->opening)) best = entry;
         }
         if (!best) continue;
-        state->frame_count = depth;
+        ta_cut_frames(state, depth);
         state->hot.value_count = frame->value_base + best->base;
         frame->position = best->target;
         if (best->tag != TA_NO_TARGET && carries) return ta_push_slot(state, payload);
@@ -838,7 +933,7 @@ static bool ta_unwind(ta_tinyscript_executor *state, uint32_t tag, ta_promise_ou
         state->promise_draining = false; /* The driver itself threw: the queued jobs go with the outcome it kept. */
         state->promise_jobs = state->promise_head = 0;
     }
-    state->frame_count = 0;
+    ta_clear_frames(state);
     state->hot.value_count = 0;
     /* A thrown Number reaches the embedder as a number, as a returned one does (ta_leave_frame). */
     state->result_type = lane == TA_DYNAMIC && carries && ta_tag_kind(payload.bits) == TA_NUMBER ? TA_NUMBER : lane;
@@ -1374,7 +1469,7 @@ static bool ta_step(ta_tinyscript_executor *invocation, ta_frame *frame, const t
                 if (intrinsic == TA_INTRINSIC_JSON_PARSE)
                     return ta_well_known_id(invocation, TA_WELL_KNOWN_GLOBAL_OBJECT) ? ta_json_call(invocation, TA_INTRINSIC_JSON_PARSE) : ta_parse_json(invocation);
                 if (intrinsic == TA_INTRINSIC_JSON_STRINGIFY)
-                    return ta_well_known_id(invocation, TA_WELL_KNOWN_GLOBAL_OBJECT) ? ta_json_call(invocation, TA_INTRINSIC_JSON_STRINGIFY) : ta_stringify_json(invocation);
+                    return ta_json_call(invocation, TA_INTRINSIC_JSON_STRINGIFY); /* It may meet guest code. */
                 if (intrinsic == TA_INTRINSIC_STRING_COERCE) {
                     ta_binary64 value = invocation->hot.values[--invocation->hot.value_count];
                     return ta_tag_kind(value.bits) == TA_SYMBOL ?
@@ -1536,7 +1631,7 @@ static uint32_t ta_value_registers(ta_tinyscript_executor *state, ta_binary64 *r
             case TA_OP_I32_CLZ: registers[op.destination].number = ta_integer_count(op.opcode, ta_integer_bits(left)); continue;
             case TA_OP_I32_MUL: registers[op.destination].number = ta_integer_value(ta_integer_bits(left) * ta_integer_bits(right)); continue;
             case TA_REG_LOOKUP_RETURN: {
-                if (state->frame_count == TA_FRAME_DEPTH) return i;
+                if (state->frame_count >= TA_FRAME_INLINE) return i;
                 const ta_prepared_function *fn = &state->module->functions[(uint32_t)right];
                 const ta_instruction *table = &fn->instructions[fn->return_table];
                 double key = fn->type->arguments[0] == TA_NUMBER ?
@@ -1680,7 +1775,7 @@ ta_tinyscript_status ta_executor_run(ta_tinyscript_executor *invocation, uint64_
         }
     }
     for (; spent < fuel;) {
-        ta_frame *frame = &invocation->frames[invocation->frame_count - 1];
+        ta_frame *frame = ta_frame_top(invocation);
         if (frame->function->blocks != NULL && frame->function->blocks[frame->position] != NULL &&
             invocation->hot.value_count < TA_VALUE_DEPTH - TA_REGION_INSTRUCTIONS) {
             spent += ta_run_blocks(invocation, frame, fuel - spent);

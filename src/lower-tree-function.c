@@ -21,7 +21,7 @@ static uint32_t ta_tree_add_local(ta_tree_lowering *lowering, uint32_t binding, 
 {
     ta_function *function = lowering->body->function;
     uint32_t slot = function->parameter_count + function->local_count;
-    if (lowering->local_count >= TA_MAX_LOCALS || slot >= TA_MAX_LOCALS) return UINT32_MAX;
+    if (lowering->local_count >= TA_MAX_LOCALS || slot >= TA_MAX_LOCALS) return ta_tree_frame_full(lowering);
     function->local_types[function->local_count++] = cell ? TA_BOOLEAN : TA_DYNAMIC;
     lowering->locals[lowering->local_count++] = (ta_tree_local){binding, slot, TA_DYNAMIC, cell};
     return slot;
@@ -709,7 +709,7 @@ static bool ta_tree_parameter_environment(ta_tree_lowering *lowering, const tiny
 static uint32_t ta_tree_frame_slot(ta_tree_lowering *lowering, uint8_t type)
 {
     ta_function *function = lowering->body->function;
-    if (function->parameter_count + function->local_count >= TA_MAX_LOCALS) return UINT32_MAX;
+    if (function->parameter_count + function->local_count >= TA_MAX_LOCALS) return ta_tree_frame_full(lowering);
     uint32_t slot = function->parameter_count + function->local_count;
     function->local_types[function->local_count++] = type;
     return slot;
@@ -1266,6 +1266,8 @@ static bool ta_tree_meta_property(ta_tree_lowering *lowering, ta_tree_frame *fra
     tinyparse_tree_cursor_storage child = frame->node;
     tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&child;
     if (!tinyparse_tree_cursor_goto_first_child(cursor) || ta_symbol(lowering->syntax, cursor) != TA_GRAMMAR_kw_new) return false;
+    /* Eval code is global code: new.target there, or in an arrow of it, is an early error (19.2.1.1). */
+    if (ta_tree_eval_code(lowering, true)) return ta_tree_early_error(lowering, &frame->node, "new.target outside a function");
     uint32_t value = ta_tree_new_target(lowering);
     if (value == 0) return ta_tree_unsupported(lowering, &frame->node, "new.target here is not lowered yet");
     frame->visit = TA_TREE_NONE;

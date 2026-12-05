@@ -17,7 +17,7 @@ enum { TA_TREE_NORMAL = 0, TA_TREE_THROWN = 1, TA_TREE_FIRST_EXIT = 2 };
 static uint32_t ta_tree_temporary(ta_tree_lowering *lowering, uint8_t type)
 {
     ta_function *function = lowering->body->function;
-    if (function->parameter_count + function->local_count >= TA_MAX_LOCALS) return UINT32_MAX;
+    if (function->parameter_count + function->local_count >= TA_MAX_LOCALS) return ta_tree_frame_full(lowering);
     uint32_t slot = function->parameter_count + function->local_count;
     function->local_types[function->local_count++] = type;
     return slot;
@@ -461,6 +461,13 @@ static bool ta_tree_expression_statement(ta_tree_lowering *lowering, ta_tree_fra
     for (uint32_t i = 0; i < values.count; ++i) {
         uint32_t value = values.nodes[i];
         uint8_t type = ir->nodes[value].type;
+        /* Eval code keeps the statement's value: its completion value (ta_tree_completion_write). */
+        if (i + 1 == values.count && lowering->completes && !lowering->finally_depth) {
+            uint32_t write = ta_tree_completion_write(lowering, value);
+            if (write == 0) return false;
+            ta_ir_attach(ir, sequence, write);
+            continue;
+        }
         ta_ir_attach(ir, sequence, type == TA_VOID || type == TA_IR_NEVER ? value : ta_tree_discard(ir, value));
     }
     return ta_tree_push(lowering, sequence);
@@ -471,7 +478,8 @@ static bool ta_tree_expression_statement(ta_tree_lowering *lowering, ta_tree_fra
 static bool ta_tree_return(ta_tree_lowering *lowering, ta_tree_frame *frame)
 {
     /* A Script or a Module holds no return (ECMA-262 16.1.1, 16.2.1.1: [~Return]). */
-    if (lowering->function == TA_RESOLVE_NONE) return ta_tree_early_error(lowering, &frame->node, "return outside a function");
+    if (lowering->function == TA_RESOLVE_NONE || ta_tree_eval_code(lowering, false))
+        return ta_tree_early_error(lowering, &frame->node, "return outside a function");
     ta_ir *ir = &lowering->ir;
     ta_ir_children values = ta_tree_values(lowering, frame);
     if (values.count > 1) return false;
@@ -486,6 +494,20 @@ static bool ta_tree_return(ta_tree_lowering *lowering, ta_tree_frame *frame)
     uint8_t type = ir->nodes[value].type;
     /* return f() of a call that never completes (it throws): the call alone, nothing returned. */
     if (type == TA_IR_NEVER) return ta_tree_push(lowering, value);
+    /* A function annotated void: return; (and return f() of a call with no value) returns nothing; a
+     * value lowers it again with a tagged result, which JavaScript returns whatever the annotation. */
+    const ta_function *annotated = lowering->body->function;
+    if (!annotated->infer_result && annotated->result_type == TA_VOID) {
+        if (values.count && type != TA_VOID) return ta_tree_widen_result(lowering);
+        uint32_t site = ta_tree_site(lowering, &frame->node);
+        uint32_t exit = ta_tree_crosses(lowering, UINT32_MAX) ?
+            ta_tree_jump(lowering, &(ta_tree_exit){.floor = UINT32_MAX, .site = site}) :
+            ta_ir_return(ir, (ta_ir_return_fields){.site = site});
+        if (exit == 0) return false;
+        if (!values.count) return ta_tree_push(lowering, exit);
+        return ta_tree_push(lowering, ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = ir->nodes[exit].type,
+            .body = {(uint32_t[]){value, exit}, 2}}));
+    }
     /* return f() of a call with no value: the call, then undefined. */
     if (type == TA_VOID) {
         value = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_DYNAMIC, .body = {(uint32_t[]){value, ta_tree_undefined(ir)}, 2}});

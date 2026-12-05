@@ -11,10 +11,12 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
+#include <stdbool.h>
 
 enum {
-    SOURCE_LIMIT = 256,
-    COMPILE_BYTES = 16 * 1024 * 1024,
+    /* As the replay driver's: the parser takes half, about a hundred bytes per byte of the largest source. */
+    COMPILE_BYTES = 80 * 1024 * 1024,
     ARTIFACT_BYTES = 2 * 1024 * 1024,
     INVOCATION_BYTES = 512 * 1024,
     EXECUTOR_BYTES = 384 * 1024,
@@ -22,9 +24,9 @@ enum {
 static const size_t COMPILE_CACHE_BYTES = (size_t)32 << 20;
 
 typedef struct {
-    ta_tinyscript_source sources[SOURCE_LIMIT];
+    ta_tinyscript_source *sources; /* Grown as the compiler asks for more. */
     char *root;
-    uint32_t count;
+    uint32_t count, capacity;
     char *unreadable; /* An import the resolver could not read, for its own diagnostic. */
 } source_set;
 
@@ -38,6 +40,7 @@ typedef struct {
     uint32_t debug;
     int script; /* Compile the entry as a Script (ECMA-262 16.1), not as a module. */
     int raw; /* --raw: a string result, and in --flat every string, printed as its text. */
+    size_t max_memory; /* --max-memory: what a compile's workspace and image together may take; 0: the machine's memory. */
     int flat; /* --flat: one path = value line per leaf of the result. */
 } command;
 
@@ -88,7 +91,7 @@ static ta_tinyscript_bytes read_file(const char *path)
     size_t length = 0;
     if (fseek(file, 0, SEEK_END) == 0) {
         long end = ftell(file);
-        if (end >= 0 && (unsigned long)end <= ARTIFACT_BYTES && fseek(file, 0, SEEK_SET) == 0) {
+        if (end >= 0 && (unsigned long)end < SIZE_MAX && fseek(file, 0, SEEK_SET) == 0) {
             length = (size_t)end;
             bytes = malloc(length + 1);
             if (bytes != NULL && fread(bytes, 1, length, file) != length) {
@@ -105,7 +108,13 @@ static ta_tinyscript_status load_source(void *context, ta_tinyscript_bytes name,
                                         ta_tinyscript_bytes *source)
 {
     source_set *set = context;
-    if (set->count == SOURCE_LIMIT) return TA_TINYSCRIPT_LIMIT;
+    if (set->count == set->capacity) {
+        uint32_t capacity = set->capacity ? set->capacity * 2 : 64;
+        ta_tinyscript_source *grown = capacity > set->capacity ? realloc(set->sources, capacity * sizeof *grown) : NULL;
+        if (grown == NULL) return TA_TINYSCRIPT_LIMIT;
+        set->sources = grown;
+        set->capacity = capacity;
+    }
     char *copy = strndup((const char *)name.data, name.length);
     if (copy == NULL) return TA_TINYSCRIPT_LIMIT;
     if (!suffix(copy, ".js") && !suffix(copy, ".ts") && !suffix(copy, ".json")) {
@@ -133,6 +142,18 @@ static ta_tinyscript_status load_source(void *context, ta_tinyscript_bytes name,
     return TA_TINYSCRIPT_OK;
 }
 
+/* The sources read after the first keep, given back: a compile run again reads its imports again. */
+static void free_reads(source_set *set, uint32_t keep)
+{
+    for (uint32_t index = keep; index < set->count; ++index) {
+        free((void *)set->sources[index].name.data);
+        free((void *)set->sources[index].text.data);
+    }
+    set->count = keep;
+    free(set->unreadable);
+    set->unreadable = NULL;
+}
+
 static void free_sources(source_set *set)
 {
     for (uint32_t index = 0; index < set->count; ++index) {
@@ -141,6 +162,7 @@ static void free_sources(source_set *set)
     }
     free(set->unreadable);
     free(set->root);
+    free(set->sources);
 }
 
 /* The sources' root for an entry file: the folder of the nearest package.json at or above the entry's
@@ -196,6 +218,43 @@ static int source_input(const command *options, source_set *set, const char **en
     return set->root != NULL && load_source(set, text(*entry), &source) == TA_TINYSCRIPT_OK;
 }
 
+/* The machine's memory: the default cap of a compile's retries. _SC_PHYS_PAGES is not
+ * POSIX, and macOS hides it under _XOPEN_SOURCE, so without it the cap is 4 GiB. */
+static size_t machine_memory(void)
+{
+#ifdef _SC_PHYS_PAGES
+    long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && size > 0) return (size_t)pages * (size_t)size;
+#endif
+    return (size_t)1 << 32;
+}
+
+/* A compile's two buffers: the workspace and the image's; held is the workspace of the last
+ * compile, kept until its diagnostic is reported (a message may be written in it). */
+typedef struct {
+    size_t workspace, image;
+    void *held;
+} compile_sizes;
+
+/* One compile with the buffers sizes gives; the status, the image in output (its owner the caller).
+ * The previous compile's workspace is given back first. */
+static ta_tinyscript_status compile_once(const ta_tinyscript_compile_request *base, compile_sizes *sizes,
+                                         ta_tinyscript_compile_result *result)
+{
+    ta_tinyscript_compile_request request = *base;
+    free(sizes->held);
+    void *workspace = sizes->held = malloc(sizes->workspace);
+    void *output = malloc(sizes->image);
+    request.workspace = (ta_tinyscript_buffer){workspace, sizes->workspace, 0};
+    *result = (ta_tinyscript_compile_result){.image = {output, sizes->image, 0}};
+    ta_tinyscript_status status = workspace == NULL || output == NULL ? TA_TINYSCRIPT_LIMIT : ta_tinyscript_compile(&request, result);
+    if (status != TA_TINYSCRIPT_OK) {
+        free(output);
+        result->image.data = NULL;
+    }
+    return status;
+}
+
 static ta_tinyscript_bytes compile(const command *options, const char **entry)
 {
     source_set set = {0};
@@ -204,22 +263,45 @@ static ta_tinyscript_bytes compile(const command *options, const char **entry)
         message("could not read source files");
         return (ta_tinyscript_bytes){0};
     }
-    void *workspace = malloc(COMPILE_BYTES);
-    void *output = malloc(ARTIFACT_BYTES);
     /* A Script is the program's main entry: the CLI starts it as it starts a module's main. */
     const ta_tinyscript_script script = {.source = 0, .export_name = text("main")};
     ta_tinyscript_compile_request request = {
         .sources = set.sources, .source_count = set.count, .debug = options->debug,
-        .workspace = {workspace, COMPILE_BYTES, 0}, .resolve = load_source, .resolve_context = &set,
+        .resolve = load_source, .resolve_context = &set,
         .scripts = options->script ? &script : NULL, .script_count = options->script ? 1 : 0,
     };
-    ta_tinyscript_compile_result result = {.image = {output, ARTIFACT_BYTES, 0}};
-    ta_tinyscript_status status = workspace == NULL || output == NULL ? TA_TINYSCRIPT_LIMIT :
-        ta_tinyscript_compile(&request, &result);
+    /* A limit compiles again with the buffer that ran out doubled, until both together would pass
+     * the cap: the machine's memory, or --max-memory (d-no-arbitrary-limits). */
+    size_t cap = options->max_memory ? options->max_memory : machine_memory();
+    compile_sizes sizes = {COMPILE_BYTES, ARTIFACT_BYTES, NULL};
+    ta_tinyscript_compile_result result;
+    ta_tinyscript_status status;
+    for (;;) {
+        status = compile_once(&request, &sizes, &result);
+        /* Only a buffer that ran out is grown; a limit of the image format or of a function's frame
+         * (a LIMIT that names something else) stands. */
+        const char *named = result.diagnostic.message;
+        bool image = named != NULL && strstr(named, "output buffer") != NULL;
+        if (status != TA_TINYSCRIPT_LIMIT || (named != NULL && !image && strstr(named, "workspace") == NULL)) break;
+        compile_sizes next = sizes;
+        if (image) next.image *= 2;
+        else next.workspace *= 2;
+        if (next.workspace + next.image > cap || next.workspace < sizes.workspace || next.image < sizes.image) break;
+        free_reads(&set, request.source_count);
+        sizes.workspace = next.workspace;
+        sizes.image = next.image;
+    }
+    void *output = result.image.data;
     if (status != TA_TINYSCRIPT_OK) {
         const ta_tinyscript_diagnostic diagnostic = result.diagnostic;
-        if (diagnostic.source < set.count && diagnostic.message != NULL) {
-            ta_tinyscript_source source = set.sources[diagnostic.source];
+        /* The source by its name: the index also counts sources the compiler added itself. */
+        const ta_tinyscript_source *found = NULL;
+        for (uint32_t index = 0; diagnostic.message != NULL && diagnostic.name.data != NULL && index < set.count; ++index)
+            if (set.sources[index].name.length == diagnostic.name.length &&
+                memcmp(set.sources[index].name.data, diagnostic.name.data, diagnostic.name.length) == 0)
+                found = &set.sources[index];
+        if (found != NULL) {
+            ta_tinyscript_source source = *found;
             size_t line = 1;
             size_t column = 1;
             for (size_t index = 0; index < diagnostic.offset && index < source.text.length; ++index) {
@@ -241,13 +323,17 @@ static ta_tinyscript_bytes compile(const command *options, const char **entry)
             /* A source the compiler linked itself (a library body): no file to point into. */
             const char *kind = status == TA_TINYSCRIPT_INVALID ? "syntax error: " :
                 status == TA_TINYSCRIPT_UNSUPPORTED ? "outside the supported profile: " : "";
-            fprintf(stderr, "tinyscript: library source %u, offset %u: %s%s\n", (unsigned)diagnostic.source,
+            fprintf(stderr, "tinyscript: %.*s (source %u), offset %u: %s%s\n", (int)diagnostic.name.length,
+                    diagnostic.name.data ? (const char *)diagnostic.name.data : "library", (unsigned)diagnostic.source,
                     (unsigned)diagnostic.offset, kind, diagnostic.message);
         } else message("could not compile within the supported profile and workspace");
-        free(output);
+        if (status == TA_TINYSCRIPT_LIMIT && (result.diagnostic.message == NULL || strstr(result.diagnostic.message, "workspace") != NULL ||
+                                               strstr(result.diagnostic.message, "output buffer") != NULL))
+            fprintf(stderr, "tinyscript: at the memory cap of %zu MiB: a workspace of %zu MiB and an image buffer of %zu MiB "
+                    "(--max-memory raises the cap)\n", cap >> 20, sizes.workspace >> 20, sizes.image >> 20);
         output = NULL;
     }
-    free(workspace);
+    free(sizes.held);
     free_sources(&set);
     return (ta_tinyscript_bytes){output, result.image.length};
 }
@@ -1026,13 +1112,15 @@ static int process_image(const command *options, ta_tinyscript_bytes image, int 
 
 static void help(void)
 {
-    puts("Usage: tinyscript run [--script] [--raw] [--flat] <file|directory|image.wasm> [-- args...]\n"
-         "       tinyscript compile [-g] [--script] [--entrypoint file] [--out path] <file|directory>\n"
+    puts("Usage: tinyscript run [--script] [--raw] [--flat] [--max-memory N] <file|directory|image.wasm> [-- args...]\n"
+         "       tinyscript compile [-g] [--script] [--max-memory N] [--entrypoint file] [--out path] <file|directory>\n"
          "       tinyscript disassemble <image.wasm>\n"
          "       tinyscript help\n"
          "\n"
          "run prints main's result as JSON; --raw prints a string result as its text, --flat one\n"
-         "path = value line per leaf (with --raw, strings as their text).");
+         "path = value line per leaf (with --raw, strings as their text). A compile that runs out of its workspace\n"
+         "or image buffer compiles again with it doubled, up to --max-memory (bytes, or with K, M or G; the default\n"
+         "is the machine's memory).");
 }
 
 static int parse_command(command *options, int compiling)
@@ -1048,6 +1136,13 @@ static int parse_command(command *options, int compiling)
         else if (strcmp(argument, "--script") == 0) options->script = 1;
         else if (!compiling && strcmp(argument, "--raw") == 0) options->raw = 1;
         else if (!compiling && strcmp(argument, "--flat") == 0) options->flat = 1;
+        else if (strcmp(argument, "--max-memory") == 0 && index + 1 < options->argument_count) {
+            char *end = NULL;
+            unsigned long long amount = strtoull(options->arguments[++index], &end, 10);
+            unsigned shift = *end == 'G' ? 30 : *end == 'M' ? 20 : *end == 'K' ? 10 : 0;
+            if (end == options->arguments[index] || (shift && end[1] != '\0') || (!shift && *end != '\0') || amount == 0) return 0;
+            options->max_memory = (size_t)amount << shift;
+        }
         else if (compiling && strcmp(argument, "--entrypoint") == 0 && index + 1 < options->argument_count)
             options->entry = options->arguments[++index];
         else if (compiling && strcmp(argument, "--out") == 0 && index + 1 < options->argument_count)
