@@ -367,6 +367,30 @@ static void ta_note_visitors(ta_program *program, const ta_leaf_list *list, ta_s
     }
 }
 
+/* The intrinsic families a leaf can reach (d-intrinsic-families), conservatively: a family's every
+ * name sets its bit, and a way to reach a global by a name the text does not hold sets every bit (the
+ * global object as a value or by a computed key; eval, Function, a constructor property, a dynamic
+ * import or tinyscript:compiler, which compile at run time). A Script's this is the global object, so
+ * this as a value is noted for the program to decide. A run-time reach past these refuses. */
+static void ta_note_families(const ta_leaf_list *list, uint32_t j, ta_source_facts *facts)
+{
+    static const char *const typed[] = {"ArrayBuffer", "SharedArrayBuffer", "DataView", "Int8Array", "Uint8Array",
+        "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float16Array", "Float32Array",
+        "Float64Array", "BigInt64Array", "BigUint64Array", "TextEncoder", "TextDecoder"};
+    ta_bytes text = ta_leaf_text(list, j);
+    if (list->leaves[j].symbol == TA_GRAMMAR_string && text.length >= 2) text = (ta_bytes){text.data + 1, text.length - 2};
+    bool member = ta_leaf_is(list, j + 1, ".") || ta_leaf_is(list, j + 1, "?.");
+    for (size_t i = 0; i < sizeof typed / sizeof typed[0]; ++i)
+        if (ta_text_is(text, typed[i])) facts->families |= TA_FAMILY_TYPED;
+    if (ta_text_is(text, "Proxy")) facts->families |= TA_FAMILY_PROXY;
+    if (ta_text_is(text, "this") && !member) facts->this_value = true;
+    bool method = ta_leaf_is(list, j + 1, "(") && !(j && (ta_leaf_is(list, j - 1, ".") || ta_leaf_is(list, j - 1, "?.")));
+    if (ta_text_is(text, "eval") || ta_text_is(text, "Function") || ta_text_is(text, "tinyscript:compiler") ||
+        (ta_text_is(text, "globalThis") && !member) || (ta_text_is(text, "constructor") && !method) ||
+        (ta_text_is(text, "import") && ta_leaf_is(list, j + 1, "(")))
+        facts->families = TA_FAMILY_ALL;
+}
+
 /* The regular expression literals and the strings passed straight to search(), in order, and the names
  * that make a program's patterns objects. */
 static bool ta_note_patterns(ta_compilation *compilation, const ta_leaf_list *list, ta_source_facts *facts)
@@ -376,6 +400,7 @@ static bool ta_note_patterns(ta_compilation *compilation, const ta_leaf_list *li
         ta_bytes text = ta_leaf_text(list, j);
         if (ta_text_is(text, "search") || ta_text_is(text, "'search'") || ta_text_is(text, "\"search\"")) facts->names_search = true;
         if (ta_text_is(text, "RegExp")) facts->names_regexp = true;
+        ta_note_families(list, j, facts);
         bool regex = list->leaves[j].symbol == TA_GRAMMAR_regex;
         bool searched = list->leaves[j].symbol == TA_GRAMMAR_string && j >= 2 && ta_leaf_is(list, j - 1, "(") &&
             ta_leaf_is(list, j - 2, "search");
@@ -617,7 +642,9 @@ static ta_element_head ta_element(const ta_syntax_node *element)
         ta_grammar_symbol symbol = ta_node_symbol(&child);
         if (symbol == TA_GRAMMAR_kw_static) head.is_static = true;
         else if (symbol == TA_GRAMMAR_kw_accessor) head.auto_accessor = true;
-        else if (symbol == TA_GRAMMAR_property_key && ta_node_symbol(element) == TA_GRAMMAR_field_definition) {
+        /* A TypeScript field named by a contextual modifier (static = 1) has an identifier_name key. */
+        else if ((symbol == TA_GRAMMAR_property_key || symbol == TA_GRAMMAR_identifier_name) &&
+                 ta_node_symbol(element) == TA_GRAMMAR_field_definition) {
             head.key = child;
             head.keyed = true;
         } else if (symbol == TA_GRAMMAR_method_head) {
@@ -992,6 +1019,35 @@ static void ta_supplied(ta_compilation *compilation, const ta_syntax_node *argum
     if (count > compilation->supplied_arguments) compilation->supplied_arguments = count;
 }
 
+
+/* The name of a tagged template's site binding (ta_template_site): no identifier spells it. */
+const ta_bytes ta_template_site_name = {(const uint8_t *)"#template", 9};
+
+/* A tagged template (13.2.8.3, GetTemplateObject): its site's template object is made once and kept
+ * in a module binding of its own, which starts undefined; the call supplies the object and each
+ * substitution, and making the object calls Object.defineProperty with three. */
+static bool ta_template_site(ta_closure_walk *walk, const ta_syntax_node *node)
+{
+    ta_program *program = walk->scan->program;
+    ta_compilation *compilation = walk->scan->compilation;
+    uint32_t count = 1;
+    ta_syntax_node child = *node;
+    for (bool more = ta_node_first(&child); more; more = ta_node_next(&child))
+        if (ta_node_symbol(&child) == TA_GRAMMAR_template_substitution) ++count;
+    if (count > TA_SOURCE_PARAMETERS) count = TA_SOURCE_PARAMETERS;
+    if (count > compilation->supplied_arguments) compilation->supplied_arguments = count;
+    if (program->scan_arity < 3) program->scan_arity = 3;
+    ta_module_binding *binding = ta_allocate(program->scratch, sizeof *binding, _Alignof(ta_module_binding));
+    if (!binding) {
+        ta_place place = ta_walk_place(walk, ta_node_start(node));
+        return ta_error(&place, "template sites exceed workspace");
+    }
+    *binding = (ta_module_binding){.name = ta_template_site_name, .writable = true, .hoisted = true, .source = walk->tree->source,
+        .index = program->binding_count++, .type = TA_DYNAMIC, .bits = ta_tag_prefix(TA_VOID), .begin = ta_node_start(node),
+        .end = ta_node_end(node)};
+    ta_append_binding(program, binding);
+    return true;
+}
 static bool ta_declared_type(ta_closure_walk *walk, const ta_syntax_node *node)
 {
     ta_syntax_node name = *node;
@@ -1040,6 +1096,10 @@ static bool ta_visit(ta_closure_walk *walk, const ta_syntax_node *node, uint32_t
     }
     if (!walk->first) return true;
     if (symbol == TA_GRAMMAR_arguments) ta_supplied(walk->scan->compilation, node);
+    else if (symbol == TA_GRAMMAR_template_string &&
+             ta_field(node->syntax, (const tinyparse_tree_cursor *)&node->storage) == TA_GRAMMAR_FIELD_template) {
+        if (!ta_template_site(walk, node)) return false;
+    }
     else if (symbol == TA_GRAMMAR_import_expression) {
         /* import() settles through a promise: the source links the promise driver. */
         if (!walk->tree->facts->promise) walk->tree->facts->promise = start + 1;

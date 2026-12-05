@@ -461,18 +461,24 @@ static bool ta_collect_positions(const ta_compilation *compilation, ta_program *
                 while (next + 1 < count && sites[next + 1]->at == code.data + at) ++next;
                 const ta_position_site *site = sites[next++];
                 ta_locate(&cursor, site->source, site->offset);
-                if (first || site->source != source || cursor.line != line || cursor.column != column) {
+                /* A wrapped source's first line starts after its wrapper's prefix. */
+                uint32_t at_column = cursor.column;
+                if (cursor.line == 1) {
+                    uint32_t shift = ta_source_shift_of(compilation, site->source);
+                    at_column = at_column > shift ? at_column - shift : 1;
+                }
+                if (first || site->source != source || cursor.line != line || at_column != column) {
                     uint32_t wasm = program->intrinsic_count + function;
                     ta_write_unsigned(&entries, wasm - written_function);
                     ta_write_unsigned(&entries, first ? ordinal : ordinal - written_ordinal);
                     ta_write_unsigned(&entries, site->source);
                     ta_write_unsigned(&entries, cursor.line);
-                    ta_write_unsigned(&entries, cursor.column);
+                    ta_write_unsigned(&entries, at_column);
                     written_function = wasm;
                     written_ordinal = ordinal;
                     source = site->source;
                     line = cursor.line;
-                    column = cursor.column;
+                    column = at_column;
                     first = false;
                     ++entry_count;
                 }
@@ -568,6 +574,9 @@ static ta_tinyscript_status ta_compile_program(const ta_compile_call *compile, t
             return TA_TINYSCRIPT_INVALID;
         compilation.sources[index] = source;
     }
+    for (uint32_t index = 0; index < request->source_count; ++index)
+        if (!ta_commonjs_supplied(&compilation, program, index))
+            return compilation.status != TA_TINYSCRIPT_OK ? compilation.status : TA_TINYSCRIPT_LIMIT;
     if (!compiler) compiler = ta_scanner_open(&compilation.arena, (compilation.arena.capacity - compilation.arena.used) / 2);
     if (!compiler || !ta_inventory(&compilation, program, compiler))
         return compilation.status != TA_TINYSCRIPT_OK ? compilation.status : TA_TINYSCRIPT_LIMIT;
@@ -595,6 +604,11 @@ static ta_tinyscript_status ta_compile_program(const ta_compile_call *compile, t
         if (program->functions[i].parameter_count > program->arity) program->arity = program->functions[i].parameter_count;
     if (program->arity < compile->arity) program->arity = compile->arity;
     if (!program->data.data) return TA_TINYSCRIPT_LIMIT;
+    for (uint32_t i = 0; i < compilation.source_count; ++i) { /* A Script's this can be the global object. */
+        const ta_source_facts *source = program->sources[i];
+        program->families |= source->families;
+        if (source->this_value && (program->script_entries || ta_script_source(program, i))) program->families = TA_FAMILY_ALL;
+    }
     if (!ta_collect_regexes(&compilation, program)) return compilation.status ? compilation.status : TA_TINYSCRIPT_LIMIT;
     if (!ta_collect_namespaces(&compilation, program)) return compilation.status ? compilation.status : TA_TINYSCRIPT_LIMIT;
     for (ta_module_binding *b = program->bindings; b; b = b->next) {
@@ -665,7 +679,7 @@ static ta_tinyscript_status ta_compile_program(const ta_compile_call *compile, t
         .array_visitor = program->array_visitor, .promise_driver = program->promise_driver, .async_generator_driver = program->async_generator_driver, .wide_visitor = program->array_visitor && program->extended_visitors,
         .table_functions = program->table_functions, .table_count = program->table_count, .call_arity = program->arity + 3,
         .imports = program->intrinsics, .import_count = program->intrinsic_count, .layouts = program->layouts,
-        .regexps = program->regexps, .namespaces = program->namespace_section,
+        .families = program->families, .regexps = program->regexps, .namespaces = program->namespace_section,
         .positions = program->position_section, .literal_base = program->literal_base,
         .session_variables = request->session_variables, .session_variable_count = request->session_variable_count,
     };

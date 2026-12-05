@@ -151,7 +151,8 @@ bool ta_intern_string(ta_emitter at, ta_string_request request, uint32_t *offset
     data->length += 4;
     bool decoded = literal.kind == TA_LITERAL_REGEX ?
         true : literal.kind == TA_WORD ? ta_identifier_string(literal.text, data) :
-        literal.kind == TA_TEMPLATE_CHUNK ? ta_template_decode(literal.text, data) : ta_string_decode(literal.text, data);
+        literal.kind == TA_TEMPLATE_CHUNK ? ta_template_decode(literal.text, data) :
+        literal.kind == TA_TEMPLATE_RAW ? ta_template_raw(literal.text, data) : ta_string_decode(literal.text, data);
     if (literal.kind == TA_LITERAL_REGEX) {
         ta_buffer raw = {data->data + data->length, data->capacity - data->length, 0};
         decoded = ta_tinyscript_decode_utf8(literal.text, &raw) == TA_TINYSCRIPT_OK;
@@ -271,8 +272,7 @@ static bool ta_collect_pattern(ta_emitter at, ta_literal literal)
          * pattern the engine refuses to the built-in call. */
         if (text) return true;
         if (status == TA_REGEXP_SYNTAX) return ta_early_error(at.place, build.error);
-        return ta_error(at.place, status == TA_REGEXP_UNSUPPORTED ?
-            "unsupported regular expression (Unicode properties of strings)" : "regular expression exceeds the compiler workspace");
+        return ta_error(at.place, "regular expression exceeds the compiler workspace");
     }
     /* The DFA serves test and search when the flags are i at most; others run the engine. */
     ta_buffer *data = &body->program->data;

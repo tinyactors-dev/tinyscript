@@ -146,6 +146,9 @@ typedef struct { ta_record ordinary; ta_binary64 primitive; } ta_boxed_record;
  * collector reads them as it reads a frame (ta_heap_root). */
 typedef struct {
     uint32_t function, position, local_count, value_count, capacity;
+    /* A generator function compiled at run time (linked.c): its closure, whose image holds the
+     * function and is kept by it; 0 for the program's. */
+    uint64_t linked;
     ta_binary64 slots[];
 } ta_generator_frame;
 
@@ -172,10 +175,11 @@ enum { TA_GENERATOR_SUSPENDED_START, TA_GENERATOR_SUSPENDED_YIELD, TA_GENERATOR_
  * TA_BRAND_ARRAYBUFFER record a ta_buffer_box, which holds the store; a TA_BRAND_DATAVIEW record a
  * ta_data_view_box, which holds its ArrayBuffer. A TA_BRAND_DOMEXCEPTION
  * record is a ta_exception_box. A TA_BRAND_TEXTENCODER record is a plain ta_record, a
- * TA_BRAND_TEXTDECODER record a ta_decoder_box; neither holds a reference. */
+ * TA_BRAND_TEXTDECODER record a ta_decoder_box; neither holds a reference. A TA_BRAND_FINALIZATION
+ * record is a boxed record whose primitive is the WeakMap of its unregister tokens. */
 enum { TA_BRAND_NONE, TA_BRAND_ARGUMENTS, TA_BRAND_GENERATOR, TA_BRAND_REGEXP, TA_BRAND_PROMISE, TA_BRAND_DATE,
        TA_BRAND_COLLECTION, TA_BRAND_UINT8ARRAY, TA_BRAND_DOMEXCEPTION, TA_BRAND_TEXTENCODER, TA_BRAND_TEXTDECODER,
-       TA_BRAND_ARRAYBUFFER, TA_BRAND_DATAVIEW };
+       TA_BRAND_ARRAYBUFFER, TA_BRAND_DATAVIEW, TA_BRAND_FINALIZATION };
 
 /* A promise: an ordinary record and the handle of the guest array holding its internal slots
  * (state, result, whether a handler was attached, then its pending reactions, three slots each). */
@@ -533,6 +537,13 @@ bool ta_promise_operation(ta_tinyscript_executor *state);
 bool ta_promise_prototype(ta_tinyscript_executor *state);
 bool ta_promise_statics(ta_tinyscript_executor *state, ta_record *constructor);
 bool ta_promise_drain(ta_tinyscript_executor *state, const ta_promise_outcome *outcome);
+/* An async host request's reply (host protocol version 2): its promise's [resolve, reject], the
+ * value, and whether it is thrown. */
+typedef struct { ta_binary64 functions, value; bool thrown; } ta_settle_job;
+/* Queues the job that settles the request's promise: resolve or reject called with the value, as a
+ * reaction job calls its handler, so the resolution (a thenable's included) runs as guest code
+ * among the jobs. */
+bool ta_promise_queue_settle(ta_tinyscript_executor *state, const ta_settle_job *settle);
 void ta_promise_drained(ta_tinyscript_executor *state, ta_promise_outcome *outcome);
 /* The answer to TA_ERROR_JOB_TAKE: with room, the next job; without, undefined, which ends the drain
  * with the jobs left queued. */
@@ -890,6 +901,14 @@ ta_tinyscript_time_zone ta_realm_time_zone(const ta_tinyscript_executor *state);
 bool ta_exception_prototype(ta_tinyscript_executor *state);
 bool ta_exception_constants_on(ta_tinyscript_executor *state, ta_record *record);
 bool ta_exception_construct(ta_tinyscript_executor *state, ta_binary64 new_target, ta_native_arguments args);
+/* The host protocol version the running session speaks: 1 or 2 (realm.c). */
+uint32_t ta_host_protocol(const ta_tinyscript_executor *state);
+/* Whether name, a string, is "DOMException" or a name of WebIDL's DOMException names table. */
+bool ta_exception_named(const ta_tinyscript_executor *state, ta_binary64 name);
+/* A thrown reply's error map whose name is a DOMException's (host protocol version 2): a new
+ * DOMException of that name and the map's string message (empty for none), with the map's other
+ * own fields copied onto it, pushed. */
+bool ta_exception_from_reply(ta_tinyscript_executor *state, ta_binary64 data, ta_binary64 name);
 /* When *field is DOMException.prototype's name or message getter and receiver a DOMException, *field
  * becomes what the getter gives, read without a call (Error.prototype.toString, an uncaught error). */
 void ta_exception_field(const ta_tinyscript_executor *state, ta_binary64 receiver, ta_binary64 *field);
@@ -915,6 +934,11 @@ bool ta_encoding_method(ta_tinyscript_executor *state, const ta_web_call *call);
 bool ta_typedarray_prototype(ta_tinyscript_executor *state, uint32_t native);
 /* The methods and getters of %TypedArray%.prototype, and %TypedArray%.from and of. */
 typedef struct { uint32_t id; ta_binary64 receiver; ta_native_arguments args; } ta_typedarray_call;
+/* builtin-collection.c: FinalizationRegistry, constructed (receiver: new.target) or its methods. */
+typedef struct { uint32_t id; ta_binary64 receiver; ta_native_arguments args; } ta_registry_call;
+bool ta_finalization_construct(ta_tinyscript_executor *state, const ta_registry_call *call);
+bool ta_finalization_method(ta_tinyscript_executor *state, const ta_registry_call *call);
+bool ta_finalization_prototype(ta_tinyscript_executor *state);
 /* new Int8Array(...) and the others: the call's id is the constructor, its receiver the new target. */
 bool ta_typedarray_construct(ta_tinyscript_executor *state, const ta_typedarray_call *call);
 /* The element type of a typed array constructor, or -1 for another native. */
@@ -1034,6 +1058,10 @@ bool ta_intrinsic_global(ta_tinyscript_executor *state);
 bool ta_global_own(const ta_tinyscript_executor *state, const ta_key *key, uint64_t *value);
 /* Every intrinsic at once, for the image heap (ta_build_image). */
 bool ta_build_intrinsics(ta_tinyscript_executor *state);
+/* The intrinsic family a well-known slot belongs to (TA_FAMILY_*), or 0 for one every image builds
+ * (d-intrinsic-families), and the families the running image left unbuilt. */
+unsigned ta_well_known_family(unsigned id);
+unsigned ta_unbuilt_families(const ta_tinyscript_executor *state);
 /* The script environment's markers: a name declared with var, or by a function declaration (whose
  * value the global object holds and which declaration instantiation makes again on a wake); any
  * other entry is a lexical binding, ta_tag_prefix(0) while uninitialized. */

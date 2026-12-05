@@ -99,7 +99,8 @@ static __attribute__((noinline)) void ta_trace_brand(ta_heap_trace *trace, const
     /* A Date's time value is a Number; a collection's box traces its primitive as any box does; a
      * TextEncoder and a TextDecoder hold no reference. */
     if (object->value.ordinary.brand == TA_BRAND_DATE || object->value.ordinary.brand == TA_BRAND_COLLECTION ||
-        object->value.ordinary.brand == TA_BRAND_TEXTENCODER || object->value.ordinary.brand == TA_BRAND_TEXTDECODER) return;
+        object->value.ordinary.brand == TA_BRAND_TEXTENCODER || object->value.ordinary.brand == TA_BRAND_TEXTDECODER ||
+        object->value.ordinary.brand == TA_BRAND_FINALIZATION) return;
     if (object->value.ordinary.brand == TA_BRAND_UINT8ARRAY) {
         const ta_byte_box *box = (const ta_byte_box *)object->value.ordinary.record;
         if (box->store) ta_mark_id(trace, box->store);
@@ -132,6 +133,7 @@ static __attribute__((noinline)) void ta_trace_brand(ta_heap_trace *trace, const
     const ta_generator_record *generator = (const ta_generator_record *)object->value.ordinary.record;
     if (generator->requests) ta_mark_id(trace, generator->requests);
     const ta_generator_frame *frame = generator->frame;
+    if (frame && frame->linked) ta_mark_word(trace, frame->linked);
     if (frame) for (uint32_t i = 0; i < frame->local_count + frame->value_count; ++i) ta_heap_root(trace, frame->slots[i]);
 }
 

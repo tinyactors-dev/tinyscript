@@ -54,6 +54,7 @@ enum {
     TA_ASYNCFUNCTION = 262, /* Owners of %AsyncFunction%, %GeneratorFunction% and */
     TA_GENERATORFUNCTION = 263, /* %AsyncGeneratorFunction% themselves (builtin-function.c): */
     TA_ASYNCGENERATORFUNCTION = 264, /* each is its prototype's constructor, never a global. */
+    TA_FINALIZATIONREGISTRY = 265, /* Method owner of FinalizationRegistry.prototype's methods (builtin-collection.c). */
     TA_REGEXPSTRING = 21, /* Iterator source only: a RegExp String Iterator. */
     TA_NAMESPACE = 22, /* A module namespace object (d-namespace-object). */
     TA_PROXY = 23, /* A Proxy exotic object (d-proxy-slice): a handle naming its target and handler. */
@@ -143,7 +144,7 @@ enum { TA_LEXICAL_NONE, TA_LEXICAL_LET, TA_LEXICAL_CONST };
 enum { TA_METHOD_STATIC = 1, TA_METHOD_GET = 2, TA_METHOD_SET = 4, TA_METHOD_LITERAL = 8 };
 enum { TA_FORM_NONE, TA_FORM_FUNCTION, TA_FORM_ARROW, TA_FORM_DECLARATION, TA_FORM_METHOD, TA_FORM_CLASS_CTOR, TA_FORM_DERIVED_CTOR };
 
-enum { TA_WORD, TA_LITERAL_NUMBER, TA_LITERAL_STRING, TA_LITERAL_REGEX, TA_TEMPLATE_CHUNK };
+enum { TA_WORD, TA_LITERAL_NUMBER, TA_LITERAL_STRING, TA_LITERAL_REGEX, TA_TEMPLATE_CHUNK, TA_TEMPLATE_RAW };
 
 /* A function compiled at run time (d-linked-images): where its wrapper put the parameters' parentheses
  * and the body's braces, as byte offsets in source 0. Its parameters and body are each valid alone
@@ -156,11 +157,21 @@ enum { TA_PLANNED_DIRECT_EVAL = 65535 };
 typedef struct {
     uint32_t function_start, parameters_open, parameters_close, body_open, body_close;
     bool eval; /* The function is eval code (PerformEval, 19.2.1.1): its value is the completion value. */
+    bool direct; /* A direct eval's code: the caller's bindings are its closure's (linked.c, ta_direct_eval). */
+    bool sloppy_this; /* Made by Function or its kin (CreateDynamicFunction): this binds as non-strict (d-function-this). */
 } ta_wrapped_function;
+
+/* A source whose text the compiler wrapped (a CommonJS module's, d-commonjs-interop): its
+ * diagnostics and positions point into the original, shift bytes earlier. */
+typedef struct ta_source_shift {
+    struct ta_source_shift *next;
+    uint32_t source, shift;
+} ta_source_shift;
 
 typedef struct {
     const ta_tinyscript_compile_request *request;
     ta_tinyscript_source *sources;
+    ta_source_shift *shifts;
     uint32_t source_count, supplied_arguments;
     ta_tinyscript_diagnostic *diagnostic;
     ta_arena arena;
@@ -177,7 +188,7 @@ typedef struct ta_ts_declaration {
 } ta_ts_declaration;
 
 /* A literal as written, and which: TA_WORD (a name, interned as its text), TA_LITERAL_STRING
- * (quoted, decoded), TA_LITERAL_NUMBER, TA_LITERAL_REGEX or TA_TEMPLATE_CHUNK (cooked). */
+ * (quoted, decoded), TA_LITERAL_NUMBER, TA_LITERAL_REGEX, TA_TEMPLATE_CHUNK (cooked) or TA_TEMPLATE_RAW. */
 typedef struct {
     ta_bytes text;
     uint8_t kind;
@@ -196,11 +207,18 @@ typedef struct ta_literal_site {
 /* What the compiler keeps of a source once its parse is gone: the type names it declares, the
  * resolve pass's tables (lower-tree.h), its patterns in order, and whether it names search or
  * RegExp. */
+/* The families of intrinsics an image builds only when its program can reach them, as the bits of
+ * tinyscript.intrinsics (d-intrinsic-families): typed (ArrayBuffer, DataView, %TypedArray%, the typed
+ * arrays, TextEncoder and TextDecoder) and proxy (Proxy). */
+enum { TA_FAMILY_TYPED = 1u, TA_FAMILY_PROXY = 2u, TA_FAMILY_ALL = 3u };
+
 typedef struct {
     ta_ts_declaration *type_names;
     struct ta_tree_facts *tree_facts;
     ta_literal_site *literals;
     bool names_search, names_regexp;
+    bool this_value; /* It uses this other than as this.name: in a Script, the global object as a value. */
+    uint8_t families; /* The intrinsic families its text can reach (TA_FAMILY_*). */
     bool async_generator; /* It has an async generator: async function* or an async * method. */
     uint32_t promise; /* One past where it first names Promise or async; 0 for none. */
     uint32_t asked; /* One past where it first asks for the wider visitor; 0 for none. */
@@ -297,6 +315,7 @@ typedef struct {
     const ta_tinyscript_session_variable *session_variables; /* The request's, for tinyscript.session-variables. */
     uint32_t session_variable_count;
     uint32_t literal_base; /* A linked image's: its literal references start here, its data at 0. */
+    uint8_t families; /* The intrinsic families its program can reach (tinyscript.intrinsics). */
 } ta_image;
 
 /* A compilation (compiler.c). A linked one is code compiled at run time (d-linked-images): its
@@ -378,6 +397,8 @@ static inline uint8_t ta_tag_kind(uint64_t bits)
 void ta_write_double(ta_writer *writer, double value);
 void ta_write_text(ta_writer *writer, const char *text);
 void ta_write_decimal(ta_writer *writer, uint32_t value);
+/* The bytes a wrapper put before a source's original text; 0 for a source as given. */
+uint32_t ta_source_shift_of(const ta_compilation *compilation, uint32_t source);
 void ta_fail(ta_compilation *compilation, ta_tinyscript_status status,
              ta_tinyscript_diagnostic diagnostic);
 /* A source while its parse is alive: its tree, its text and index, and its facts. */
@@ -422,6 +443,7 @@ void ta_write_utf8_point(ta_writer *out, uint32_t point);
 bool ta_equals_ascii(ta_bytes utf16, ta_bytes ascii);
 bool ta_string_decode(ta_bytes literal, ta_buffer *units);
 bool ta_template_decode(ta_bytes text, ta_buffer *units);
+bool ta_template_raw(ta_bytes text, ta_buffer *units);
 /* String iteration consumes a valid surrogate pair together. A lone
  * surrogate is itself an element, including at the end of the string. */
 static inline uint32_t ta_next_codepoint(ta_bytes units, size_t *cursor)

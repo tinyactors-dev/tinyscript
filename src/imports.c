@@ -28,6 +28,11 @@ static ta_place ta_reader_place(const ta_module_reader *reader, uint32_t offset)
     return ta_tree_place(reader->compilation, reader->tree, offset);
 }
 
+/* Whether a source's package (its nearest package.json) has "type": "module" (imports.c, below). */
+static bool ta_module_typed(void *context, uint32_t index);
+
+static bool ta_commonjs_read(const ta_module_reader *reader, uint32_t index);
+
 static uint32_t ta_resolve_source(const ta_module_reader *reader, ta_source_path source)
 {
     ta_compilation *compilation = reader->compilation;
@@ -56,7 +61,37 @@ static uint32_t ta_resolve_source(const ta_module_reader *reader, ta_source_path
     }
     uint32_t index = compilation->source_count++;
     compilation->sources[index] = (ta_tinyscript_source){name, text};
-    return index;
+    return ta_commonjs_read(reader, index) ? index : UINT32_MAX;
+}
+
+/* A CommonJS module is compiled as its wrapper (d-commonjs-interop): the source's text becomes the
+ * wrapper's, and its diagnostics and positions are shifted back into the original. */
+static bool ta_commonjs_read(const ta_module_reader *reader, uint32_t index)
+{
+    ta_compilation *compilation = reader->compilation;
+    ta_tinyscript_source *read = &compilation->sources[index];
+    ta_commonjs_result wrapped;
+    ta_commonjs_source source = {read->name, read->text, index, ta_module_typed, (void *)reader};
+    if (!ta_commonjs_wrap(compilation, &source, &wrapped)) return false;
+    if (!wrapped.commonjs) return true;
+    ta_source_shift *shift = ta_allocate(&compilation->arena, sizeof *shift, _Alignof(ta_source_shift));
+    if (shift == NULL) {
+        ta_place place = ta_reader_place(reader, reader->offset);
+        return ta_limit(&place, "module workspace exhausted");
+    }
+    *shift = (ta_source_shift){compilation->shifts, index, wrapped.shift};
+    compilation->shifts = shift;
+    read->text = wrapped.text;
+    return true;
+}
+
+bool ta_commonjs_supplied(ta_compilation *compilation, ta_program *program, uint32_t index)
+{
+    const ta_tinyscript_compile_request *request = compilation->request;
+    for (uint32_t k = 0; k < request->script_count; ++k)
+        if (request->scripts[k].source == index) return true;
+    ta_source_tree tree = {NULL, compilation->sources[index].text, index, program->sources[index]};
+    return ta_commonjs_read(&(ta_module_reader){compilation, &tree, program, 0}, index);
 }
 
 /* The source at folder + relative: one already read, else the request's. */
@@ -105,10 +140,40 @@ static uint32_t ta_typescript_specifier(const ta_module_reader *reader, ta_sourc
     return UINT32_MAX;
 }
 
+/* A relative require of a CommonJS module, as Node's require resolves it: a name with an extension
+ * as written, then with .js, then as a folder's index.js. */
+static uint32_t ta_commonjs_specifier(const ta_module_reader *reader, ta_source_path wanted)
+{
+    ta_bytes relative = wanted.relative;
+    size_t last = relative.length;
+    while (last != 0 && relative.data[last - 1] != '/') --last;
+    bool dotted = false;
+    for (size_t i = last + 1; i < relative.length; ++i) dotted = dotted || relative.data[i] == '.';
+    static const char *const suffixes[] = {"", ".js", "/index.js"};
+    for (size_t k = dotted ? 0 : 1; k < 3; ++k) {
+        ta_bytes suffix = ta_text(suffixes[k]);
+        uint8_t *name = ta_allocate(&reader->compilation->arena, relative.length + suffix.length, 1);
+        if (!name) {
+            ta_place place = ta_reader_place(reader, wanted.offset);
+            return ta_error(&place, "module workspace exhausted"), UINT32_MAX;
+        }
+        ta_copy(name, relative.data, relative.length);
+        ta_copy(name + relative.length, suffix.data, suffix.length);
+        ta_source_path probe = {wanted.folder, {name, relative.length + suffix.length}, wanted.offset, k == 2 ? wanted.dynamic : true};
+        uint32_t source = ta_read_source(reader, probe);
+        if (source != TA_SOURCE_MISSING || k == 2) return source;
+    }
+    return UINT32_MAX;
+}
+
 /* These sources have unique addresses. Only their wrappers can emit the host and compiler
  * intrinsics. A user module may freely bind the same spellings. */
 const uint8_t ta_host_source[] =
-    "export function request(method:unknown,args:unknown):unknown{return exchange(method,args);}";
+    "export function request(method:unknown,args:unknown):unknown{return exchange(method,args);}"
+    "export function requestAsync(method:unknown,args:unknown):unknown{"
+    "let settle:unknown=undefined;const promise=new Promise((resolve,reject)=>{settle=[resolve,reject];});"
+    "exchangeAsync(method,args,settle);return promise;}"
+    "export function notify(method:unknown,args:unknown):unknown{return notifyHost(method,args);}";
 const uint8_t ta_compiler_source[] =
     "export function compile(parameters:unknown,body:unknown):unknown{return compileSource(parameters,body);}";
 
@@ -159,7 +224,10 @@ static uint32_t ta_import_source(const ta_module_reader *reader, const ta_syntax
     if (relative.length == 0 || relative.data == path.data + 1) return UINT32_MAX;
     ta_source_path wanted = {{caller.data, parent}, relative, ta_node_start(specifier), dynamic};
     bool typescript = caller.length >= 3 && ta_equal((ta_bytes){caller.data + caller.length - 3, 3}, ta_text(".ts"));
-    return typescript ? ta_typescript_specifier(reader, wanted) : ta_read_source(reader, wanted);
+    if (typescript) return ta_typescript_specifier(reader, wanted);
+    /* A CommonJS module's require, as Node's require resolves a relative path: the file, X.js, X/index.js. */
+    if (ta_source_shift_of(compilation, reader->tree->source) != 0) return ta_commonjs_specifier(reader, wanted);
+    return ta_read_source(reader, wanted);
 }
 
 void ta_include_module(ta_program *program, uint32_t source)
@@ -299,10 +367,20 @@ static bool ta_json_key(ta_bytes text, size_t *at)
 }
 
 /* Whether text is one JSON text (ECMA-404): what JSON.parse accepts, its nesting kept on a stack
- * of open containers. A nesting deeper than the stack is TA_TINYSCRIPT_LIMIT. */
-static ta_tinyscript_status ta_json_text(ta_bytes text)
+ * of open containers in the arena, at most one per byte of the text, given back after. */
+static ta_tinyscript_status ta_json_nesting(ta_bytes text, uint8_t *open);
+
+static ta_tinyscript_status ta_json_text(ta_arena *arena, ta_bytes text)
 {
-    uint8_t open[256];
+    uint8_t *open = ta_allocate(arena, text.length + 1, 1);
+    if (open == NULL) return TA_TINYSCRIPT_LIMIT;
+    ta_tinyscript_status status = ta_json_nesting(text, open);
+    ta_arena_trim(arena, open + text.length + 1, text.length + 1);
+    return status;
+}
+
+static ta_tinyscript_status ta_json_nesting(ta_bytes text, uint8_t *open)
+{
     size_t depth = 0, at = 0;
     for (;;) {
         /* A value. */
@@ -310,7 +388,6 @@ static ta_tinyscript_status ta_json_text(ta_bytes text)
         if (at >= text.length) return TA_TINYSCRIPT_INVALID;
         uint8_t byte = text.data[at];
         if (byte == '{' || byte == '[') {
-            if (depth == sizeof open) return TA_TINYSCRIPT_LIMIT;
             open[depth++] = byte;
             ++at;
             ta_json_space(text, &at);
@@ -367,7 +444,7 @@ static uint32_t ta_json_module(const ta_module_reader *reader, uint32_t source, 
         if (other.length == name.length + sizeof suffix - 1 && ta_equal((ta_bytes){other.data, name.length}, name) &&
             ta_equal((ta_bytes){other.data + name.length, sizeof suffix - 1}, ta_text(suffix))) return i;
     }
-    ta_tinyscript_status valid = ta_json_text(json);
+    ta_tinyscript_status valid = ta_json_text(&reader->compilation->arena, json);
     if (valid == TA_TINYSCRIPT_LIMIT) return ta_error(&place, "a JSON module nests deeper than 256"), UINT32_MAX;
     if (valid != TA_TINYSCRIPT_OK) return ta_early_error(&place, "a JSON module's source is not JSON text"), UINT32_MAX;
     ta_buffer text = {0};
@@ -532,7 +609,7 @@ static ta_bytes ta_package_json(const ta_module_reader *reader, ta_package_path 
     ta_copy(name + path.folder.length + path.below.length, "package.json", sizeof "package.json" - 1);
     if (request->resolve(request->resolve_context, (ta_bytes){name, length}, &text) != TA_TINYSCRIPT_OK || !text.data)
         return (ta_bytes){0};
-    if (ta_json_text(text) != TA_TINYSCRIPT_OK) {
+    if (ta_json_text(&compilation->arena, text) != TA_TINYSCRIPT_OK) {
         ta_place place = ta_reader_place(reader, reader->offset);
         return ta_error(&place, "a package.json that is not JSON"), (ta_bytes){0};
     }
@@ -559,6 +636,18 @@ static ta_package ta_nearest_package(const ta_module_reader *reader, ta_bytes fo
         if (text.data) return (ta_package){text, folder};
     } while (ta_folder_up(&folder));
     return (ta_package){0};
+}
+
+static bool ta_module_typed(void *context, uint32_t index)
+{
+    const ta_module_reader *reader = context;
+    if (reader->compilation->request->resolve == NULL) return false;
+    ta_bytes name = reader->compilation->sources[index].name;
+    size_t folder = name.length;
+    while (folder != 0 && name.data[folder - 1] != '/') --folder;
+    ta_package package = ta_nearest_package(reader, (ta_bytes){name.data, folder});
+    return package.text.data != NULL &&
+        ta_equal(ta_json_string_at(package.text, ta_json_field(package.text, "type")), ta_text("module"));
 }
 
 /* A resolved target in a package: its folder, the target ("./path", a pattern's * filled from match),
@@ -1577,7 +1666,28 @@ static bool ta_declares_type(const ta_program *program, uint32_t source, ta_byte
 }
 
 typedef struct { uint32_t source; ta_bytes name; } ta_export_request;
-enum { TA_RESOLUTION_STEPS = 64 };
+
+/* A list of requests: its first entries in the caller's storage, then in the arena as it grows. */
+typedef struct {
+    ta_export_request *items;
+    uint32_t count, capacity;
+    ta_arena *arena;
+} ta_request_list;
+
+static bool ta_request_push(ta_request_list *list, ta_export_request request)
+{
+    if (list->count == list->capacity) {
+        uint32_t capacity = list->capacity * 2;
+        ta_export_request *grown = capacity > list->capacity ?
+            ta_allocate(list->arena, (size_t)capacity * sizeof *grown, _Alignof(ta_export_request)) : NULL;
+        if (grown == NULL) return false;
+        ta_copy(grown, list->items, (size_t)list->count * sizeof *grown);
+        list->items = grown;
+        list->capacity = capacity;
+    }
+    list->items[list->count++] = request;
+    return true;
+}
 
 /* What name means as a binding of source: its own binding or function, an
  * import followed on (*next), or a type. */
@@ -1607,19 +1717,19 @@ static ta_resolution ta_resolve_local(const ta_program *program, ta_export_reque
  * where no value is. */
 ta_resolution ta_resolve_export(const ta_program *program, uint32_t source, ta_bytes name)
 {
-    ta_export_request work[TA_RESOLUTION_STEPS], seen[TA_RESOLUTION_STEPS];
-    uint32_t pending = 1, visited = 0;
-    work[0] = (ta_export_request){source, name};
+    ta_export_request work_storage[64], seen_storage[64];
+    ta_request_list work = {work_storage, 0, 64, program->scratch}, seen = {seen_storage, 0, 64, program->scratch};
+    static const ta_resolution exhausted = {NULL, UINT32_MAX, TA_RESOLVED_LIMIT};
+    (void)ta_request_push(&work, (ta_export_request){source, name});
     ta_resolution found = {NULL, UINT32_MAX, TA_RESOLVED_NONE};
     bool type = false;
-    while (pending) {
-        ta_export_request request = work[--pending];
+    while (work.count) {
+        ta_export_request request = work.items[--work.count];
         bool repeated = false;
-        for (uint32_t i = 0; i < visited; ++i)
-            if (seen[i].source == request.source && ta_equal(seen[i].name, request.name)) repeated = true;
+        for (uint32_t i = 0; i < seen.count; ++i)
+            if (seen.items[i].source == request.source && ta_equal(seen.items[i].name, request.name)) repeated = true;
         if (repeated) continue;
-        if (visited == TA_RESOLUTION_STEPS) return (ta_resolution){NULL, UINT32_MAX, TA_RESOLVED_AMBIGUOUS};
-        seen[visited++] = request;
+        if (!ta_request_push(&seen, request)) return exhausted;
         ta_resolution here = {NULL, UINT32_MAX, TA_RESOLVED_NONE};
         ta_export_request next = {UINT32_MAX, {0}};
         bool direct = false;
@@ -1646,7 +1756,7 @@ ta_resolution ta_resolve_export(const ta_program *program, uint32_t source, ta_b
             direct = here.kind == TA_RESOLVED_VALUE || next.source != UINT32_MAX;
         }
         if (next.source != UINT32_MAX) {
-            work[pending++] = next;
+            if (!ta_request_push(&work, next)) return exhausted;
             continue;
         }
         if (here.kind == TA_RESOLVED_TYPE) type = true;
@@ -1659,8 +1769,7 @@ ta_resolution ta_resolve_export(const ta_program *program, uint32_t source, ta_b
         if (direct || ta_equal(request.name, ta_text("default"))) continue;
         for (const ta_export_entry *e = program->exports; e; e = e->next) {
             if (e->source != request.source || e->name.length || e->target == UINT32_MAX) continue;
-            if (pending == TA_RESOLUTION_STEPS) return (ta_resolution){NULL, UINT32_MAX, TA_RESOLVED_AMBIGUOUS};
-            work[pending++] = (ta_export_request){e->target, request.name};
+            if (!ta_request_push(&work, (ta_export_request){e->target, request.name})) return exhausted;
         }
     }
     if (found.kind == TA_RESOLVED_NONE && type) found.kind = TA_RESOLVED_TYPE;
@@ -1719,6 +1828,11 @@ static bool ta_link_error(ta_program *program, const ta_place *at, const char *m
     return true;
 }
 
+static bool ta_typescript_name(ta_bytes name)
+{
+    return name.length >= 3 && ta_equal((ta_bytes){name.data + name.length - 3, 3}, ta_text(".ts"));
+}
+
 bool ta_link_exports(ta_place *reader, ta_program *program)
 {
     for (const ta_export_entry *e = program->exports; e; e = e->next) {
@@ -1728,6 +1842,7 @@ bool ta_link_exports(ta_place *reader, ta_program *program)
         if (e->target == UINT32_MAX) continue;
         /* An indirect export must resolve, as an import of it would. */
         ta_resolution resolved = ta_resolve_export(program, e->source, e->name);
+        if (resolved.kind == TA_RESOLVED_LIMIT) return ta_limit(&at, "module resolution exceeds compilation workspace");
         if (resolved.kind == TA_RESOLVED_AMBIGUOUS) { if (!ta_link_error(program, &at, "export names an ambiguous export")) return false; continue; }
         if (resolved.kind == TA_RESOLVED_NONE) { if (!ta_link_error(program, &at, "export does not name an exported binding")) return false; continue; }
     }
@@ -1735,6 +1850,13 @@ bool ta_link_exports(ta_place *reader, ta_program *program)
         ta_import *item = &program->imports[index];
         ta_place at = {reader->compilation, program->sources[item->source], item->source, item->offset};
         item->resolved = ta_resolve_export(program, item->target, item->original);
+        /* A TypeScript module's import of a name a JavaScript module does not export is a type's, as
+         * tsc elides an import used only as a type (xstate's tests import its types from its build);
+         * a use of it as a value is still refused. */
+        if (item->resolved.kind == TA_RESOLVED_NONE && ta_typescript_name(reader->compilation->sources[item->source].name) &&
+            !ta_typescript_name(reader->compilation->sources[item->target].name))
+            item->resolved.kind = TA_RESOLVED_TYPE;
+        if (item->resolved.kind == TA_RESOLVED_LIMIT) return ta_limit(&at, "module resolution exceeds compilation workspace");
         if (item->resolved.kind == TA_RESOLVED_AMBIGUOUS) { if (!ta_link_error(program, &at, "import names an ambiguous export")) return false; continue; }
         if (item->resolved.kind == TA_RESOLVED_NONE) { if (!ta_link_error(program, &at, "import does not name an exported binding")) return false; continue; }
     }

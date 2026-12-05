@@ -113,6 +113,8 @@ enum { TA_TREE_DEAD_READS = 8 };
 
 /* The pattern temporaries a finished destructuring gave back, for the next one to take. */
 enum { TA_TREE_SPARE = 256 };
+/* The most frame slots the collections' iterator protocol shares in a function (ta_pattern_walk.shared_used is a 32-bit mask). */
+enum { TA_TREE_COLLECTION_SLOTS = 32 };
 
 struct ta_tree_lowering {
     ta_compilation *compilation;
@@ -165,6 +167,12 @@ struct ta_tree_lowering {
     uint32_t parameter_zone; /* Where the parameters' dead zone begins (ta_tree_prologue); UINT32_MAX for none. */
     ta_tree_frame *top_using; /* A module's top level with using declarations: the frame holding its resources, or NULL. */
     uint32_t spare[TA_TREE_SPARE]; /* Frame slots no pattern or statement uses any more (ta_tree_take_temporary). */
+    /* The frame slots every new Map(x) and its kin of the function share for the iterator protocol
+     * (ta_tree_collection_from): that code runs no expression of the frame, so two never overlap. */
+    uint32_t collection_slots[TA_TREE_COLLECTION_SLOTS];
+    uint32_t collection_slot_count;
+    /* Their source, set once the argument is evaluated, which may build another: local + 1, or 0. */
+    uint32_t collection_source;
     uint32_t spare_count;
     /* The temporaries ta_tree_take_temporary gave out, in order: a statement of a statement list gives back
      * those it took when it is lowered (ta_tree_close). */
@@ -230,6 +238,11 @@ bool ta_tree_unsupported(ta_tree_lowering *lowering, const tinyparse_tree_cursor
 /* Whether the function being lowered is eval code's (ta_wrapped_function.eval); through_arrows: or an
  * arrow inside it, which has eval code's new.target. */
 bool ta_tree_eval_code(const ta_tree_lowering *lowering, bool through_arrows);
+/* The cell handle a cell local holds, for an operand of a closure's capture (a direct eval's environment). */
+uint32_t ta_tree_local_cell(ta_tree_lowering *lowering, uint32_t slot);
+/* Whether this in the function being lowered is bound as a non-strict function binds it: a body
+ * Function made with no "use strict" directive, or an arrow in it (d-function-this). */
+bool ta_tree_sloppy_this(const ta_tree_lowering *lowering);
 /* A function's frame is full: a LIMIT naming its locals, at the node lowered now. UINT32_MAX. */
 uint32_t ta_tree_frame_full(ta_tree_lowering *lowering);
 /* The diagnostic of a lowering that kept a message: an early error, a limit, or a refusal. */
@@ -349,6 +362,11 @@ uint32_t ta_tree_home_cell(ta_tree_lowering *lowering);
 uint32_t ta_tree_take_temporary(ta_tree_lowering *lowering, uint8_t type);
 /* A completion local's write of value: undefined for a statement of no value (ta_tree_completes). */
 uint32_t ta_tree_completion_write(ta_tree_lowering *lowering, uint32_t value);
+/* The temporaries taken since lowering->taken_count was taken, given back as spares. */
+void ta_tree_give_back(ta_tree_lowering *lowering, uint32_t taken);
+/* Whether a declaration at node keeps what it holds past its end: a using or await using
+ * declaration, whose resources are disposed of when its block or module ends. */
+bool ta_tree_keeps_resources(const ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node);
 uint32_t ta_tree_token_start(const ta_syntax *syntax, const tinyparse_tree_cursor_storage *node);
 /* Moves to the node's first child that is no comment or space: a key's leaf after a comment in it.
  * False, unmoved, when it has none. */
@@ -441,6 +459,8 @@ typedef struct {
     uint8_t kind; /* TA_MAP, TA_SET, TA_WEAK_MAP or TA_WEAK_SET */
 } ta_tree_collection_request;
 uint32_t ta_tree_collection_from(ta_tree_lowering *lowering, const ta_tree_collection_request *request);
+/* The frame slot new Map(x) and its kin keep x in, shared by the function's sites; UINT32_MAX when the frame is full. */
+uint32_t ta_tree_collection_source(ta_tree_lowering *lowering);
 
 /* A call or a construction whose arguments spread (13.3.8.1 ArgumentListEvaluation): the
  * operands before the arguments (the receiver and the callee, or new.target and the constructor)

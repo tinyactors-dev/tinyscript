@@ -117,7 +117,7 @@ static ta_tinyscript_status load_source(void *context, ta_tinyscript_bytes name,
     }
     char *copy = strndup((const char *)name.data, name.length);
     if (copy == NULL) return TA_TINYSCRIPT_LIMIT;
-    if (!suffix(copy, ".js") && !suffix(copy, ".ts") && !suffix(copy, ".json")) {
+    if (!suffix(copy, ".js") && !suffix(copy, ".mjs") && !suffix(copy, ".cjs") && !suffix(copy, ".ts") && !suffix(copy, ".json")) {
         free(set->unreadable);
         set->unreadable = copy;
         return TA_TINYSCRIPT_UNSUPPORTED;
@@ -166,27 +166,32 @@ static void free_sources(source_set *set)
 }
 
 /* The sources' root for an entry file: the folder of the nearest package.json at or above the entry's
- * folder, whose imports field the compiler reads for # specifiers (d-subpath-imports), else the entry's
- * folder. *entry becomes the entry's name below the root. */
+ * folder, whose imports field the compiler reads for # specifiers (d-subpath-imports), or the nearest
+ * folder holding a node_modules when that is higher, else the entry's folder. *entry becomes the entry's name below the root. */
 static char *source_root(const char *path, const char **entry)
 {
     char *full = realpath(path, NULL);
     if (full == NULL) return NULL;
     char *slash = strrchr(full, '/');
     size_t folder = slash != NULL ? (size_t)(slash - full) : 0;
-    for (size_t at = folder;;) {
+    /* The nearest package.json's folder, or, when it is higher, the nearest folder that holds a
+     * node_modules: Node looks for packages above a package's own folder too (d-bare-specifiers). */
+    size_t package = SIZE_MAX, modules = SIZE_MAX;
+    for (size_t at = folder; package == SIZE_MAX || modules == SIZE_MAX;) {
         char *candidate = malloc(at + sizeof "/package.json");
         if (candidate == NULL) break;
+        struct stat status;
         memcpy(candidate, full, at);
         memcpy(candidate + at, "/package.json", sizeof "/package.json");
-        struct stat status;
-        int found = stat(candidate, &status) == 0 && S_ISREG(status.st_mode);
+        if (package == SIZE_MAX && stat(candidate, &status) == 0 && S_ISREG(status.st_mode)) package = at;
+        memcpy(candidate + at, "/node_modules", sizeof "/node_modules");
+        if (modules == SIZE_MAX && stat(candidate, &status) == 0 && S_ISDIR(status.st_mode)) modules = at;
         free(candidate);
-        if (found) { folder = at; break; }
         if (at == 0) break;
         while (at != 0 && full[at - 1] != '/') --at;
         if (at != 0) --at;
     }
+    if (package != SIZE_MAX || modules != SIZE_MAX) folder = package < modules ? package : modules;
     /* The entry's name below the root (the CLI keeps it until it exits). */
     char *root = folder == 0 ? strdup("/") : strndup(full, folder);
     char *name = root != NULL ? strdup(full + folder + 1) : NULL;
@@ -886,22 +891,28 @@ static int effect_value(ta_bytes method, double *number)
     return 1;
 }
 
-static int service_effect(ta_tinyscript_invocation *invocation, ta_bytes message)
+/* Host protocol version 2: a console.write notification is written out; a clock.now or random.next
+ * request is answered with [2, id, value]. */
+static int service_frame(ta_tinyscript_invocation *invocation, ta_bytes message)
 {
-    ta_wire_request request;
-    if (!ta_wire_read_request(message, &request)) return 0;
-    ta_wire_reply reply = {.id = request.id};
-    if (ta_equal(request.method, text("console.write"))) {
-        if (request.argument_count != 1 || !output_effect(request.argument)) return 0;
-        reply.value.kind = TA_WIRE_NULL;
-    } else {
-        if (request.argument_count != 0 || !effect_value(request.method, &reply.value.number)) return 0;
-        reply.value.kind = TA_WIRE_NUMBER;
+    ta_wire_frame frame;
+    uint64_t count;
+    if (!ta_wire_read_frame(message, &frame)) return 0;
+    ta_bytes arguments = frame.arguments;
+    if (!ta_cbor_read_head(&arguments, TA_CBOR_ARRAY, &count)) return 0;
+    if (frame.kind == TA_WIRE_NOTIFICATION) {
+        ta_wire_value argument;
+        return ta_equal(frame.method, text("console.write")) && count == 1 &&
+            ta_wire_value_read(&arguments, &argument) && output_effect(argument);
     }
+    ta_wire_value value = {.kind = TA_WIRE_NUMBER};
+    if (frame.kind != TA_WIRE_REQUEST || count != 0 || !effect_value(frame.method, &value.number)) return 0;
     uint8_t bytes[TA_WIRE_REPLY_BYTES];
     ta_buffer output = {bytes, sizeof bytes, 0};
-    return ta_wire_write_reply(&output, &reply) &&
-        ta_tinyscript_reply(invocation, (ta_bytes){output.data, output.length}) == TA_TINYSCRIPT_OK;
+    ta_writer writer = {&output, false};
+    ta_wire_prefix(&writer, &(ta_wire_head){3, TA_WIRE_REPLY, frame.id});
+    ta_wire_value_write(&writer, &value, NULL);
+    return !writer.failed && ta_tinyscript_reply(invocation, (ta_bytes){output.data, output.length}) == TA_TINYSCRIPT_OK;
 }
 
 /* Writes UTF-16LE units to stderr as UTF-8. */
@@ -989,6 +1000,7 @@ static int run_program(const command *options, const program_run *run)
         .name = text("main"), .workspace = {workspace, bytes, 0},
         .cli_arguments = arguments, .cli_argument_count = count,
         .input = count == 0 ? (ta_bytes){0} : arguments[0], .executor = run->executor,
+        .host_protocol = 2,
     };
     ta_tinyscript_invocation *invocation = NULL;
     ta_tinyscript_status status = ta_tinyscript_start_program(module, &request, &invocation);
@@ -1023,7 +1035,8 @@ static int run_program(const command *options, const program_run *run)
             if (!printed) status = TA_TINYSCRIPT_TRAP;
             break;
         }
-        if (status != TA_TINYSCRIPT_EFFECT || !service_effect(invocation, outcome.message)) break;
+        if ((status != TA_TINYSCRIPT_EFFECT && status != TA_TINYSCRIPT_NOTIFY) ||
+            !service_frame(invocation, outcome.message)) break;
     }
     if (status == TA_TINYSCRIPT_THROWN) {
         int code = uncaught(invocation);

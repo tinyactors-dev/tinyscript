@@ -22,7 +22,8 @@ typedef struct {
 
 /* What an import or export names, once followed through re-exports: a
  * module binding, a top-level function, or only a TypeScript type. */
-enum { TA_RESOLVED_NONE, TA_RESOLVED_VALUE, TA_RESOLVED_TYPE, TA_RESOLVED_AMBIGUOUS };
+enum { TA_RESOLVED_NONE, TA_RESOLVED_VALUE, TA_RESOLVED_TYPE, TA_RESOLVED_AMBIGUOUS,
+       TA_RESOLVED_LIMIT /* The compilation's arena ran out following re-exports. */ };
 typedef struct {
     const ta_module_binding *binding;
     uint32_t function;
@@ -201,6 +202,7 @@ typedef struct {
      * the program calls Number and names valueOf or toString. */
     uint32_t scan_arity;
     bool calls_number, names_conversion;
+    uint8_t families; /* The intrinsic families it can reach (d-intrinsic-families). */
     bool extended_visitors; /* The program names a member of the wider visitor (array-visitors.xsl). */
     ta_lexical **closures;
     uint32_t import_count;
@@ -304,6 +306,25 @@ extern const uint8_t ta_compiler_source[];
 /* place.c: diagnostics at a byte of a source, and reading its tree. */
 /* A construct outside the supported profile, or a limit: TA_TINYSCRIPT_UNSUPPORTED. */
 bool ta_error(const ta_place *place, const char *message);
+
+/* A source read for an import, and how to ask whether its package's type is "module" (asked only of a
+ * .js source that looks CommonJS). */
+typedef struct {
+    ta_bytes name, text;
+    uint32_t index;
+    bool (*module_type)(void *context, uint32_t index);
+    void *context;
+} ta_commonjs_source;
+/* The text to compile: the source's own, or, for a CommonJS module, its wrapper's, the original
+ * shift bytes in (commonjs.c, d-commonjs-interop). */
+typedef struct {
+    ta_bytes text;
+    uint32_t shift;
+    bool commonjs;
+} ta_commonjs_result;
+bool ta_commonjs_wrap(ta_compilation *compilation, const ta_commonjs_source *source, ta_commonjs_result *result);
+/* A source of the request's own, wrapped when it is a CommonJS module (imports.c); a Script never is. */
+bool ta_commonjs_supplied(ta_compilation *compilation, ta_program *program, uint32_t index);
 /* An early error ECMA-262 defines (a SyntaxError before evaluation): TA_TINYSCRIPT_INVALID. */
 bool ta_early_error(const ta_place *place, const char *message);
 /* A limit of the compiler's, as deep nesting meets one: TA_TINYSCRIPT_LIMIT. */
@@ -384,6 +405,7 @@ bool ta_link_exports(ta_place *place, ta_program *program);
 bool ta_namespace_text(ta_compilation *compilation, ta_program *program, uint32_t module);
 uint32_t ta_find_function(const ta_program *program, uint32_t source, ta_bytes name);
 const ta_module_binding *ta_own_binding(const ta_program *p, uint32_t source, ta_bytes name);
+extern const ta_bytes ta_template_site_name;
 bool ta_add_module_step(const ta_module_reader *reader, ta_module_step step);
 void ta_append_binding(ta_program *program, ta_module_binding *binding);
 /* A module declaration's kind: const or not, exported, and var (hoisted). */

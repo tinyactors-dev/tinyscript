@@ -194,6 +194,8 @@ struct ta_tinyscript_module {
     const ta_record_shape **literal_layouts;
     uint32_t layout_count;
     uint32_t array_visitor;
+    uint8_t unbuilt_families; /* The intrinsic families its image leaves unbuilt (tinyscript.intrinsics). */
+    bool families_known; /* It had a tinyscript.intrinsics section. */
     uint8_t array_visitor_version; /* 1: five parameters; 2: the wide form's six. */
     uint32_t promise_driver; /* One-based WASM function index of the promise driver (tinyscript.promise), or zero. */
     uint32_t async_generator_driver; /* The async generator driver's, its sibling in tinyscript.promise version 2, or zero. */
@@ -291,6 +293,7 @@ struct ta_tinyscript_executor {
     uint32_t kept_head;
     bool host_globals;
     bool started;
+    uint8_t protocol; /* The host protocol version the session speaks: 1 or 2. */
     uint32_t initializing; /* Frame depth of the active or failed module start. */
     ta_ordered_table *symbols;
     uint32_t nonextensible_natives; /* A set handle: the native ids made non-extensible, once one was. */
@@ -303,6 +306,12 @@ struct ta_tinyscript_executor {
     uint32_t overrides; /* A map handle: image handle -> the session's copy, once one was copied. */
     uint32_t promise_jobs; /* An array handle: the queued promise jobs from promise_head on; zero when none is queued. */
     uint32_t promise_head;
+    /* A map handle: each in-flight async host request's id -> its promise's [resolve, reject]
+     * (host protocol version 2); zero when none is in flight. A session holding one parks whole. */
+    uint32_t pending_requests;
+    /* A Uint8Array handle holding the host buffers ta_tinyscript_set_host_buffers gave, so a session
+     * at rest keeps them; zero when none were given. */
+    uint32_t host_buffers;
     bool promise_draining; /* The promise driver runs below the export's kept outcome. */
     bool has_layouts; /* The session's heap holds layouts it made (ta_extend_shape). */
     bool packed; /* Packed at its last park, not settled since: its overflow waits for the next park. */
@@ -467,9 +476,11 @@ typedef struct {
     double result_number;
     uint32_t used, capacity, collect_below; /* Of its heap's main block, at most TA_HEAP_CEILING. */
     uint32_t object_count, free_head, slot_count, pages, kept_head, initializing;
-    uint32_t nonextensible_natives, pending_intrinsic, iterator_result_layout, overrides;
+    /* No intrinsic pends at rest (its readers need EFFECT or SUSPENDED): host_buffers takes its place. */
+    uint32_t nonextensible_natives, host_buffers, iterator_result_layout, overrides;
     uint8_t status, result_type, flags;
-    bool parked_block; /* The full state lies in a block of the allocator's (parked_at). */
+    bool parked_block : 1; /* The full state lies in a block of the allocator's (parked_at). */
+    bool protocol_v2 : 1; /* The session speaks host protocol version 2. */
 } ta_session_kept;
 
 /* A session: what of the executor's state it owns, kept here while another session runs. A session
@@ -554,12 +565,21 @@ bool ta_linked_call(ta_tinyscript_executor *state, const ta_linked_site *site);
  * the call runs in the library image's wider visitor, compiled at the executor's first such call. */
 typedef struct { ta_binary64 list, callback, option; uint32_t mode, base; bool truth_result, resumed; } ta_library_call;
 bool ta_linked_library(ta_tinyscript_executor *state, const ta_library_call *call);
+/* A generator compiled at run time: the module of its closure's image, NULL for no linked closure;
+ * and the bridge frame a resume pushes when that module is not the running one (it gives the running
+ * module back when the generator leaves, with its truth result). */
+const ta_tinyscript_module *ta_linked_closure_module(const ta_tinyscript_executor *state, ta_binary64 closure);
+bool ta_linked_bridge(ta_tinyscript_executor *state, bool truth_result);
 /* new Function(...) and its kin: the call's arguments, where its result goes, the kind
  * (ta_dynamic_kind of the native), and whether a truth result is wanted. */
 typedef struct { ta_native_arguments args; uint32_t base, kind; bool truth_result; } ta_dynamic_call;
 bool ta_dynamic_function(ta_tinyscript_executor *state, const ta_dynamic_call *call);
 uint32_t ta_dynamic_kind(uint32_t native);
 bool ta_indirect_eval(ta_tinyscript_executor *state, const ta_dynamic_call *call);
+/* A direct eval's call (lower-tree-expression.c, ta_tree_direct_eval_call): source, environment and
+ * records, the caller's this as receiver, where its result goes, whether a truth result is wanted. */
+typedef struct { ta_native_arguments args; ta_binary64 receiver; uint32_t base; bool truth_result; } ta_direct_call;
+bool ta_direct_eval(ta_tinyscript_executor *state, const ta_direct_call *call);
 /* compile_source, linked_function and linked_call_frame, from the run loop. */
 bool ta_linked_intrinsic(ta_tinyscript_executor *state, uint32_t intrinsic);
 /* The compile that paused for fuel (TA_ERROR_PAUSED with no resume object), its operands still on
