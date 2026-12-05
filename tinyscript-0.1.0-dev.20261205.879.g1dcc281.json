@@ -1,0 +1,48 @@
+{
+  "name": "tinyscript",
+  "asset": "tinyscript",
+  "version": "0.1.0-dev.20261205.879.g1dcc281",
+  "commit": "1dcc281605d43ce3159ba7877415d9d84861dbea",
+  "source_date_epoch": 1796496802,
+  "zig": "0.16.0",
+  "targets": {
+    "aarch64-macos": {
+      "triple": "aarch64-macos.11.0",
+      "files": {
+        "LICENSE": "f3e4608035185328456865b172d695b4e836654c2a79d89d33ca46ccaf093b83",
+        "README.md": "88a03507cb45843357cc70266f8288cfdcb90d2fbee33cd12ebf4711be7ae392",
+        "bin/tinyscript": "921fd6cbf7d6558a0b032bc0311041b08a57a186f1991aaae4cc107bccd60877"
+      }
+    },
+    "x86_64-macos": {
+      "triple": "x86_64-macos.11.0",
+      "files": {
+        "LICENSE": "f3e4608035185328456865b172d695b4e836654c2a79d89d33ca46ccaf093b83",
+        "README.md": "88a03507cb45843357cc70266f8288cfdcb90d2fbee33cd12ebf4711be7ae392",
+        "bin/tinyscript": "8cd8dde07380cee75e80a38473ae7663738e16c11431f9928783c578fdcd7fa6"
+      }
+    },
+    "x86_64-linux": {
+      "triple": "x86_64-linux-musl",
+      "files": {
+        "LICENSE": "f3e4608035185328456865b172d695b4e836654c2a79d89d33ca46ccaf093b83",
+        "README.md": "88a03507cb45843357cc70266f8288cfdcb90d2fbee33cd12ebf4711be7ae392",
+        "bin/tinyscript": "efcea3422f28262407d700d42bb113d0655a00aacc95c0c913a069efbde30fa4"
+      }
+    },
+    "aarch64-linux": {
+      "triple": "aarch64-linux-musl",
+      "files": {
+        "LICENSE": "f3e4608035185328456865b172d695b4e836654c2a79d89d33ca46ccaf093b83",
+        "README.md": "88a03507cb45843357cc70266f8288cfdcb90d2fbee33cd12ebf4711be7ae392",
+        "bin/tinyscript": "b664fb5ec5b5e3277b7d48fc30f00bc9a4778a7621b27737db5de147f4c1e006"
+      }
+    }
+  },
+  "assets": {
+    "tinyscript-0.1.0-dev.20261205.879.g1dcc281-aarch64-macos.tar.gz": "364f70b858ca4f5c5e7253829bbee30d4e9f329d153b24085ede3f12ba6de689",
+    "tinyscript-0.1.0-dev.20261205.879.g1dcc281-x86_64-macos.tar.gz": "171ff034982bb4931019567876286568dc09bbf74e182b441e533f048f8c820f",
+    "tinyscript-0.1.0-dev.20261205.879.g1dcc281-x86_64-linux.tar.gz": "421dcb794a3eee2ccab45011ad08b85ecf67fb5e0ea62800fc23cb1b4aefd34d",
+    "tinyscript-0.1.0-dev.20261205.879.g1dcc281-aarch64-linux.tar.gz": "bb9dfb55e2ae01742a62324754bc132c33d952b9321922eb1164ba37fd0ec4de"
+  }
+}
