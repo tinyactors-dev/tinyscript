@@ -167,8 +167,9 @@ struct ta_tree_lowering {
     uint32_t parameter_zone; /* Where the parameters' dead zone begins (ta_tree_prologue); UINT32_MAX for none. */
     ta_tree_frame *top_using; /* A module's top level with using declarations: the frame holding its resources, or NULL. */
     uint32_t spare[TA_TREE_SPARE]; /* Frame slots no pattern or statement uses any more (ta_tree_take_temporary). */
-    /* The frame slots every new Map(x) and its kin of the function share for the iterator protocol
-     * (ta_tree_collection_from): that code runs no expression of the frame, so two never overlap. */
+    /* The frame slots every new Map(x) and its kin, and every spread of an iterable, of the function
+     * share for the iterator protocol (ta_tree_collection_from, ta_tree_spread): that code runs no
+     * expression of the frame, so two never overlap. */
     uint32_t collection_slots[TA_TREE_COLLECTION_SLOTS];
     uint32_t collection_slot_count;
     /* Their source, set once the argument is evaluated, which may build another: local + 1, or 0. */
@@ -186,6 +187,8 @@ struct ta_tree_lowering {
     /* A const enum's member read at the head of a longer chain (P.L.toFixed()), its constant the
      * chain's first value: the head's and the first link's starts + 1, which lower to nothing; 0 otherwise. */
     uint32_t enum_skip_head, enum_skip_link;
+    /* A chain on super goes on after its first tails (ta_tree_super_chain): where they end; 0 otherwise. */
+    uint32_t super_skip_end;
     /* A kernel's Math (d-patched-builtins): its body is lowered twice, once calling the methods by
      * their operations and once reading them as properties, the first taken when every method it
      * calls is still the original. generic is the second body's widening (NULL: no kernel here). */
@@ -333,7 +336,19 @@ uint32_t ta_tree_parameter_properties(ta_tree_lowering *lowering);
 uint32_t ta_tree_default_constructor(ta_tree_lowering *lowering);
 /* super(arguments), super.name and super[key] as a chain's head: the whole chain lowered, its
  * value pushed. */
-bool ta_tree_super_chain(ta_tree_lowering *lowering, ta_tree_frame *frame);
+/* A chain on super: its first tails, super(...), super.x or super[k] and super.x(...), lowered;
+ * *end is where the tails after them start, which the chain then takes as any value's (0: none).
+ * 0 refuses. */
+uint32_t ta_tree_super_chain(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *chain, uint32_t *end);
+/* A native function called through the dispatch driver with undefined as its receiver and count
+ * tagged arguments: its result, tagged; 0 when the image's frame is narrower. */
+typedef struct {
+    uint32_t native, count, site;
+    const uint32_t *values;
+} ta_tree_native_call;
+uint32_t ta_tree_native(ta_tree_lowering *lowering, const ta_tree_native_call *call);
+/* import.meta in a module: its object, made at the first read (ta_import_meta, binding.c); 0 refuses. */
+uint32_t ta_tree_import_meta(ta_tree_lowering *lowering, uint32_t site);
 /* this in a function (9.4.4, ResolveThisBinding): a generic entry's receiver, a derived
  * constructor's this cell checked, undefined in a direct definition; 0 in an arrow (refused). */
 uint32_t ta_tree_class_this(ta_tree_lowering *lowering);

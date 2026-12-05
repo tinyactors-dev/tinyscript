@@ -109,9 +109,14 @@ static void ta_tree_eval_zones(ta_bytes text, ta_resolved_source *resolved)
         at += 4;
         while (at < text.length && (text.data[at] == ' ' || text.data[at] == '\t' || text.data[at] == '\n' || text.data[at] == '\r')) ++at;
         if (at >= text.length || text.data[at] != '(') continue;
-        for (uint32_t binding = 0; binding < resolved->binding_count; ++binding)
-            if (resolved->scopes[resolved->bindings[binding].scope].function == reference->function)
-                resolved->bindings[binding].captured = true;
+        /* The function and those around it: each keeps its bindings in cells, and each closure on the
+         * way captures every name in scope (ta_tree_capture), so the eval reaches them all. */
+        for (uint32_t function = reference->function; function != TA_RESOLVE_NONE; function = resolved->functions[function].parent)
+            resolved->functions[function].sees_eval = true;
+        for (uint32_t binding = 0; binding < resolved->binding_count; ++binding) {
+            uint32_t owner = resolved->scopes[resolved->bindings[binding].scope].function;
+            if (owner != TA_RESOLVE_NONE && resolved->functions[owner].sees_eval) resolved->bindings[binding].captured = true;
+        }
     }
 }
 
@@ -640,7 +645,9 @@ static bool ta_tree_open(ta_tree_lowering *lowering, const tinyparse_tree_cursor
 static bool ta_tree_block_scope(uint16_t symbol)
 {
     return symbol == TA_GRAMMAR_statement_block || symbol == TA_GRAMMAR_catch_clause ||
-        symbol == TA_GRAMMAR_for_statement || symbol == TA_GRAMMAR_switch_body;
+        symbol == TA_GRAMMAR_for_statement || symbol == TA_GRAMMAR_switch_body ||
+        symbol == TA_GRAMMAR_class_declaration || symbol == TA_GRAMMAR_class_expression ||
+        symbol == TA_GRAMMAR_abstract_class_declaration;
 }
 
 /* At the end of the block or catch scope a frame opened, the slots of its let, const, class and
@@ -657,8 +664,11 @@ static void ta_tree_release_scope(ta_tree_lowering *lowering, const ta_tree_fram
         const ta_resolved_scope *scope = binding ? &resolved->scopes[binding->scope] : NULL;
         bool lexical = binding && (binding->kind == TA_BIND_LET || binding->kind == TA_BIND_CONST ||
             binding->kind == TA_BIND_CLASS || binding->kind == TA_BIND_CATCH);
-        if (!local.cell && lexical && scope->symbol == frame->symbol && scope->start >= start && scope->end <= end &&
-            (scope->kind == TA_SCOPE_BLOCK || scope->kind == TA_SCOPE_CATCH) && lowering->spare_count < TA_TREE_SPARE) {
+        /* A class's private names and own name: no code after its body names them, and its methods
+         * hold their cells, not the slots. */
+        bool own = scope != NULL && scope->kind == TA_SCOPE_CLASS;
+        if (((!local.cell && lexical && (scope->kind == TA_SCOPE_BLOCK || scope->kind == TA_SCOPE_CATCH)) || own) &&
+            scope->symbol == frame->symbol && scope->start >= start && scope->end <= end && lowering->spare_count < TA_TREE_SPARE) {
             lowering->spare[lowering->spare_count++] = local.slot;
             continue;
         }
@@ -673,7 +683,10 @@ static bool ta_tree_close(ta_tree_lowering *lowering)
     ta_tree_frame *frame = &lowering->frames[lowering->frame_count - 1];
     const ta_tree_case *entry = lowering->cases[frame->symbol];
     if (frame->symbol == TA_GRAMMAR_finally_clause && lowering->finally_depth) --lowering->finally_depth;
-    if (entry->leave == NULL) return true;
+    if (entry->leave == NULL) {
+        if (ta_tree_block_scope(frame->symbol)) ta_tree_release_scope(lowering, frame);
+        return true;
+    }
     uint32_t children = lowering->value_count;
     if (!entry->leave(lowering, frame)) return ta_tree_refuse(lowering, &lowering->frames[lowering->frame_count - 1].node);
     frame = &lowering->frames[lowering->frame_count - 1];

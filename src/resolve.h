@@ -76,6 +76,7 @@ typedef struct {
     bool for_head; /* Declared by a for-in or for-of head. */
     bool captured; /* A function other than its own refers to it. */
     bool enumeration; /* A TypeScript enum's name (lower-tree-enum.c); merged declarations share it. */
+    bool assigned; /* Written by name: an assignment's left side, an update's operand, a for-in or for-of head. */
 } ta_resolved_binding;
 
 /* An identifier that reads or writes a name: the binding it finds, or TA_RESOLVE_NONE for a name the
@@ -96,6 +97,7 @@ typedef struct {
     uint32_t inferred_name; /* Start byte of the name it gets from where it is assigned (named evaluation), */
     bool computed_name;     /* or a key evaluated at run time; neither: no inferred name. */
     bool has_inferred_name;
+    bool sees_eval; /* It or a function inside it makes a direct eval: its closure captures every name in scope. */
     uint32_t parent; /* The enclosing function; TA_RESOLVE_NONE at the top level. */
     uint32_t scope;
 } ta_resolved_function;

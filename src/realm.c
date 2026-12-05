@@ -409,8 +409,11 @@ static ta_tinyscript_executor *ta_executor_in(ta_arena *arena)
         executor->linked = NULL;
         executor->realms = 0;
         executor->frame_chunks = NULL;
+        executor->rest_base = executor->rest_top = executor->rest_end = NULL;
         executor->local_chunks = NULL;
         executor->local_chunk_count = executor->local_chunk_capacity = 0;
+        executor->regexp_stack = NULL;
+        executor->regexp_stack_words = 0;
         ta_clear_frames(executor);
         executor->frame_chunk_count = executor->frame_chunk_capacity = executor->frame_limit = 0;
         executor->native.journal.pausable = executor->native.journal.replaying = false;
@@ -428,6 +431,8 @@ ta_tinyscript_status ta_tinyscript_open_executor(const ta_tinyscript_executor_re
     ta_arena arena = {request->workspace.data, request->workspace.capacity, 0, NULL};
     *executor = ta_executor_in(&arena);
     if (!*executor) return TA_TINYSCRIPT_LIMIT;
+    (*executor)->rest_base = (*executor)->rest_top = arena.data + arena.used;
+    (*executor)->rest_end = arena.data + arena.capacity;
     (*executor)->allocator = request->allocator;
     (*executor)->compile_cache_bytes = request->allocator.allocate ? request->compile_cache_bytes : 0;
     /* Two frames per guest call (the callee's and the call's return). */

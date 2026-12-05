@@ -85,6 +85,11 @@ typedef struct {
     ta_tinyscript_buffer workspace; /* Scratch. Contents discarded on return. */
     ta_tinyscript_resolve_source resolve; /* Optional. Called for missing named imports. */
     void *resolve_context;
+    /* Files an import may read by name that are not program sources until one is imported: modules,
+     * package.json files. Borrowed for compile. Without resolve, a name neither here nor among the
+     * sources is a missing file (a closed world). */
+    const ta_tinyscript_source *files;
+    uint32_t file_count;
     const ta_tinyscript_script *scripts;
     uint32_t script_count;
     const ta_tinyscript_record_layout *layouts;
@@ -127,9 +132,11 @@ typedef struct {
     size_t compile_cache_bytes;
     /* The deepest guest call a session may make: past it, the call throws a RangeError ("Maximum
      * call stack size exceeded"). Zero: 10,000. The first calls run in the executor's own storage
-     * (64 calls, or fewer with many locals); deeper ones take about 300 bytes per call (more with
-     * many locals) from the allocator, kept until the executor closes. Without an allocator, a
-     * session's calls stop there. */
+     * (about 90 KB of the workspace: 64 calls, or fewer with many locals); deeper ones take about
+     * 300 bytes per call (more with many locals) from the rest of the workspace first, then from
+     * the allocator, kept until the executor closes. Without an allocator, calls stop with that
+     * RangeError where the workspace ends: a 512 KiB workspace holds about 1,400 calls of a small
+     * function. */
     uint32_t max_call_depth;
 } ta_tinyscript_executor_request;
 

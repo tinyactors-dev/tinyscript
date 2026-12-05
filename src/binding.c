@@ -76,6 +76,25 @@ static bool ta_module_function(const ta_module_reader *reader, const ta_syntax_n
         return ta_early_error(&place, "duplicate declaration");
     if (kind.default_export && !ta_add_export(reader, (ta_export_entry){.target = UINT32_MAX,
             .name = ta_text("default"), .local = function->name})) return false;
+    /* A function whose name the module writes is held by a module binding of that name, which its
+     * reads, calls and exports use (d-module-function-binding). */
+    const ta_resolved_source *resolved = &reader->tree->facts->tree_facts->resolved;
+    for (uint32_t i = 0; i < resolved->binding_count; ++i) {
+        const ta_resolved_binding *named = &resolved->bindings[i];
+        if (named->kind != TA_BIND_FUNCTION || !named->assigned || resolved->scopes[named->scope].kind != TA_SCOPE_MODULE ||
+            !ta_equal(named->name, function->name)) continue;
+        ta_module_binding *binding = ta_allocate(program->scratch, sizeof *binding, _Alignof(ta_module_binding));
+        if (!binding) return ta_error(&place, "module bindings exceed workspace");
+        *binding = (ta_module_binding){.name = function->name, .source = source, .index = program->binding_count,
+            .function = program->function_count + 1, .type = TA_DYNAMIC, .bits = ta_tag_prefix(TA_VOID),
+            .writable = true, .exported = function->exported, .hoisted = true};
+        ta_append_binding(program, binding);
+        ++program->binding_count;
+        program->evaluate_modules = true;
+        function->rebound = true;
+        function->exported = false;
+        break;
+    }
     ++program->function_count;
     return true;
 }
@@ -383,6 +402,16 @@ static void ta_note_families(const ta_leaf_list *list, uint32_t j, ta_source_fac
     for (size_t i = 0; i < sizeof typed / sizeof typed[0]; ++i)
         if (ta_text_is(text, typed[i])) facts->families |= TA_FAMILY_TYPED;
     if (ta_text_is(text, "Proxy")) facts->families |= TA_FAMILY_PROXY;
+    if (ta_text_is(text, "Date")) facts->families |= TA_FAMILY_DATE;
+    /* A DOMException is thrown by atob and btoa, and made from a host's error reply (tinyscript:host). */
+    static const char *const web[] = {"DOMException", "atob", "btoa", "structuredClone", "AbortController", "AbortSignal",
+        "AbortError", "TimeoutError",
+        "tinyscript:host"};
+    for (size_t i = 0; i < sizeof web / sizeof web[0]; ++i)
+        if (ta_text_is(text, web[i])) facts->families |= TA_FAMILY_WEB;
+    static const char *const collections[] = {"Map", "Set", "WeakMap", "WeakSet", "WeakRef"};
+    for (size_t i = 0; i < sizeof collections / sizeof collections[0]; ++i)
+        if (ta_text_is(text, collections[i])) facts->families |= TA_FAMILY_COLLECTIONS;
     if (ta_text_is(text, "this") && !member) facts->this_value = true;
     bool method = ta_leaf_is(list, j + 1, "(") && !(j && (ta_leaf_is(list, j - 1, ".") || ta_leaf_is(list, j - 1, "?.")));
     if (ta_text_is(text, "eval") || ta_text_is(text, "Function") || ta_text_is(text, "tinyscript:compiler") ||
@@ -430,6 +459,8 @@ static void ta_note_async(const ta_leaf_list *list, ta_source_facts *facts)
         bool async = ta_leaf_is(list, j, "async");
         if (!facts->promise && (async || (list->leaves[j].symbol == TA_GRAMMAR_identifier && ta_leaf_is(list, j, "Promise"))))
             facts->promise = list->leaves[j].start + 1;
+        if (!facts->request_async && list->leaves[j].symbol == TA_GRAMMAR_identifier && ta_leaf_is(list, j, "requestAsync"))
+            facts->request_async = list->leaves[j].start + 1;
         if (async && (ta_leaf_is(list, j + 1, "*") || (ta_leaf_is(list, j + 1, "function") && ta_leaf_is(list, j + 2, "*"))))
             facts->async_generator = true;
     }
@@ -574,6 +605,11 @@ static bool ta_add_closure(ta_closure_walk *walk, ta_lexical *fn, uint32_t *id)
     *added = *fn;
     uint32_t capacity = ta_references_within(walk->resolved, fn->source.text_start, fn->source.text_end) +
         (fn->arrow ? 7u : fn->fields ? 1u : 0u);
+    /* A function around a direct eval captures every name in scope (ta_tree_capture). */
+    const ta_resolved_source *resolved = walk->resolved;
+    uint32_t function = ta_resolve_find((ta_resolve_table){resolved->functions, resolved->function_count, sizeof *resolved->functions},
+        fn->source.text_start);
+    if (function != TA_RESOLVE_NONE && resolved->functions[function].sees_eval) capacity = TA_MAX_LOCALS;
     if (capacity > TA_MAX_LOCALS) capacity = TA_MAX_LOCALS;
     added->capture_capacity = capacity;
     if (capacity && !(added->captures = ta_allocate(program->scratch, capacity * sizeof(ta_capture), _Alignof(ta_capture))))
@@ -1020,12 +1056,31 @@ static void ta_supplied(ta_compilation *compilation, const ta_syntax_node *argum
 }
 
 
-/* The name of a tagged template's site binding (ta_template_site): no identifier spells it. */
+/* The names of hidden module bindings, which no identifier spells: a tagged template's site's
+ * (ta_template_site) and a module's import.meta object's (ta_import_meta). */
 const ta_bytes ta_template_site_name = {(const uint8_t *)"#template", 9};
+const ta_bytes ta_import_meta_name = {(const uint8_t *)"#import.meta", 12};
+
+/* A hidden module binding of the source, named name, for the node: it starts undefined, and the
+ * lowering finds it by its source, its name and the node's start. */
+static bool ta_hidden_binding(ta_closure_walk *walk, ta_bytes name, const ta_syntax_node *node)
+{
+    ta_program *program = walk->scan->program;
+    ta_module_binding *binding = ta_allocate(program->scratch, sizeof *binding, _Alignof(ta_module_binding));
+    if (!binding) {
+        ta_place place = ta_walk_place(walk, ta_node_start(node));
+        return ta_error(&place, "hidden module bindings exceed workspace");
+    }
+    *binding = (ta_module_binding){.name = name, .writable = true, .hoisted = true, .source = walk->tree->source,
+        .index = program->binding_count++, .type = TA_DYNAMIC, .bits = ta_tag_prefix(TA_VOID), .begin = ta_node_start(node),
+        .end = ta_node_end(node)};
+    ta_append_binding(program, binding);
+    return true;
+}
 
 /* A tagged template (13.2.8.3, GetTemplateObject): its site's template object is made once and kept
- * in a module binding of its own, which starts undefined; the call supplies the object and each
- * substitution, and making the object calls Object.defineProperty with three. */
+ * in a hidden binding of its own; the call supplies the object and each substitution, and making the
+ * object calls Object.defineProperty with three. */
 static bool ta_template_site(ta_closure_walk *walk, const ta_syntax_node *node)
 {
     ta_program *program = walk->scan->program;
@@ -1037,16 +1092,17 @@ static bool ta_template_site(ta_closure_walk *walk, const ta_syntax_node *node)
     if (count > TA_SOURCE_PARAMETERS) count = TA_SOURCE_PARAMETERS;
     if (count > compilation->supplied_arguments) compilation->supplied_arguments = count;
     if (program->scan_arity < 3) program->scan_arity = 3;
-    ta_module_binding *binding = ta_allocate(program->scratch, sizeof *binding, _Alignof(ta_module_binding));
-    if (!binding) {
-        ta_place place = ta_walk_place(walk, ta_node_start(node));
-        return ta_error(&place, "template sites exceed workspace");
-    }
-    *binding = (ta_module_binding){.name = ta_template_site_name, .writable = true, .hoisted = true, .source = walk->tree->source,
-        .index = program->binding_count++, .type = TA_DYNAMIC, .bits = ta_tag_prefix(TA_VOID), .begin = ta_node_start(node),
-        .end = ta_node_end(node)};
-    ta_append_binding(program, binding);
-    return true;
+    return ta_hidden_binding(walk, ta_template_site_name, node);
+}
+
+/* A module's import.meta (13.3.12.1): one object per module, made at its first evaluation and kept
+ * in a hidden binding, the source's first import.meta its node; Object.create(null) makes it. */
+static bool ta_import_meta(ta_closure_walk *walk, const ta_syntax_node *node)
+{
+    ta_program *program = walk->scan->program;
+    if (walk->owner != TA_OWNER_MODULE || ta_own_binding(program, walk->tree->source, ta_import_meta_name)) return true;
+    if (program->scan_arity < 2) program->scan_arity = 2;
+    return ta_hidden_binding(walk, ta_import_meta_name, node);
 }
 static bool ta_declared_type(ta_closure_walk *walk, const ta_syntax_node *node)
 {
@@ -1075,6 +1131,20 @@ static bool ta_visit(ta_closure_walk *walk, const ta_syntax_node *node, uint32_t
     while (*next_function < resolved->function_count && resolved->functions[*next_function].start == start &&
            resolved->functions[*next_function].symbol == symbol)
         if (!ta_enter_function(walk, node, (*next_function)++)) return false;
+    /* new import(x) and new import(x).y: an ImportCall is a CallExpression, never the MemberExpression
+     * new takes (ECMA-262 13.3), so either is a SyntaxError. */
+    if (symbol == TA_GRAMMAR_new_expression) {
+        ta_syntax_node constructor = *node;
+        if (ta_node_field(&constructor, TA_GRAMMAR_FIELD_constructor)) {
+            ta_syntax_node head = constructor;
+            if (ta_node_symbol(&constructor) == TA_GRAMMAR_member_or_call && !ta_node_field(&head, TA_GRAMMAR_FIELD_head))
+                head = constructor;
+            if (ta_node_symbol(&head) == TA_GRAMMAR_import_expression) {
+                ta_place place = ta_walk_place(walk, ta_node_start(&head));
+                return ta_early_error(&place, "new cannot take an import() call");
+            }
+        }
+    }
     if (symbol == TA_GRAMMAR_class_declaration || symbol == TA_GRAMMAR_class_expression ||
         symbol == TA_GRAMMAR_abstract_class_declaration) {
         if (!ta_open_class(walk, node)) return false;
@@ -1082,13 +1152,16 @@ static bool ta_visit(ta_closure_walk *walk, const ta_syntax_node *node, uint32_t
     if (symbol == TA_GRAMMAR_meta_property) {
         ta_syntax_node first = *node;
         if (ta_node_first(&first) && ta_node_symbol(&first) == TA_GRAMMAR_kw_new) ta_frame_use(walk, start, TA_FRAME_TARGET);
+        else if (walk->first && ta_node_symbol(&first) == TA_GRAMMAR_kw_import && !ta_import_meta(walk, node)) return false;
     } else if (symbol == TA_GRAMMAR_kw_super) {
         ta_syntax_node tail = *node, first;
         unsigned use = TA_FRAME_SUPER_PROPERTY;
         if (ta_node_next(&tail) && (first = tail, ta_node_first(&first)) && ta_node_symbol(&first) == TA_GRAMMAR_arguments)
             use = TA_FRAME_SUPER_CALL;
         ta_frame_use(walk, start, use);
-    } else if (symbol == TA_GRAMMAR_kw_this) {
+    } else if (symbol == TA_GRAMMAR_kw_this ||
+               (symbol == TA_GRAMMAR_identifier && ta_text_is(ta_node_text(walk->tree, node), "eval"))) {
+        /* A direct eval's code may read this: an arrow around eval keeps its this as an arrow naming it does. */
         ta_names_this(walk, start);
     } else if (symbol == TA_GRAMMAR_identifier && ta_text_is(ta_node_text(walk->tree, node), "arguments") &&
                ta_field(node->syntax, (const tinyparse_tree_cursor *)&node->storage) != TA_GRAMMAR_FIELD_label) {
@@ -1236,9 +1309,12 @@ static bool ta_link_promise(ta_compilation *compilation, ta_program *program, ta
     for (uint32_t index = 0; index < compilation->source_count; ++index) {
         if (!program->wanted[index]) continue;
         const ta_source_facts *source = program->sources[index];
-        if (!program->uses_promise && source->promise) {
+        /* A program that names tinyscript:host's requestAsync settles a promise of the host's. */
+        uint32_t cause = source->promise ? source->promise :
+            compilation->sources[index].text.data != ta_host_source ? source->request_async : 0;
+        if (!program->uses_promise && cause) {
             program->uses_promise = true;
-            program->promise_cause = (ta_tinyscript_diagnostic){.source = index, .offset = source->promise - 1};
+            program->promise_cause = (ta_tinyscript_diagnostic){.source = index, .offset = cause - 1};
         }
         generators = generators || (program->uses_promise && source->async_generator);
     }

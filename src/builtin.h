@@ -146,11 +146,13 @@ typedef struct { ta_record ordinary; ta_binary64 primitive; } ta_boxed_record;
  * collector reads them as it reads a frame (ta_heap_root). */
 typedef struct {
     uint32_t function, position, local_count, value_count, capacity;
-    /* A generator function compiled at run time (linked.c): its closure, whose image holds the
-     * function and is kept by it; 0 for the program's. */
-    uint64_t linked;
+    /* A generator function compiled at run time (linked.c): its closure's reference, whose image
+     * holds the function and is kept by it; 0 for the program's. In the padding before the slots,
+     * so a frame is no larger. */
+    int32_t linked;
     ta_binary64 slots[];
 } ta_generator_frame;
+_Static_assert(sizeof(ta_generator_frame) == 24, "a generator frame's linked closure fits in its padding");
 
 /* A generator object: an ordinary object, and its frame while it is suspended (NULL otherwise).
  * depth is the frame's index on the executor's stack while it runs. An async generator's requests
@@ -569,6 +571,11 @@ ta_bytes ta_module_data(const ta_tinyscript_executor *state);
 bool ta_module_regexp(const ta_tinyscript_executor *state, uint32_t index, ta_bytes *program);
 /* The executor's words for a match: captures, registers and the backtrack stack. */
 uint32_t *ta_regexp_workspace(ta_tinyscript_executor *state, uint32_t *words);
+/* A backtrack stack of *words words, full with the used bytes, moved to one of at least twice the
+ * words: the executor's grown stack when it is large enough, else a new one from its allocator, kept
+ * for later matches until the executor closes. Memory bounds it, nothing else: NULL with a LIMIT
+ * raised when there is no allocator or it refuses. *words gets the new stack's size. */
+uint32_t *ta_regexp_grow_stack(ta_tinyscript_executor *state, ta_bytes used, uint32_t *words);
 /* What a native that may pause keeps on the executor while it runs (d-native-fuel), in the last
  * words of the regular expression workspace, which the engine does not get. fuel is the steps
  * natives may still take in this run: ta_executor_run sets it to the run's fuel. A kernel whose

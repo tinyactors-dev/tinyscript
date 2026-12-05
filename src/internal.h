@@ -159,6 +159,7 @@ typedef struct {
     bool eval; /* The function is eval code (PerformEval, 19.2.1.1): its value is the completion value. */
     bool direct; /* A direct eval's code: the caller's bindings are its closure's (linked.c, ta_direct_eval). */
     bool sloppy_this; /* Made by Function or its kin (CreateDynamicFunction): this binds as non-strict (d-function-this). */
+    bool method; /* A direct eval's call in a method: its code's super is the method's, which it is not given yet. */
 } ta_wrapped_function;
 
 /* A source whose text the compiler wrapped (a CommonJS module's, d-commonjs-interop): its
@@ -168,10 +169,27 @@ typedef struct ta_source_shift {
     uint32_t source, shift;
 } ta_source_shift;
 
+/* A file a compile looked up by name (d-compile-rounds): its text, missing, or asked of the host
+ * and not answered yet. */
+enum { TA_LOOKUP_FOUND, TA_LOOKUP_MISSING, TA_LOOKUP_ASKED };
+typedef struct { ta_bytes name, text; uint8_t state; } ta_lookup_entry;
+
+/* The answers a resumable compile has (discovery.c). While discovery records, a name the table does
+ * not hold is added as asked and the lookup is blocked: it answers "missing" to its caller, and
+ * blocked tells discovery to take nothing from that resolution. */
+typedef struct {
+    ta_lookup_entry *entries;
+    uint32_t count, capacity;
+    ta_arena *arena; /* Where new entries and their names go. */
+    bool recording;
+    bool blocked;
+} ta_lookup_table;
+
 typedef struct {
     const ta_tinyscript_compile_request *request;
     ta_tinyscript_source *sources;
     ta_source_shift *shifts;
+    ta_lookup_table *lookup; /* A resumable compile's answers, or NULL. */
     uint32_t source_count, supplied_arguments;
     ta_tinyscript_diagnostic *diagnostic;
     ta_arena arena;
@@ -209,8 +227,13 @@ typedef struct ta_literal_site {
  * RegExp. */
 /* The families of intrinsics an image builds only when its program can reach them, as the bits of
  * tinyscript.intrinsics (d-intrinsic-families): typed (ArrayBuffer, DataView, %TypedArray%, the typed
- * arrays, TextEncoder and TextDecoder) and proxy (Proxy). */
-enum { TA_FAMILY_TYPED = 1u, TA_FAMILY_PROXY = 2u, TA_FAMILY_ALL = 3u };
+ * arrays, TextEncoder and TextDecoder), proxy (Proxy), collections (Map, Set, WeakMap, WeakSet and
+ * WeakRef; since the section's version 2), date (Date; since version 3) and web (DOMException, which atob,
+ * btoa and a host's reply can throw; since version 4). TA_FAMILIES_KNOWN[v] is
+ * the bits version v knows: an image of an older version builds the families it could not name. */
+enum { TA_FAMILY_TYPED = 1u, TA_FAMILY_PROXY = 2u, TA_FAMILY_COLLECTIONS = 4u, TA_FAMILY_DATE = 8u, TA_FAMILY_WEB = 16u,
+       TA_FAMILY_ALL = 31u, TA_FAMILIES_VERSION = 4 };
+static const uint8_t TA_FAMILIES_KNOWN[TA_FAMILIES_VERSION + 1] = {0, 3u, 7u, 15u, 31u};
 
 typedef struct {
     ta_ts_declaration *type_names;
@@ -220,6 +243,9 @@ typedef struct {
     bool this_value; /* It uses this other than as this.name: in a Script, the global object as a value. */
     uint8_t families; /* The intrinsic families its text can reach (TA_FAMILY_*). */
     bool async_generator; /* It has an async generator: async function* or an async * method. */
+    /* One past where it first names requestAsync (tinyscript:host's, whose promise needs the promise
+     * driver); 0 for none. The host wrapper's own naming does not count (ta_link_promise). */
+    uint32_t request_async;
     uint32_t promise; /* One past where it first names Promise or async; 0 for none. */
     uint32_t asked; /* One past where it first asks for the wider visitor; 0 for none. */
     uint32_t closure_first, closure_last; /* The program's closures its scan made. */
@@ -251,6 +277,9 @@ typedef struct {
     uint32_t end; /* The byte its function ends at. */
     uint8_t result_type;
     bool exported;
+    /* A module's function declaration whose name is written (d-module-function-binding): a module
+     * binding holds it, which the start sets before any module runs; ta_find_function skips it. */
+    bool rebound;
     bool infer_result;
     bool arguments_main;
     bool generator;
@@ -275,6 +304,7 @@ typedef struct ta_module_binding {
     ta_literal literal;
     uint64_t bits;
     uint32_t source, index, begin, end, flag;
+    uint32_t function; /* One-based: the rebound function whose value the start stores in it, or 0. */
     uint8_t type;
     bool writable, exported, hoisted;
 } ta_module_binding;
@@ -399,6 +429,12 @@ void ta_write_text(ta_writer *writer, const char *text);
 void ta_write_decimal(ta_writer *writer, uint32_t value);
 /* The bytes a wrapper put before a source's original text; 0 for a source as given. */
 uint32_t ta_source_shift_of(const ta_compilation *compilation, uint32_t source);
+/* A file by name, as the request's resolver, its files or the lookup table answer: OK with its text,
+ * INVALID for a missing file (or one asked of the host, the table blocked), LIMIT when the table
+ * has no room. */
+ta_tinyscript_status ta_read_file(ta_compilation *compilation, ta_bytes name, ta_bytes *text);
+/* Whether the compile can look a file up by name at all. */
+bool ta_can_lookup(const ta_compilation *compilation);
 void ta_fail(ta_compilation *compilation, ta_tinyscript_status status,
              ta_tinyscript_diagnostic diagnostic);
 /* A source while its parse is alive: its tree, its text and index, and its facts. */

@@ -345,11 +345,18 @@ struct ta_tinyscript_executor {
      * that deep and kept until the executor closes; frame_limit frames in all (a RangeError past it). */
     ta_frame **frame_chunks;
     uint32_t frame_chunk_count, frame_chunk_capacity, frame_limit;
+    /* The executor's own workspace past it (ta_tinyscript_open_executor), which frames and locals
+     * past the inline ones take first, before the allocator; NULL for an executor in a realm's. */
+    uint8_t *rest_base, *rest_top, *rest_end;
     /* Where the next frame's locals go, and the end of their segment: local_inline, or a segment of
      * local_chunks, from the allocator as calls first need it and kept until the executor closes. */
     ta_binary64 *local_top, *local_end;
     ta_binary64 **local_chunks;
     uint32_t local_chunk_count, local_chunk_capacity;
+    /* A regular expression's backtrack stack once a match outgrew the workspace's: from the allocator,
+     * doubled as matches need it and kept until the executor closes (ta_regexp_grow). */
+    uint32_t *regexp_stack;
+    uint32_t regexp_stack_words;
     /* The workspace after this header is initialized by live range or cache sentinel. */
     ta_frame frames[TA_FRAME_INLINE];
     ta_binary64 local_inline[TA_LOCAL_INLINE];
@@ -570,6 +577,9 @@ bool ta_linked_library(ta_tinyscript_executor *state, const ta_library_call *cal
  * module back when the generator leaves, with its truth result). */
 const ta_tinyscript_module *ta_linked_closure_module(const ta_tinyscript_executor *state, ta_binary64 closure);
 bool ta_linked_bridge(ta_tinyscript_executor *state, bool truth_result);
+/* A module of the session's code compiled at run time that has the promise driver (or the async
+ * generator driver), for a promise its program cannot drive; NULL when none has. */
+const ta_tinyscript_module *ta_linked_driver(const ta_tinyscript_executor *state, bool async_generator);
 /* new Function(...) and its kin: the call's arguments, where its result goes, the kind
  * (ta_dynamic_kind of the native), and whether a truth result is wanted. */
 typedef struct { ta_native_arguments args; uint32_t base, kind; bool truth_result; } ta_dynamic_call;

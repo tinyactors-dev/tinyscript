@@ -261,6 +261,10 @@ uint32_t argument_slot_count;
 uint16_t live_temporaries[TA_MAX_LOCALS];
 uint32_t live_temporary_count;
 bool free_locals[TA_MAX_LOCALS];
+/* A linked program's start function lowers its modules' top levels one after another: the frame
+ * slots the modules before took, free once they ran, which the next module's lowering starts with. */
+uint16_t module_spare[TA_MAX_LOCALS];
+uint32_t module_spare_count;
     ta_binding bindings[TA_MAX_LOCALS];
     uint32_t binding_count;
     bool original_intrinsics, effectful;
@@ -389,6 +393,11 @@ bool ta_reserve_sources(ta_compilation *compilation, ta_program *program, uint32
 /* A module's statement read from its node: the tree, the program and the statement. */
 /* offset: the statement's start, where a refusal without a node of its own points. */
 typedef struct { ta_compilation *compilation; const ta_source_tree *tree; ta_program *program; uint32_t offset; } ta_module_reader;
+/* A module specifier as written, its quotes included, and where it is. */
+typedef struct { ta_bytes quoted; uint32_t offset; } ta_specifier;
+/* The source a specifier names (an import()'s when dynamic): its index, TA_SOURCE_MISSING, or
+ * UINT32_MAX with a refusal reported (imports.c). */
+uint32_t ta_import_path(const ta_module_reader *reader, ta_specifier specifier, bool dynamic);
 bool ta_imports(const ta_module_reader *reader, const ta_syntax_node *statement);
 /* An import() call: its module read with the program, and the import recorded (ta_dynamic_import). */
 bool ta_read_dynamic_import(const ta_module_reader *reader, const ta_syntax_node *node);
@@ -406,6 +415,7 @@ bool ta_namespace_text(ta_compilation *compilation, ta_program *program, uint32_
 uint32_t ta_find_function(const ta_program *program, uint32_t source, ta_bytes name);
 const ta_module_binding *ta_own_binding(const ta_program *p, uint32_t source, ta_bytes name);
 extern const ta_bytes ta_template_site_name;
+extern const ta_bytes ta_import_meta_name;
 bool ta_add_module_step(const ta_module_reader *reader, ta_module_step step);
 void ta_append_binding(ta_program *program, ta_module_binding *binding);
 /* A module declaration's kind: const or not, exported, and var (hoisted). */

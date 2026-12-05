@@ -1075,6 +1075,11 @@ static void ta_visit_identifier(ta_resolve_walk *walk, const ta_node_view *view)
     out->references[index] = (ta_resolved_reference){.start = view->start, .binding = binding, .function = walk->function};
     if (binding != TA_RESOLVE_NONE && out->scopes[out->bindings[binding].scope].function != walk->function)
         out->bindings[binding].captured = true;
+    if (binding != TA_RESOLVE_NONE &&
+        ((view->parent == TA_GRAMMAR_assignment_expression && view->field == TA_GRAMMAR_FIELD_left) ||
+         view->parent == TA_GRAMMAR_update_expression ||
+         (view->parent == TA_GRAMMAR_for_in_of && view->field == TA_GRAMMAR_FIELD_left)))
+        out->bindings[binding].assigned = true;
     ta_note_call(walk, view, index);
     ta_note_members(walk, view, binding);
 }
@@ -1206,7 +1211,7 @@ static bool ta_super_property(ta_resolve_walk *walk, const ta_node_view *view)
         if (symbol == TA_GRAMMAR_function_declaration || symbol == TA_GRAMMAR_function_expression) break;
     }
     /* A direct eval's code in a method has the method's super, which it is not given yet: refused. */
-    bool direct = walk->request->compilation->wrapped.direct;
+    bool direct = walk->request->compilation->wrapped.method; /* Outside a method super is the early error. */
     ta_fail(walk->request->compilation, direct ? TA_TINYSCRIPT_UNSUPPORTED : TA_TINYSCRIPT_INVALID, (ta_tinyscript_diagnostic){
         direct ? "super in a direct eval's code" : "'super' keyword unexpected here", walk->request->source, view->start, {0}});
     return true;
@@ -1451,11 +1456,29 @@ static uint32_t ta_resolve_var_conflict(const ta_resolved_source *resolved, uint
     return TA_RESOLVE_NONE;
 }
 
+/* Two parameters of one function with the same name, either inside a pattern ((x, [x]) => 1, ({y: x,
+ * x}) => 1): the later one's start, or TA_RESOLVE_NONE. Strict code, arrows and lists that are not
+ * simple refuse them (15.1.1, 15.3.1); the profile is strict. */
+static uint32_t ta_resolve_duplicate_parameter(const ta_resolved_source *resolved, uint32_t scope)
+{
+    if (resolved->scopes[scope].kind != TA_SCOPE_FUNCTION) return TA_RESOLVE_NONE;
+    for (uint32_t one = resolved->scopes[scope].first_binding; one != TA_RESOLVE_NONE; one = resolved->bindings[one].next) {
+        const ta_resolved_binding *first = &resolved->bindings[one];
+        if (first->kind != TA_BIND_PARAMETER) continue;
+        for (uint32_t two = resolved->bindings[one].next; two != TA_RESOLVE_NONE; two = resolved->bindings[two].next)
+            if (resolved->bindings[two].kind == TA_BIND_PARAMETER && ta_resolve_same_name(first->name, resolved->bindings[two].name))
+                return first->start > resolved->bindings[two].start ? first->start : resolved->bindings[two].start;
+    }
+    return TA_RESOLVE_NONE;
+}
+
 uint32_t ta_resolve_redeclared(const ta_resolved_source *resolved, const char **message)
 {
     for (uint32_t scope = 0; scope < resolved->scope_count; ++scope) {
         uint32_t start = ta_resolve_duplicate(resolved, scope);
         if (start != TA_RESOLVE_NONE) return *message = "a lexical name declared again in its scope", start;
+        start = ta_resolve_duplicate_parameter(resolved, scope);
+        if (start != TA_RESOLVE_NONE) return *message = "duplicate parameter", start;
     }
     for (uint32_t var = 0; var < resolved->binding_count; ++var) {
         if (resolved->bindings[var].kind != TA_BIND_VAR) continue;

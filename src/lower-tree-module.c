@@ -96,8 +96,8 @@ static const ta_module_binding *ta_tree_module_own(const ta_tree_lowering *lower
     if (binding == TA_RESOLVE_NONE) return NULL;
     const ta_resolved_source *resolved = lowering->resolved;
     const ta_resolved_binding *entry = &resolved->bindings[binding];
-    if (resolved->scopes[entry->scope].kind != TA_SCOPE_MODULE || entry->kind == TA_BIND_FUNCTION ||
-        entry->kind == TA_BIND_IMPORT) return NULL;
+    /* A function declaration has a binding only when rebound (d-module-function-binding). */
+    if (resolved->scopes[entry->scope].kind != TA_SCOPE_MODULE || entry->kind == TA_BIND_IMPORT) return NULL;
     return ta_own_binding(lowering->program, lowering->place->source_index, entry->name);
 }
 
@@ -666,14 +666,24 @@ static bool ta_module_lower(const ta_tree_unit *unit, const ta_module_target *ta
     ta_tree_widening widening = {0};
     ta_tree_lowering lowering;
     const ta_place entered = *reader;
+    uint32_t first = body->function->parameter_count + body->function->local_count;
     for (;;) {
         *reader = entered;
         lowering = (ta_tree_lowering){.compilation = compilation, .program = body->program, .body = body, .place = reader,
             .syntax = &held->syntax, .resolved = &facts->tree_facts->resolved, .function = TA_RESOLVE_NONE,
             .text = {compilation->sources[source].text.data, compilation->sources[source].text.length}, .cases = cases,
             .frame_capacity = TA_MODULE_FRAMES, .value_capacity = TA_MODULE_VALUES, .widening = &widening};
+        /* The slots the modules lowered before this one took: their top levels ran to their end
+         * before this one starts, and what outlives them is in globals and cells, not slots. */
+        for (uint32_t i = 0; i < body->module_spare_count && lowering.spare_count < TA_TREE_SPARE; ++i)
+            lowering.spare[lowering.spare_count++] = body->module_spare[i];
         widening.asked = false;
-        if (ta_module_attempt(&lowering, &program, target->script)) return true;
+        if (ta_module_attempt(&lowering, &program, target->script)) {
+            uint32_t end = body->function->parameter_count + body->function->local_count;
+            for (uint32_t slot = first; slot < end && body->module_spare_count < TA_MAX_LOCALS; ++slot)
+                body->module_spare[body->module_spare_count++] = (uint16_t)slot;
+            return true;
+        }
         if (compilation->status != TA_TINYSCRIPT_OK && compilation->status != TA_TINYSCRIPT_UNSUPPORTED) return false;
         ta_restore_emission(body, &mark);
         if (lowering.early) {
@@ -846,5 +856,25 @@ static bool ta_tree_import_call(ta_tree_lowering *lowering, ta_tree_frame *frame
 static const ta_tree_case ta_tree_module_rows[] = {
     {TA_GRAMMAR_import_expression, TA_TREE_WALKED, ta_tree_import_enter, ta_tree_import_call},
     {TA_GRAMMAR_kw_import, TA_TREE_WALKED, NULL, NULL},
+    {TA_GRAMMAR_kw_meta, TA_TREE_OPAQUE, NULL, NULL}, /* import.meta: read by its meta_property (ta_tree_import_meta). */
 };
 const ta_tree_cases ta_tree_module_cases = {ta_tree_module_rows, sizeof ta_tree_module_rows / sizeof ta_tree_module_rows[0]};
+
+uint32_t ta_tree_import_meta(ta_tree_lowering *lowering, uint32_t site)
+{
+    ta_ir *ir = &lowering->ir;
+    const ta_module_binding *binding = ta_own_binding(lowering->program, lowering->place->source_index, ta_import_meta_name);
+    if (binding == NULL) return 0;
+    uint32_t undefined = ta_ir_i64_const(ir, (ta_ir_i64_const_fields){.i64 = ta_tag_prefix(TA_VOID), .type = TA_DYNAMIC});
+    uint32_t made = ta_tree_native(lowering, &(ta_tree_native_call){TA_NATIVE_STATIC_OBJECT_CREATE, 1, site, (uint32_t[]){
+        ta_ir_i64_const(ir, (ta_ir_i64_const_fields){.i64 = ta_tag_prefix(TA_NULL), .type = TA_DYNAMIC})}});
+    if (made == 0) return 0;
+    uint32_t kept = ta_ir_global_set(ir, (ta_ir_global_set_fields){.global = binding->index, .variable = TA_DYNAMIC, .site = site,
+        .value = made});
+    uint32_t unmade = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_I64_EQ, .type = TA_BOOLEAN,
+        .left = ta_ir_global_get(ir, (ta_ir_global_get_fields){.global = binding->index, .type = TA_DYNAMIC}), .right = undefined});
+    uint32_t first = ta_ir_if(ir, (ta_ir_if_fields){.type = TA_VOID, .site = site, .condition = unmade,
+        .consequent = ta_ir_then(ir, (ta_ir_then_fields){.body = {&kept, 1}})});
+    return ir->failed ? 0 : ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_DYNAMIC, .site = site, .body = {(uint32_t[]){first,
+        ta_ir_global_get(ir, (ta_ir_global_get_fields){.global = binding->index, .type = TA_DYNAMIC})}, 2}});
+}
