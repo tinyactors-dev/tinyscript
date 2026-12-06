@@ -118,5 +118,62 @@ export function main() {
   // Values and entries read each enumerable key through the get trap.
   const priced = new Proxy({ total: 4, currency: "EUR" }, { get: (t, key) => key === "total" ? t[key] * 100 : t[key] });
   if (Object.values(priced).join() !== "400,EUR" || Object.entries(priced).map((pair) => pair.join("=")).join() !== "total=400,currency=EUR") return 20;
+  // Proxy.revocable: a session handle a host revokes when the session ends; every operation after
+  // revoke throws, and revoke is idempotent, nameless (its own name is "") and of length 0.
+  const { proxy: session, revoke } = Proxy.revocable({ user: "ana" }, {});
+  const pairKeys = Object.keys(Proxy.revocable({}, {}));
+  const named = Object.getOwnPropertyDescriptor(revoke, "name");
+  if (session.user !== "ana" || revoke.name !== "" || !named || named.value !== "" || revoke.length !== 0 || pairKeys.join() !== "proxy,revoke" ||
+      "prototype" in revoke || revoke() !== undefined || revoke() !== undefined || typeof session !== "object" || Proxy.revocable.length !== 2) return 21;
+  thrown = "";
+  try { session.user; } catch (error) { thrown += error.name; }
+  try { session.user = "bo"; } catch (error) { thrown += error.name; }
+  try { "user" in session; } catch (error) { thrown += error.name; }
+  try { delete session.user; } catch (error) { thrown += error.name; }
+  try { Array.isArray(session); } catch (error) { thrown += error.name; }
+  try { Proxy.revocable(1, {}); } catch (error) { thrown += error.name; }
+  try { new revoke(); } catch (error) { thrown += error.name; }
+  const callable = Proxy.revocable(function (a) { return a * 2; }, {});
+  if (callable.proxy(4) !== 8) return 22;
+  callable.revoke();
+  try { callable.proxy(4); } catch (error) { thrown += error.name; }
+  try { new callable.proxy(); } catch (error) { thrown += error.name; }
+  if (thrown !== "TypeError".repeat(9) || typeof callable.proxy !== "function") return 23;
+  // Invariants of traps over a frozen target (chord proxies its immutable states), and Reflect.get
+  // through a proxy, which runs its get trap.
+  const frozen = Object.freeze({ id: 1 });
+  const checks = [];
+  const attempt = (f) => { try { f(); checks.push("ok"); } catch (error) { checks.push(error.name); } };
+  attempt(() => new Proxy(frozen, { get: (t, k) => t[k] }).id);
+  attempt(() => new Proxy(frozen, { get: () => 2 }).id);
+  attempt(() => "id" in new Proxy(frozen, { has: () => false }));
+  attempt(() => { new Proxy(frozen, { set: () => true }).id = 1; });
+  attempt(() => { new Proxy(frozen, { set: () => true }).id = 5; });
+  attempt(() => { delete new Proxy(frozen, { deleteProperty: () => true }).id; });
+  attempt(() => "x" in new Proxy(Object.preventExtensions({ x: 1 }), { has: () => false }));
+  const marker = Symbol("node");
+  const noted = new Proxy({ [marker]: 7 }, { get: (t, k, r) => k === "x" ? 2 : Reflect.get(t, k, r) });
+  if (checks.join() !== "ok,TypeError,TypeError,ok,TypeError,TypeError,TypeError" || Reflect.get(noted, marker) !== 7 ||
+      Reflect.get(noted, "x") !== 2) return 24;
+  // getPrototypeOf runs its trap, checked against a target that is not extensible; Object.prototype.toString
+  // reads @@toStringTag through the get trap (chord's tracker proxies are compared this way).
+  class Payment { }
+  const shown = [];
+  const show = (f) => { try { shown.push(String(f())); } catch (error) { shown.push(error.name); } };
+  const watched = new Proxy({}, { getPrototypeOf: () => Payment.prototype, get: (t, k) => k === Symbol.toStringTag ? "Tracked" : t[k] });
+  show(() => Object.getPrototypeOf(watched) === Payment.prototype);
+  show(() => Reflect.getPrototypeOf(new Proxy(new Payment(), {})) === Payment.prototype);
+  show(() => Object.getPrototypeOf(new Proxy({}, { getPrototypeOf: () => 1 })));
+  show(() => Object.getPrototypeOf(new Proxy(Object.preventExtensions({}), { getPrototypeOf: () => Payment.prototype })));
+  show(() => Object.prototype.toString.call(watched));
+  show(() => Object.prototype.toString.call(new Proxy([], {})));
+  show(() => Object.prototype.toString.call(new Proxy(new Date(0), {})));
+  show(() => Object.prototype.toString.call(new Proxy({ [Symbol.toStringTag]: "Order" }, {})));
+  if (shown.join() !== "true,true,TypeError,TypeError,[object Tracked],[object Array],[object Object],[object Order]") return 25;
+  // Tests of a value's kind answer false for a proxy and run no trap (chord's state checks JSON.isRawJSON).
+  const counted = [];
+  const quiet = new Proxy({ rawJSON: "1" }, { get: (t, k) => { counted.push(k); return t[k]; } });
+  if ([JSON.isRawJSON(quiet), ArrayBuffer.isView(new Proxy(new Uint8Array(2), {})), Number.isNaN(quiet), Number.isInteger(quiet)].join() !==
+      "false,false,false,false" || counted.length !== 0) return 26;
   return 0;
 }

@@ -20,6 +20,7 @@ typedef enum {
     TA_LIBRARY_HOST_EXCHANGE_ASYNC, /* exchangeAsync(method, args, [resolve, reject]): requestAsync's frame. */
     TA_LIBRARY_HOST_NOTIFY, /* notifyHost(method, args): notify's frame. */
     TA_LIBRARY_COMPILE_SOURCE, /* compileSource(parameters, body): tinyscript:compiler's compile. */
+    TA_LIBRARY_EVALUATE_SOURCE, /* evaluateSource(source): tinyscript:compiler's evaluateScript. */
     TA_LIBRARY_JSON_PARSE, /* JSON.parse(text, ...): the native's parse, never the live member (d-patched-builtins). */
     TA_LIBRARY_JSON_STRINGIFY, /* JSON.stringify(value, ...): the native's, never the live member. */
     TA_LIBRARY_LOWERED, /* A lowered member the wider visitor links by its name. */
@@ -45,6 +46,7 @@ static const struct {
     {"exchangeAsync", TA_LIBRARY_HOST_EXCHANGE_ASYNC, 3},
     {"notifyHost", TA_LIBRARY_HOST_NOTIFY, 2},
     {"compileSource", TA_LIBRARY_COMPILE_SOURCE, 2},
+    {"evaluateSource", TA_LIBRARY_EVALUATE_SOURCE, 1},
     {"JSON.parse", TA_LIBRARY_JSON_PARSE, UINT8_MAX}, /* Found by ta_library_json, never by a name. */
     {"JSON.stringify", TA_LIBRARY_JSON_STRINGIFY, UINT8_MAX},
 };
@@ -96,7 +98,8 @@ static bool ta_library_find(const ta_tree_lowering *lowering, ta_bytes name, uin
             return true;
         }
         if (host ? text != ta_host_source :
-            kind == TA_LIBRARY_COMPILE_SOURCE ? text != ta_compiler_source : wrapper) return false;
+            kind == TA_LIBRARY_COMPILE_SOURCE || kind == TA_LIBRARY_EVALUATE_SOURCE ? text != ta_compiler_source : wrapper)
+            return false;
         /* A numeric visitor's own names: only in the visitor that specializes a reducer. */
         if ((kind == TA_LIBRARY_NUMERIC_REDUCER || kind == TA_LIBRARY_NUMBER_SPAN) && lowering->body->reducer == 0) return false;
         *found = row;
@@ -280,8 +283,8 @@ static uint32_t ta_library_invoke(ta_tree_lowering *lowering, ta_ir_children tag
     ta_ir *ir = &lowering->ir;
     uint32_t count = tagged.count;
     uint32_t arity = lowering->program->arity;
-    if (count < 2 || count - 2 > arity || arity + 3 > TA_MAX_LOCALS) return 0;
-    uint32_t arguments[TA_MAX_LOCALS + 3];
+    if (count < 2 || count - 2 > arity || arity + 3 > TA_MAX_OPERANDS) return 0;
+    uint32_t arguments[TA_MAX_OPERANDS + 3];
     for (uint32_t index = 0; index < count; ++index) arguments[index] = tagged.nodes[index];
     for (uint32_t index = count - 2; index < arity; ++index) arguments[2 + index] = ta_library_undefined(ir);
     arguments[2 + arity] = ta_ir_i32_const(ir, (ta_ir_i32_const_fields){.i32 = (int32_t)(count - 2), .type = TA_BOOLEAN});
@@ -308,8 +311,8 @@ bool ta_tree_library_call(ta_tree_lowering *lowering, const ta_tree_frame *frame
     ta_ir *ir = &lowering->ir;
     ta_ir_children values = ta_tree_values(lowering, frame);
     uint32_t site = ta_tree_site(lowering, &frame->node);
-    uint32_t tagged[TA_MAX_LOCALS + 3];
-    if (values.count > TA_MAX_LOCALS) return false;
+    uint32_t tagged[TA_MAX_OPERANDS + 3];
+    if (values.count > TA_MAX_OPERANDS) return false;
     if (row >= TA_LIBRARY_CALLS) { /* The wider visitor's lowered member: (list, callback, option), tagged. */
         if (values.count != 3 || !ta_library_tagged(ir, &(ta_library_values){values, site}, tagged)) return false;
         return ta_tree_push(lowering, ta_ir_call_definition(ir, (ta_ir_call_definition_fields){
@@ -344,6 +347,12 @@ bool ta_tree_library_call(ta_tree_lowering *lowering, const ta_tree_frame *frame
             .type = TA_BOOLEAN, .site = site, .arguments = arguments});
         break;
     case TA_LIBRARY_INVOKE: call = ta_library_invoke(lowering, (ta_ir_children){tagged, values.count}, site); break;
+    case TA_LIBRARY_EVALUATE_SOURCE: { /* The evaluate_script native's call, with undefined as its receiver. */
+        uint32_t invoked[3] = {ta_library_undefined(ir), ta_ir_i64_const(ir, (ta_ir_i64_const_fields){
+            .i64 = ta_tag_prefix(TA_NATIVE) | TA_NATIVE_EVALUATE_SCRIPT, .type = TA_DYNAMIC}), tagged[0]};
+        call = ta_library_invoke(lowering, (ta_ir_children){invoked, 3}, site);
+        break;
+    }
     case TA_LIBRARY_DEFAULT_SPECIES:
         call = ta_library_intrinsic(ir, &(ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_ARRAY_DEFAULT_SPECIES,
             .type = TA_BOOLEAN, .site = site, .arguments = arguments});

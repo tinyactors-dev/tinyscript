@@ -159,10 +159,10 @@ bool ta_array_like_length(ta_tinyscript_executor *state, ta_binary64 receiver, u
     } else if (kind == TA_NATIVE) {
         uint32_t id = (uint32_t)receiver.bits;
         if (!id || id >= TA_NATIVE_COUNT) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
-        *length = ta_native_methods[id].arity;
+        *length = ta_native_method_at(id)->arity;
     } else {
         const ta_record *record = kind == TA_RECORD ? ta_record_at(state, ta_unpack_scalar(receiver)) : ta_object_prototype(state);
-        if (record && record->indices == TA_INDICES_BYTES) { /* A typed array: its length, as TypedArrayLength reads it. */
+        if (record && ta_typed_indices(record)) { /* A typed array: its length, as TypedArrayLength reads it. */
             const ta_byte_box *box = (const ta_byte_box *)record;
             *length = box->bytes.length / ta_element_size(box->type);
             return true;
@@ -197,7 +197,9 @@ bool ta_array_like_index(ta_tinyscript_executor *state, ta_index_read read, uint
         const ta_record *record = kind == TA_RECORD ? ta_record_at(state, ref) : ta_object_prototype(state);
         ta_key key = ta_index_key((double)index);
         *out = ta_tag_prefix(TA_VOID);
-        ta_record_lookup(state, (ta_record_key){record, &key}, out);
+        if (record && ta_typed_indices(record)) { /* A typed array's element, never its chain's (10.4.5.4). */
+            if (!ta_typed_get(state, (ta_typed_element){record, &key}, out)) return false;
+        } else ta_record_lookup(state, (ta_record_key){record, &key}, out);
     }
     if (!read.getter && ta_tag_kind(*out) == TA_ACCESSOR) return ta_unsupported(state, "a built-in reading an index getter");
     return true;
@@ -288,7 +290,7 @@ static bool ta_shadowed_index(ta_tinyscript_executor *state, ta_chain_walk walk,
     while (receiver.bits != owner.bits) {
         uint8_t kind = ta_tag_kind(receiver.bits);
         if (kind == TA_ARRAY && ta_set_has(&ta_array_at(state, ta_unpack_scalar(receiver))->elements, key)) return true;
-        if (kind == TA_RECORD && ta_record_own(ta_record_at(state, ta_unpack_scalar(receiver)), key, &(uint64_t){0})) return true;
+        if (kind == TA_RECORD && ta_own_key(ta_record_at(state, ta_unpack_scalar(receiver)), key)) return true;
         receiver = ta_data_parent(state, receiver);
     }
     return false;
@@ -331,7 +333,8 @@ static bool ta_array_search(ta_tinyscript_executor *state, const ta_array_call *
         uint64_t low = ordered ? first : 0, high = ordered ? (end < data.slots ? end : data.slots) : (uint64_t)data.named + data.slots;
         for (uint64_t i = low; i < high; ++i) {
             uint64_t cursor = reverse && ordered ? high - 1 - (i - low) : i;
-            ta_map_pair item = ta_own_slot(&data, (uint32_t)(ordered ? cursor + data.named : cursor));
+            ta_map_pair item;
+            if (!ta_own_slot_value(state, (ta_own_position){&data, (uint32_t)(ordered ? cursor + data.named : cursor)}, &item)) return false;
             double key = item.key.value;
             if (item.key.type != TA_NUMBER || !(key >= (double)first && key < (double)end) || (double)(uint64_t)key != key) continue;
             if (ta_shadowed_index(state, (ta_chain_walk){.receiver = receiver, .owner = owner}, &item.key)) continue;
@@ -450,6 +453,11 @@ bool ta_list_read(ta_tinyscript_executor *state, ta_list_item *item)
         }
     } else if (kind != TA_RECORD) return true;
     ta_key key = ta_index_key(item->index);
+    const ta_record *record = kind == TA_RECORD ? ta_record_at(state, ta_unpack_scalar(receiver)) : NULL;
+    if (record && ta_typed_indices(record)) { /* A typed array's element, never its chain's (10.4.5.4). */
+        item->present = ta_typed_valid_index(record, &key);
+        return ta_typed_get(state, (ta_typed_element){record, &key}, &item->value.bits);
+    }
     uint64_t raw;
     if (!ta_chain_lookup(state, (ta_key_query){receiver, &key}, &raw)) return true;
     if (ta_tag_kind(raw) == TA_ACCESSOR || ta_tag_kind(raw) == 0) return ta_runtime_error(state, TA_TINYSCRIPT_UNSUPPORTED);
@@ -1161,7 +1169,7 @@ static bool ta_concat_next(ta_tinyscript_executor *state, ta_binary64 item, ta_c
             source.slots = array->elements.size;
         } else if (kind == TA_RECORD) {
             const ta_record *record = ta_record_at(state, ta_unpack_scalar(owner));
-            if (!record || record->indices == TA_INDICES_STRING || record->indices == TA_INDICES_BYTES) return false;
+            if (!record || record->indices != TA_INDICES_NONE) return false;
             ta_record_own_source(record, &source);
         } else return false;
         if (source.table && source.table->dense) {
@@ -1294,7 +1302,7 @@ bool ta_native_iterator(ta_tinyscript_executor *state, ta_binary64 iterable, ta_
         return true;
     } else if (id == TA_NATIVE_PROTO_STRING_ITERATOR || id == TA_NATIVE_PROTO_MAP_ENTRIES || id == TA_NATIVE_PROTO_SET_ENTRIES ||
                id == TA_NATIVE_PROTO_MAP_KEYS || id == TA_NATIVE_PROTO_MAP_VALUES || id == TA_NATIVE_PROTO_SET_VALUES) {
-        uint16_t owner = ta_native_methods[id].owner;
+        uint16_t owner = ta_native_method_at(id)->owner;
         if (owner == TA_STRING) {
             if (!ta_value_string(state, iterable)) return false;
             iterable = ta_pack_value(TA_STRING, ta_pop(state));
@@ -1314,11 +1322,12 @@ bool ta_native_iterator_step(ta_tinyscript_executor *state, ta_binary64 iterator
     const ta_object *object = ta_iterator_object(state, ta_unpack_scalar(iterator));
     if (!object) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
     ta_iterator *it = object->value.iterator;
-    if (!ta_iterator_advance(state, it)) return false;
+    /* An index getter is a guest call: only a guest frame's step makes it (d-native-reentry). */
+    if (!ta_iterator_advance(state, it))
+        return ta_iterator_getter(it) && ta_unsupported(state, "a built-in stepping over an index getter");
     step->more = !it->done;
     step->value.bits = it->done ? ta_tag_prefix(0) : it->current;
-    /* An index getter is a guest call: only a guest frame's step makes it (d-native-reentry). */
-    return !step->more || ta_tag_kind(step->value.bits) != TA_ACCESSOR || ta_unsupported(state, "a built-in stepping over an index getter");
+    return true;
 }
 
 /* Array.from (23.1.2.1) with %Array% as the constructor and no mapping function: either would
@@ -1416,7 +1425,7 @@ bool ta_visitor_route(ta_tinyscript_executor *state, ta_visitor_call *call)
         }
         default: break;
     }
-    if (ta_native_methods[call->id].owner == TA_STRING) {
+    if (ta_native_method_at(call->id)->owner == TA_STRING) {
         /* A String method converts its receiver and arguments in guest code only when one of
          * them is an object or a Symbol (ToPrimitive can call a guest method; ToString(Symbol)
          * throws); primitives stay with the native kernel. */
@@ -1451,7 +1460,7 @@ bool ta_visitor_route(ta_tinyscript_executor *state, ta_visitor_call *call)
              * a subclass instance's through the collection it boxes. forEach passes its callback the
              * instance itself, so it takes the pair [collection, instance]. */
             call->list = ta_collection_value(state, receiver);
-            if (ta_tag_kind(call->list.bits) != ta_native_methods[call->id].owner)
+            if (ta_tag_kind(call->list.bits) != ta_native_method_at(call->id)->owner)
                 return ta_language_error(state, TA_ERROR_TYPEERROR, "Incompatible collection method receiver");
             if (call->list.bits == receiver.bits ||
                 (call->id != TA_NATIVE_PROTO_MAP_FOREACH && call->id != TA_NATIVE_PROTO_SET_FOREACH))
@@ -1465,19 +1474,11 @@ bool ta_visitor_route(ta_tinyscript_executor *state, ta_visitor_call *call)
             call->callback = undefined;
             call->option = undefined;
             return true;
-        case TA_NATIVE_STATIC_OBJECT_KEYS: case TA_NATIVE_STATIC_REFLECT_OWNKEYS: /* Guest code only for a Proxy's traps. */
-        case TA_NATIVE_STATIC_OBJECT_VALUES: case TA_NATIVE_STATIC_OBJECT_ENTRIES:
-        case TA_NATIVE_STATIC_OBJECT_GETOWNPROPERTYNAMES: case TA_NATIVE_STATIC_OBJECT_GETOWNPROPERTYSYMBOLS:
-        case TA_NATIVE_STATIC_OBJECT_GETOWNPROPERTYDESCRIPTORS:
+        case TA_NATIVE_STATIC_OBJECT_KEYS: /* Guest code only for a Proxy's traps: proxyListing, kind 0. The other
+                                           * listings share this mode (ta_proxy_listing_call, native.c). */
             call->list = first;
             call->callback = undefined;
-            call->option = undefined;
-            call->route = ta_proxy_object(state, first) != NULL;
-            return true;
-        case TA_NATIVE_STATIC_OBJECT_GETOWNPROPERTYDESCRIPTOR: case TA_NATIVE_STATIC_REFLECT_GETOWNPROPERTYDESCRIPTOR:
-            call->list = first; /* (proxy, key): the key converts in the body, as a property key. */
-            call->callback = second;
-            call->option = undefined;
+            call->option = ta_pack_value(TA_NUMBER, 0);
             call->route = ta_proxy_object(state, first) != NULL;
             return true;
         case TA_NATIVE_STATIC_OBJECT_GROUPBY: case TA_NATIVE_STATIC_MAP_GROUPBY:
@@ -1488,7 +1489,8 @@ bool ta_visitor_route(ta_tinyscript_executor *state, ta_visitor_call *call)
         case TA_NATIVE_STATIC_ARRAY_FROM:
             call->route = ta_from_makes_array(receiver) &&
                 (ta_tag_kind(second.bits) != TA_VOID || ta_tag_kind(first.bits) == TA_RECORD ||
-                 (ta_tag_kind(first.bits) == TA_ARRAY && ta_has_guest_accessors(state))); /* an element may be a getter */
+                 ((ta_tag_kind(first.bits) == TA_ARRAY || ta_tag_kind(first.bits) == TA_ITERATOR) &&
+                  ta_has_guest_accessors(state))); /* an element may be a getter */
             call->list = first;
             call->callback = second;
             call->option = third;

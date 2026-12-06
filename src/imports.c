@@ -176,7 +176,8 @@ const uint8_t ta_host_source[] =
     "exchangeAsync(method,args,[r.resolve,r.reject]);return r.promise;}"
     "export function notify(method:unknown,args:unknown):unknown{return notifyHost(method,args);}";
 const uint8_t ta_compiler_source[] =
-    "export function compile(parameters:unknown,body:unknown):unknown{return compileSource(parameters,body);}";
+    "export function compile(parameters:unknown,body:unknown):unknown{return compileSource(parameters,body);}"
+    "export function evaluateScript(source:unknown):unknown{return evaluateSource(source);}";
 
 /* The source a module specifier (a string node) names: a builtin, a source already read, or one
  * the request resolves; UINT32_MAX for none. */
@@ -1428,8 +1429,8 @@ bool ta_exports(const ta_module_reader *reader, const ta_syntax_node *statement,
     if (!has_clause && !star) return true;
     *handled = true;
     if (!ta_plain_keywords(reader, statement)) return false;
-    ta_export_entry entries[TA_MAX_LOCALS];
-    ta_syntax_node locals[TA_MAX_LOCALS];
+    ta_export_entry entries[TA_MAX_OPERANDS];
+    ta_syntax_node locals[TA_MAX_OPERANDS];
     uint32_t count = 0;
     if (has_clause) {
         ta_syntax_node item = clause;
@@ -1437,7 +1438,7 @@ bool ta_exports(const ta_module_reader *reader, const ta_syntax_node *statement,
             if (ta_node_symbol(&item) != TA_GRAMMAR_export_specifier) continue;
             ta_place place = ta_reader_place(reader, ta_node_start(&item));
             if (!ta_plain_keywords(reader, &item)) return false;
-            if (count == TA_MAX_LOCALS) return ta_error(&place, "too many names in one export");
+            if (count == TA_MAX_OPERANDS) return ta_error(&place, "too many names in one export");
             ta_syntax_node first = item, name = item, alias = item;
             bool type = ta_node_first(&first) && ta_node_symbol(&first) == TA_GRAMMAR_kw_type;
             ta_export_entry entry = {.target = UINT32_MAX, .offset = ta_node_start(&item), .type = type || type_only};

@@ -128,7 +128,16 @@ export function main() { return eval("1 + 1"); }
 if (false) eval("2");
     </file>
     <command args="run direct-eval.js"><stdout>2</stdout></command>
-  </case>
+  </case><case id="eval-completion-values"><description>Eval code's value is its completion value: an assignment or update statement gives its value, a loop the last value its body gave, and a break or continue out of a finally the finally's own value (undefined when it gave none), as Node gives them.</description><file name="completion.js">const lines = [{ price: 15 }, { price: 20 }];
+console.log(eval("var total = 0; for (const line of lines) total += line.price"));
+console.log(eval("var count = 0; for (const key in lines[0]) count++"), eval("var paid = 0; while (paid &lt; 2) paid = paid + 1"));
+console.log(eval("for (var i = 0; i &lt; 2; ++i) { if (i) { try {} finally { break; } } 'skipped'; }"));
+console.log(eval("do { 'charged'; try { 'pending' } finally { 'refunded'; break; } } while (false)"));
+console.log(eval("try { 'captured' } finally { 'logged' }"));</file><command args="run --script completion.js"><stdout>35
+0 2
+undefined
+refunded
+captured</stdout></command></case>
   <case id="escaped-names">
     <description>tests/escaped-names.js prints what it should.</description>
     <command args="run tests/escaped-names.js"><stdout>
@@ -554,6 +563,38 @@ console.log(quote(1, 3, 13), counter(), later(8)(), typeof undefined, before, Nu
 </file>
     <command args="run --script shadowed-globals.js"><stdout>1,3,13 7 8 undefined 4 replaced 4</stdout></command>
   </case>
+  <case id="replaced-number-guard">
+    <description>Number(x) in a loop sees each change of the global Number: replaced and restored.</description>
+    <file name="replaced-number.js">
+const original = Number;
+function sum(items) { let total = 0; for (const item of items) total += Number(item); return total; }
+const first = sum(["1", "2"]);
+globalThis.Number = (value) =&gt; 10;
+const second = sum(["1", "2"]);
+globalThis.Number = original;
+console.log(first, second, sum(["3", "4"]));
+</file>
+    <command args="run --script replaced-number.js"><stdout>3 20 7</stdout></command>
+  </case>
+  <case id="dynamic-relational">
+    <description>&lt; &gt; &lt;= &gt;= on values of unknown type in a loop: numbers, NaN, -0, numeric strings, an object with valueOf, null, undefined and strings, each as the generic comparison gives.</description>
+    <file name="dynamic-relational.js">
+function count(items, limit) {
+    let below = 0, above = 0, atMost = 0, atLeast = 0;
+    for (let i = 0; i &lt; items.length; i++) {
+        const value = items[i];
+        if (value &lt; limit) below++;
+        if (value &gt; limit) above++;
+        if (value &lt;= limit) atMost++;
+        if (value &gt;= limit) atLeast++;
+    }
+    return [below, above, atMost, atLeast].join();
+}
+const price = { valueOf() { return 5; } };
+console.log(count([1, 5, 9, NaN, -0, "7", "10", price, null, undefined], 5), count(["a", "b", "c"], "b"), count([1, 2, 3], NaN));
+</file>
+    <command args="run --script dynamic-relational.js"><stdout>3,3,5,5 1,1,2,2 0,0,0,0</stdout></command>
+  </case>
   <case id="captured-patterns">
     <description>A name a function's top-level pattern declares, captured by a closure: a cell the pattern writes.</description>
     <file name="captured-patterns.js">
@@ -857,16 +898,40 @@ o3 ReferenceError attempt 1,attempt 2,attempt 3 13 card via acquirer manual
   <case id="tree-for-iteration">
   <description>tests/tree-for-iteration.js runs and prints what it should.</description>
   <command args="run tests/tree-for-iteration.js"><stdout>0</stdout></command>
-  </case><case id="index-getter-iteration"><description>An array element that is a getter is called with the array as this wherever the language iterates it: for-of, an array pattern with a rest, spread; a getter that throws ends the loop with its exception. indexOf and lastIndexOf search in guest code then, as Node gives them.</description><file name="order-lines.js">const lines = [10, 20];
+  </case><case id="index-getter-iteration"><description>An array element that is a getter is called with the array as this wherever the language iterates it: for-of, an array pattern with a rest, spread, the next() of a values() or entries() iterator, and Array.from; a getter that throws ends the loop with its exception. indexOf and lastIndexOf search in guest code then, as Node gives them.</description><file name="order-lines.js">const lines = [10, 20];
 Object.defineProperty(lines, "0", { get() { return this === lines ? 15 : -1; }, configurable: true });
 const seen = [];
 for (const amount of lines) seen.push(amount);
 const [first, ...rest] = lines;
 console.log(seen.join(), first, rest.join(), [...lines].join(), lines.indexOf(15), lines.lastIndexOf(15));
+const cursor = lines.values();
+console.log(JSON.stringify([cursor.next(), cursor.next(), cursor.next()]), Array.from(lines).join());
+for (const [position, amount] of lines.entries()) console.log(position, amount);
+console.log(JSON.stringify(lines.entries().next()), JSON.stringify(Array.from(lines.entries())));
 Object.defineProperty(lines, "1", { get() { throw new Error("line 2 is missing its price"); } });
 try { for (const amount of lines) console.log(amount); } catch (error) { console.log(error.message); }</file><command args="run order-lines.js"><stdout>15,20 15 20 15,20 0 0
+[{"value":15,"done":false},{"value":20,"done":false},{"done":true}] 15,20
+0 15
+1 20
+{"value":[0,15],"done":false} [[0,15],[1,20]]
 15
-line 2 is missing its price</stdout></command></case>
+line 2 is missing its price</stdout></command></case><case id="array-callback-driver"><description>Array's callback methods over an array run as a native driver, as Node gives them: an index getter is called with the array as this, elements appended during the loop are not visited and removed ones are skipped, the find methods read holes as undefined, a sparse array's thousands of holes are skipped, and a callback's throw leaves the method.</description><file name="orders.js">const totals = [12, 30, 7];
+Object.defineProperty(totals, "0", { get() { return this === totals ? 15 : -1; } });
+console.log(totals.map(t =&gt; t * 2).join(), totals.reduce((sum, t) =&gt; sum + t), totals.reduceRight((all, t) =&gt; all + "," + t));
+const queue = [1, 2, 3];
+console.log(queue.map(id =&gt; { queue.push(id + 10); return id; }).join(), queue.length);
+const pending = [1, 2, 3, 4];
+console.log(pending.filter(id =&gt; { pending.pop(); return true; }).join());
+const slots = [, "paid", , "refunded"];
+console.log(slots.findIndex(s =&gt; s === undefined), slots.findLastIndex(s =&gt; s === undefined), slots.some(s =&gt; s === undefined));
+const ledger = []; ledger[5000] = 1; ledger[2] = 2;
+const visited = []; ledger.forEach((v, i) =&gt; visited.push(i)); console.log(visited.join(), ledger.every(v =&gt; v &gt; 0));
+try { [1, 2].forEach(id =&gt; { if (id === 2) throw new Error("order " + id + " failed"); }); } catch (error) { console.log(error.message); }</file><command args="run orders.js"><stdout>30,60,14 52 7,30,15
+1,2,3 6
+1,2
+0 2 false
+2,5000 true
+order 2 failed</stdout></command></case>
   <case id="tree-redeclare">
   <description>tests/tree-redeclare.js runs and prints what it should.</description>
   <command args="run tests/tree-redeclare.js"><stdout>0</stdout></command>
@@ -1205,6 +1270,43 @@ export function main() {
 class RushOrder extends Order {}
 export function main() { const xs = []; for (let i = 1; i &lt;= 30; i++) xs.push(i); const o = new RushOrder(...xs); console.log(o.id, o.lines.length, o.lines[28]); return 0; }</file>
   <command args="run wide.js"><stdout>1 29 30
+0</stdout></command>
+  </case>
+  <case id="wide-spread-run-time">
+  <description>A function compiled at run time (new Function, indirect eval) that reads its arguments or a rest parameter gets every argument of a call wider than the frame, by spread, apply, Reflect.apply and bind.</description>
+  <file name="wide.js">export function main() {
+  const xs = []; for (let i = 1; i &lt;= 30; i++) xs.push(i);
+  const count = new Function("...items", "return items.length + ':' + items[items.length - 1];");
+  const total = new Function("let s = 0; for (let i = 0; i &lt; arguments.length; i++) s += arguments[i]; return arguments.length + '/' + s;");
+  const made = (0, eval)("(function (order, ...lines) { return order + ':' + lines.length; })");
+  console.log(count(...xs), count.apply(null, xs), Reflect.apply(count, null, xs), count.bind(null, 0)(...xs));
+  console.log(total(...xs), made(...xs), made.apply(null, xs));
+  return 0;
+}</file>
+  <command args="run wide.js"><stdout>30:30 30:30 30:30 31:30
+30/465 1:29 1:29
+0</stdout></command>
+  </case>
+  <case id="wide-literal-call">
+  <description>A call with more arguments than the frame holds, written out (17, 35, 300), passes them as a list: a rest function and a function that names arguments get every one, a plain function its formals, a built-in all of them; through a method, new, super and an optional call too.</description>
+  <file name="wide.js">function count(...items) { return items.length + ":" + items[items.length - 1]; }
+function total() { let s = 0; for (let i = 0; i &lt; arguments.length; i++) s += arguments[i]; return s; }
+function pair(a, b) { return a + b; }
+class Order { constructor(id, ...lines) { this.id = id; this.lines = lines.length; } }
+class RushOrder extends Order { constructor() { super(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35); } }
+const ledger = { add(...amounts) { return amounts.length; } };
+const maybe = count;
+export function main() {
+  console.log(count(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17), total(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17), pair(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17), Math.max(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17));
+  console.log(count(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35), total(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35), pair(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35), Math.max(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35));
+  console.log(new Order(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35).lines, new RushOrder().lines, ledger.add(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35), maybe?.(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35));
+  console.log(count(<repeat count="300" from="1"><i/>, </repeat>301));
+  return 0;
+}</file>
+  <command args="run wide.js"><stdout>17:17 153 3 17
+35:35 630 3 35
+34 34 35 35:35
+301:301
 0</stdout></command>
   </case>
   <case id="wide-spread-native">

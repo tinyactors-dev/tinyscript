@@ -111,11 +111,27 @@ typedef struct ta_record {
     };
     uint32_t identity;
     uint8_t field_count;
-    uint8_t indices; /* TA_INDICES_*: the exotic integer indices of a String or a Uint8Array object. */
+    uint8_t indices; /* TA_INDICES_*: the exotic integer indices of a String or a typed array object. */
     bool nonextensible, has_own_accessors;
 } ta_record;
 
-enum { TA_INDICES_NONE, TA_INDICES_STRING, TA_INDICES_BYTES };
+/* BYTES: a typed array of Numbers; BIGINT: one of BigInts (BigInt64Array, BigUint64Array), whose
+ * element read makes a BigInt, so only a reader that may allocate claims it (ta_exotic_index does not). */
+enum { TA_INDICES_NONE, TA_INDICES_STRING, TA_INDICES_BYTES, TA_INDICES_BIGINT };
+
+/* Whether a record is a typed array, of either content type. */
+static inline bool ta_typed_indices(const ta_record *r)
+{
+    return r->indices >= TA_INDICES_BYTES;
+}
+
+/* Whether a key is a CanonicalNumericIndexString's (7.1.21): a Number key, which ToPropertyKey made of
+ * a canonical numeric string, or the string "-0". A typed array answers such a key itself. */
+static inline bool ta_numeric_key(const ta_key *key)
+{
+    return key->type == TA_NUMBER || (key->type == TA_STRING && !key->tail.length &&
+        key->bits == ((uint64_t)4 << 32 | (uint64_t)'0' << 16 | '-'));
+}
 
 /* Slots beyond the inline prefix share one geometrically grown allocation.
  * The layout determines the capacity so an instance needs no length header. */
@@ -178,10 +194,11 @@ enum { TA_GENERATOR_SUSPENDED_START, TA_GENERATOR_SUSPENDED_YIELD, TA_GENERATOR_
  * ta_data_view_box, which holds its ArrayBuffer. A TA_BRAND_DOMEXCEPTION
  * record is a ta_exception_box. A TA_BRAND_TEXTENCODER record is a plain ta_record, a
  * TA_BRAND_TEXTDECODER record a ta_decoder_box; neither holds a reference. A TA_BRAND_FINALIZATION
- * record is a boxed record whose primitive is the WeakMap of its unregister tokens. */
+ * record is a boxed record whose primitive is the WeakMap of its unregister tokens. A TA_BRAND_URL
+ * record is a ta_url_box, a TA_BRAND_URLSEARCHPARAMS record a ta_params_box; each holds two values. */
 enum { TA_BRAND_NONE, TA_BRAND_ARGUMENTS, TA_BRAND_GENERATOR, TA_BRAND_REGEXP, TA_BRAND_PROMISE, TA_BRAND_DATE,
        TA_BRAND_COLLECTION, TA_BRAND_UINT8ARRAY, TA_BRAND_DOMEXCEPTION, TA_BRAND_TEXTENCODER, TA_BRAND_TEXTDECODER,
-       TA_BRAND_ARRAYBUFFER, TA_BRAND_DATAVIEW, TA_BRAND_FINALIZATION };
+       TA_BRAND_ARRAYBUFFER, TA_BRAND_DATAVIEW, TA_BRAND_FINALIZATION, TA_BRAND_URL, TA_BRAND_URLSEARCHPARAMS };
 
 /* A promise: an ordinary record and its internal slots (ECMA-262 27.2.6): its state (0 pending,
  * 1 fulfilled, 2 rejected), its result, whether a handler was ever attached, and the handle of a
@@ -205,16 +222,18 @@ typedef struct {
 
 /* A typed array's element type (ECMA-262 23.2, Table 71), kept in its ta_byte_box; Uint8 is 0, so a
  * box made before the others existed reads as a Uint8Array. Elements are stored little-endian.
- * BigInt64 and BigUint64 are not built: an element read gives a Number and cannot allocate. */
+ * BigInt64 and BigUint64 hold BigInts (content type BigInt): their arrays' indices are
+ * TA_INDICES_BIGINT, and a read makes a BigInt (ta_push_bigint_bits). */
 enum {
     TA_ELEMENT_UINT8, TA_ELEMENT_INT8, TA_ELEMENT_UINT8CLAMPED, TA_ELEMENT_INT16, TA_ELEMENT_UINT16,
-    TA_ELEMENT_INT32, TA_ELEMENT_UINT32, TA_ELEMENT_FLOAT32, TA_ELEMENT_FLOAT64, TA_ELEMENT_FLOAT16, TA_ELEMENT_COUNT
+    TA_ELEMENT_INT32, TA_ELEMENT_UINT32, TA_ELEMENT_FLOAT32, TA_ELEMENT_FLOAT64, TA_ELEMENT_FLOAT16,
+    TA_ELEMENT_BIGINT64, TA_ELEMENT_BIGUINT64, TA_ELEMENT_COUNT
 };
 
 /* The bytes of one element of the type. */
 static inline size_t ta_element_size(uint8_t type)
 {
-    static const uint8_t sizes[TA_ELEMENT_COUNT] = {1, 1, 1, 2, 2, 4, 4, 4, 8, 2};
+    static const uint8_t sizes[TA_ELEMENT_COUNT] = {1, 1, 1, 2, 2, 4, 4, 4, 8, 2, 8, 8};
     return sizes[type];
 }
 
@@ -287,6 +306,20 @@ typedef struct {
     ta_record ordinary;
     ta_binary64 name, message;
 } ta_exception_box;
+
+/* A URL (builtin-url.c): a record, its serialization, and its URLSearchParams once read
+ * (undefined before). */
+typedef struct {
+    ta_record ordinary;
+    ta_binary64 href, params;
+} ta_url_box;
+
+/* A URLSearchParams (builtin-url.c): a record, the URL it belongs to (undefined for none), and
+ * else its own list, as one string. */
+typedef struct {
+    ta_record ordinary;
+    ta_binary64 url, list;
+} ta_params_box;
 
 /* A decoder's state between the calls of a stream (Encoding 9.1.1, 14.2.1): UTF-8's code point so far,
  * the bytes it needs and has seen and the next byte's bounds; UTF-16's lead surrogate in code_point
@@ -375,6 +408,8 @@ static inline size_t ta_record_size(const ta_object *object)
     if (object->value.ordinary.brand == TA_BRAND_TEXTDECODER) return sizeof(ta_decoder_box);
     if (object->value.ordinary.brand == TA_BRAND_ARRAYBUFFER) return sizeof(ta_buffer_box);
     if (object->value.ordinary.brand == TA_BRAND_DATAVIEW) return sizeof(ta_data_view_box);
+    if (object->value.ordinary.brand == TA_BRAND_URL) return sizeof(ta_url_box);
+    if (object->value.ordinary.brand == TA_BRAND_URLSEARCHPARAMS) return sizeof(ta_params_box);
     return object->value.ordinary.brand == TA_BRAND_PROMISE ? sizeof(ta_promise_record) : sizeof(ta_record);
 }
 
@@ -489,7 +524,20 @@ typedef struct {
  * when falsy, else a raw true (strict code); a construct's to a TypeError when not an object. */
 enum { TA_TRAP_NONE, TA_TRAP_GET, TA_TRAP_HAS, TA_TRAP_SET, TA_TRAP_DELETE, TA_TRAP_CONSTRUCT };
 /* A frame's return_mode for a setter: the value of TA_TRAP_GET, whose trap needs no conversion. */
-enum { TA_RETURN_PLAIN = TA_TRAP_NONE, TA_RETURN_SAVED = TA_TRAP_GET, TA_RETURN_HANDLE = TA_TRAP_CONSTRUCT + 1 };
+/* An index getter's frame that an array iterator started: TA_RETURN_ITERATION's return (next())
+ * makes the iteration result { value, done: false }; TA_RETURN_ENTRY's (an entries step) the pair
+ * [index, value], with the index saved below the frame, and TA_RETURN_ENTRY_ITERATION's (an entries
+ * next()) the iteration result of that pair. */
+/* TA_RETURN_PROTOTYPE: a getPrototypeOf trap's frame, whose result is checked (10.5.1); TA_RETURN_TAG:
+ * a get trap's frame reading @@toStringTag for Object.prototype.toString, whose result becomes the text;
+ * TA_RETURN_SPREAD: an object spread's copy from a proxy, whose target stays below the frame as its result. */
+enum { TA_RETURN_PLAIN = TA_TRAP_NONE, TA_RETURN_SAVED = TA_TRAP_GET, TA_RETURN_HANDLE = TA_TRAP_CONSTRUCT + 1,
+       TA_RETURN_ITERATION, TA_RETURN_ENTRY, TA_RETURN_ENTRY_ITERATION, TA_RETURN_PROTOTYPE, TA_RETURN_TAG,
+       TA_RETURN_SPREAD };
+/* A get, has, set or deleteProperty trap over a target property that is not configurable, or a target
+ * that is not extensible: its result is checked against the target (ECMA-262 10.5.7 to 10.5.10), which
+ * the trap's entry saves below its frame. A flag of the trap and of its frame's return_mode. */
+enum { TA_TRAP_CHECKED = 0x10 };
 
 /* OwnPropertyKeys visits integer indices numerically, the remaining strings
  * in creation order, then symbols in creation order. The order buffer is the
@@ -500,6 +548,7 @@ typedef struct {
     ta_string_view string;
     uint32_t slots, named, indices;
     bool byte_indices; /* The indices read string.units as elements of element_type, a typed array's. */
+    bool bigint_indices; /* Its elements are BigInts, which ta_own_slot_value makes. */
     uint8_t element_type;
     ta_map_pair fixed[TA_INLINE_FIELDS];
 } ta_own_source;
@@ -684,11 +733,18 @@ bool ta_property_access(ta_tinyscript_executor *state, uint32_t intrinsic);
 /* own-property.c */
 bool ta_own_source_for(ta_tinyscript_executor *state, ta_binary64 receiver, ta_own_source *source);
 void ta_record_own_source(const ta_record *record, ta_own_source *source);
+/* An own slot's key and value; a BigInt typed array's element reads as undefined here, since its
+ * BigInt allocates: a caller that uses values reads them with ta_own_slot_value. */
 ta_map_pair ta_own_slot(const ta_own_source *s, uint32_t slot);
+/* An own slot's key and value, a BigInt typed array's element made; false when that fails. */
+typedef struct { const ta_own_source *source; uint32_t slot; } ta_own_position;
+bool ta_own_slot_value(ta_tinyscript_executor *state, ta_own_position position, ta_map_pair *pair);
 unsigned ta_own_group(const ta_key *key, uint32_t op);
 /* An object's own properties and the operation that lists them (TA_INTRINSIC_OBJECT_KEYS, ...). */
 typedef struct { const ta_own_source *source; uint32_t op; } ta_own_listing;
 bool ta_order_properties(ta_tinyscript_executor *state, ta_own_listing listing, ta_property_order *order);
+/* The slot of the i-th property in the order, and its key and value as ta_own_slot reads them. */
+uint32_t ta_ordered_slot(const ta_own_source *source, const ta_property_order *order, uint32_t i);
 ta_map_pair ta_ordered_own_slot(const ta_own_source *source, const ta_property_order *order, uint32_t i);
 bool ta_enumerate(ta_tinyscript_executor *state, uint32_t op);
 /* Object.defineProperties' target and its descriptors object. */
@@ -713,6 +769,9 @@ bool ta_value_convert(ta_tinyscript_executor *state, uint32_t intrinsic);
 bool ta_same_value(ta_tinyscript_executor *state, ta_binary64 left, ta_binary64 right);
 bool ta_binary_primitive(ta_tinyscript_executor *state, ta_binary64 *value, ta_primitive_hint hint);
 bool ta_to_numeric(ta_tinyscript_executor *state, ta_binary64 *value);
+/* ToBigInt (7.1.13): the BigInt of a value, pushed; a TypeError for a Number, which the BigInt
+ * constructor converts (TA_INTRINSIC_VALUE_TO_BIGINT accepts one). */
+bool ta_to_bigint(ta_tinyscript_executor *state, ta_binary64 value);
 
 /* Built-ins: each module's block is its own. */
 
@@ -726,6 +785,8 @@ bool ta_guest_function_value(const ta_tinyscript_executor *state, double ref);
 bool ta_linked_function(const ta_tinyscript_executor *state, ta_binary64 value, ta_guest_function *info);
 bool ta_closure_operation(ta_tinyscript_executor *state, uint32_t intrinsic);
 bool ta_make_bound(ta_tinyscript_executor *state, ta_binary64 target, ta_native_arguments args);
+/* A promise's resolving functions over the pair record [promise, alreadyResolved]: pushes resolve, then reject. */
+bool ta_make_resolving_functions(ta_tinyscript_executor *state, ta_binary64 pair);
 const ta_record *ta_cached_function_record(const ta_tinyscript_executor *state, ta_binary64 function);
 bool ta_install_home(ta_tinyscript_executor *state, ta_binary64 method, ta_binary64 home);
 bool ta_function_properties(ta_tinyscript_executor *state, ta_binary64 *receiver);
@@ -853,6 +914,17 @@ bool ta_iterator_make(ta_tinyscript_executor *state);
 bool ta_iterator_pair(ta_tinyscript_executor *state, uint64_t key, uint64_t value);
 unsigned ta_iterator_next_id(const ta_iterator *it);
 bool ta_iterator_advance(ta_tinyscript_executor *state, ta_iterator *it);
+/* Whether a step that answered false stopped before an index getter, not on an error. */
+bool ta_iterator_getter(const ta_iterator *it);
+/* An index getter an array iterator's step takes: its accessor and index, and whether the step is
+ * a next(), which answers an iteration result. */
+typedef struct { uint64_t accessor; double index; bool result; } ta_index_getter;
+/* The next() of an array iterator whose next element is an index getter: takes the step and fills
+ * *getter, else leaves its accessor 0 and the iterator as it was. */
+bool ta_iterator_next_getter(ta_tinyscript_executor *state, ta_binary64 receiver, ta_index_getter *getter);
+/* Calls the getter a step took on a guest frame (d-native-reentry), whose return makes the step's
+ * value, the entry's pair or the iteration result (TA_RETURN_ITERATION and the entry modes). */
+bool ta_iterator_call_getter(ta_tinyscript_executor *state, const ta_iterator *it, ta_index_getter getter);
 bool ta_iter_instruction(ta_tinyscript_executor *state, uint32_t intrinsic);
 unsigned ta_iterator_family(const ta_iterator *it);
 bool ta_iterator_properties(ta_tinyscript_executor *state, ta_binary64 *receiver);
@@ -964,6 +1036,14 @@ bool ta_encoding_construct(ta_tinyscript_executor *state, const ta_web_call *cal
 /* TextEncoder's and TextDecoder's methods and getters, and a call of either without new. */
 bool ta_encoding_method(ta_tinyscript_executor *state, const ta_web_call *call);
 
+/* builtin-url.c */
+/* URL.prototype or URLSearchParams.prototype (native is the constructor), pushed. */
+bool ta_url_prototype(ta_tinyscript_executor *state, uint32_t native);
+/* new URL(url, base) and new URLSearchParams(init); the call's receiver is the new target. */
+bool ta_url_construct(ta_tinyscript_executor *state, const ta_web_call *call);
+/* URL's and URLSearchParams's methods, getters, setters and statics, and a call of either without new. */
+bool ta_url_method(ta_tinyscript_executor *state, const ta_web_call *call);
+
 /* builtin-typedarray.c */
 /* A typed array constructor's prototype over %TypedArray%.prototype (native is the constructor), its
  * handle pushed; the first, Uint8Array's, makes %TypedArray%.prototype. */
@@ -982,9 +1062,27 @@ int ta_typedarray_type(uint32_t native);
 /* A typed array's [[TypedArrayName]]. */
 const char *ta_typedarray_name(const ta_record *record);
 bool ta_typedarray_method(ta_tinyscript_executor *state, const ta_typedarray_call *call);
-/* [[Set]] of an integer index on a Uint8Array (10.4.5.5): the value converted to a byte and stored
- * when the index is in range, ignored when it is not. */
+/* [[Set]] of a numeric key on a typed array (10.4.5.5, TypedArraySetElement): the value converted by
+ * ToNumber, or ToBigInt for a BigInt type, and stored when the key is a valid integer index; ignored
+ * when it is not. */
 bool ta_typedarray_store(ta_tinyscript_executor *state, ta_record *record, const ta_map_pair *pair);
+/* [[Get]], [[HasProperty]] or [[Set]] (the intrinsic) of a numeric key on a typed array (10.4.5.2,
+ * 10.4.5.4, 10.4.5.5): its element, undefined or false for an index that is not valid, never the
+ * prototype chain's; target is [[Set]]'s receiver. The result, or the value written, pushed. */
+typedef struct { uint32_t intrinsic; ta_binary64 receiver, target, value; const ta_key *key; } ta_typed_access;
+bool ta_typedarray_access(ta_tinyscript_executor *state, const ta_typed_access *access);
+/* Whether a numeric key is a valid integer index of a typed array's record (IsValidIntegerIndex,
+ * 10.4.5.14): an integer below its length; never "-0". */
+bool ta_typed_valid_index(const ta_record *record, const ta_key *key);
+/* [[Get]] of a numeric key (ta_numeric_key) on a typed array's record: its element, a BigInt made
+ * for a BigInt type, or undefined for an index that is not valid. */
+typedef struct { const ta_record *record; const ta_key *key; } ta_typed_element;
+bool ta_typed_get(ta_tinyscript_executor *state, ta_typed_element element, uint64_t *value);
+/* A typed array's element at an index below its length, pushed: a Number, or a BigInt for a BigInt
+ * type, which allocates. */
+bool ta_push_element(ta_tinyscript_executor *state, const ta_byte_box *box, size_t index);
+/* A BigInt of an element's 64 bits, read as two's complement for BigInt64 (type), pushed. */
+bool ta_push_bigint_bits(ta_tinyscript_executor *state, uint64_t bits, uint8_t type);
 /* The Uint8Array a value is, or NULL. */
 ta_byte_box *ta_byte_array_at(const ta_tinyscript_executor *state, ta_binary64 value);
 /* Whether a value is a typed array whose ArrayBuffer is detached, and the TypeError reading or
@@ -1519,6 +1617,15 @@ static inline void ta_note_guest_accessor(ta_tinyscript_executor *state)
     ta_hot(state)->has_guest_accessors = true;
 }
 
+/* Whether a built-in prototype with native setters is built: URL.prototype, which exists once URL is
+ * (the url family, built only for a program that names URL or URLSearchParams). A write then looks
+ * for a setter on the chain, as it does once guest code defines an accessor, but no other path
+ * leaves its fast arm: has_guest_accessors means guest code can run on a property access only. */
+static inline bool ta_has_native_setters(const ta_tinyscript_executor *state)
+{
+    return ta_hot_view(state)->well_known[TA_WELL_KNOWN_CONSTRUCTOR + ta_constructor_slots[TA_NATIVE_GLOBAL_URL]] != 0;
+}
+
 static inline void ta_invalidate_fields(ta_tinyscript_executor *state)
 {
     ta_hot_state *hot = ta_hot(state);
@@ -1537,17 +1644,9 @@ static inline void ta_write_ascii_units(ta_writer *out, ta_bytes text)
     }
 }
 
-static inline ta_key ta_native_key(unsigned id)
-{
-    ta_key key = {.type = TA_STRING, .value = TA_NATIVE_NAME_REFERENCE + (int32_t)id};
-    ta_bytes units = {ta_native_methods[id].units, ta_native_methods[id].length};
-    if (units.length > sizeof ((ta_string_view *)0)->single) key.tail = units;
-    else {
-        key.bits = (uint64_t)units.length << 32;
-        for (size_t i = 0; i < units.length; ++i) key.bits |= (uint64_t)units.data[i] << (8 * i);
-    }
-    return key;
-}
+/* native.c: the property key of a native's name. Only native.c reads ta_native_methods itself
+ * (ta_native_method_at for the others), so the other object files hold no copy of it. */
+ta_key ta_native_key(unsigned id);
 
 static inline ta_key ta_fixed_key(int32_t reference)
 {

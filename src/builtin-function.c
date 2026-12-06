@@ -68,9 +68,48 @@ static bool ta_function_header(ta_tinyscript_executor *state, ta_record *record,
     return ta_hidden_field(state, record, (ta_property_entry){.key = size, .value = length}) && ta_hidden_field(state, record, (ta_property_entry){.key = label, .value = name});
 }
 
+/* A built-in function with state, as CreateBuiltinFunction(closure, length, "") makes one: a bound
+ * function over a native, its state the bound receiver and arguments, its length given and its own
+ * name "", never "bound ". */
+typedef struct { uint32_t native; ta_native_arguments bound; double length; } ta_builtin_closure;
+
+static bool ta_make_builtin_closure(ta_tinyscript_executor *state, const ta_builtin_closure *closure)
+{
+    ta_binary64 target = ta_pack_value(TA_NATIVE, closure->native);
+    ta_native_arguments args = closure->bound;
+    if (!ta_new_record(state, NULL, NULL)) return false;
+    ta_record *record = ta_new_record_at(state, ta_pop(state));
+    record->prototype = ta_function_proto_ref();
+    if (!ta_function_header(state, record, (ta_function_label){.length = ta_pack_value(TA_NUMBER, closure->length),
+            .name = ta_pack_value(TA_STRING, INT32_MIN)})) return false;
+    uint32_t count = args.count ? args.count - 1 : 0;
+    ta_bound_function *f = ta_allocate(ta_heap_arena(state), sizeof *f + count * sizeof *f->arguments, _Alignof(ta_bound_function));
+    if (!f) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    *f = (ta_bound_function){target, args.count ? args.values[0] : ta_pack_value(TA_VOID, 0), record->identity, count};
+    for (uint32_t i = 0; i < count; ++i) f->arguments[i] = args.values[i + 1];
+    if (!ta_store_object(state, (ta_object){.kind = TA_OBJECT_BOUND_FUNCTION, .value.bound = f})) return false;
+    return ta_push_slot(state, ta_pack_value(TA_FUNCTION, ta_pop(state)));
+}
+
+/* A Proxy revocation function (28.2.2.1.1): length 0, over PROXY_REVOKE. */
+static bool ta_make_revoker(ta_tinyscript_executor *state, ta_native_arguments args)
+{
+    return ta_make_builtin_closure(state, &(ta_builtin_closure){TA_NATIVE_PROXY_REVOKE, args, 0});
+}
+
+/* A promise's resolving functions (27.2.1.3): resolve and reject, length 1, each bound to the pair's
+ * record [promise, alreadyResolved], which they share. Pushes [resolve, reject]'s two values. */
+bool ta_make_resolving_functions(ta_tinyscript_executor *state, ta_binary64 pair)
+{
+    return ta_make_builtin_closure(state, &(ta_builtin_closure){TA_NATIVE_PROMISE_RESOLVE_FUNCTION, {&pair, 1}, 1}) &&
+        ta_make_builtin_closure(state, &(ta_builtin_closure){TA_NATIVE_PROMISE_REJECT_FUNCTION, {&pair, 1}, 1});
+}
+
 bool ta_make_bound(ta_tinyscript_executor *state, ta_binary64 target, ta_native_arguments args)
 {
     if (!ta_callable(target)) return ta_language_error(state, TA_ERROR_TYPEERROR, "Bind requires a callable");
+    if (target.bits == ta_pack_value(TA_NATIVE, TA_NATIVE_PROXY_REVOKE).bits) /* Proxy.revocable's revoker: length 0, name "". */
+        return ta_make_revoker(state, args);
     ta_binary64 backing = target;
     if (!ta_function_properties(state, &backing)) return false;
     const ta_record *source = ta_record_at(state, ta_unpack_scalar(backing));
@@ -110,7 +149,7 @@ static bool ta_ensure_function_prototype(ta_tinyscript_executor *state)
         !ta_hidden_field(state, r, (ta_property_entry){.key = ta_fixed_key(TA_FIELD_CONSTRUCTOR), .value = ta_pack_value(TA_NATIVE, TA_NATIVE_GLOBAL_FUNCTION)}) ||
         !ta_hidden_field(state, r, (ta_property_entry){.key = fixed, .value = ta_pack_value(TA_NATIVE, TA_NATIVE_PROTO_FUNCTION_HASINSTANCE)})) return false;
     for (unsigned id = 1; id < TA_NATIVE_COUNT; ++id) {
-        if (ta_native_methods[id].owner != TA_FUNCTION || id == TA_NATIVE_PROTO_FUNCTION_PROTOTYPE ||
+        if (ta_native_method_at(id)->owner != TA_FUNCTION || id == TA_NATIVE_PROTO_FUNCTION_PROTOTYPE ||
             id == TA_NATIVE_PROTO_FUNCTION_HASINSTANCE) continue;
         if (!ta_hidden_field(state, r, (ta_property_entry){.key = ta_native_key(id), .value = ta_pack_value(TA_NATIVE, id)})) return false;
     }
@@ -400,7 +439,7 @@ static bool ta_collection_prototype(ta_tinyscript_executor *state, unsigned kind
     ta_record *record = ta_new_record_at(state, handle);
     if (!ta_hidden_field(state, record, (ta_property_entry){.key = ta_fixed_key(TA_FIELD_CONSTRUCTOR), .value = ta_pack_value(TA_NATIVE, native)})) return false;
     for (unsigned id = 1; id < TA_NATIVE_COUNT; ++id)
-        if (ta_native_methods[id].owner == kind && !ta_hidden_field(state, record, (ta_property_entry){.key = ta_native_key(id), .value = ta_pack_value(TA_NATIVE, id)}))
+        if (ta_native_method_at(id)->owner == kind && !ta_hidden_field(state, record, (ta_property_entry){.key = ta_native_key(id), .value = ta_pack_value(TA_NATIVE, id)}))
             return false;
     unsigned iterator = kind == TA_MAP ? TA_NATIVE_PROTO_MAP_ENTRIES : kind == TA_SET ? TA_NATIVE_PROTO_SET_VALUES : 0;
     if (iterator && !ta_hidden_field(state, record, (ta_property_entry){.key = ta_protocol_key(TA_WELL_KNOWN_ITERATOR), .value = ta_pack_value(TA_NATIVE, iterator)}))
@@ -432,6 +471,7 @@ unsigned ta_well_known_family(unsigned id)
     if (native == TA_NATIVE_GLOBAL_PROXY) return TA_FAMILY_PROXY;
     if (native == TA_NATIVE_GLOBAL_DATE) return TA_FAMILY_DATE;
     if (native == TA_NATIVE_GLOBAL_DOMEXCEPTION) return TA_FAMILY_WEB;
+    if (native == TA_NATIVE_GLOBAL_URL || native == TA_NATIVE_GLOBAL_URLSEARCHPARAMS) return TA_FAMILY_URL;
     if (kind == TA_MAP || kind == TA_SET || kind == TA_WEAK_MAP || kind == TA_WEAK_SET || kind == TA_WEAK_REF) return TA_FAMILY_COLLECTIONS;
     return ta_typedarray_type(native) >= 0 || native == TA_NATIVE_GLOBAL_TYPEDARRAY || native == TA_NATIVE_GLOBAL_ARRAYBUFFER ||
         native == TA_NATIVE_GLOBAL_DATAVIEW || native == TA_NATIVE_GLOBAL_TEXTENCODER || native == TA_NATIVE_GLOBAL_TEXTDECODER ?
@@ -465,6 +505,9 @@ static bool ta_init_constructor(ta_tinyscript_executor *state, unsigned slot)
             prototype = ta_pack_value(TA_RECORD, ta_pop(state));
         } else if (native == TA_NATIVE_GLOBAL_DOMEXCEPTION) { /* Over Error.prototype (ta_exception_prototype). */
             if (!ta_exception_prototype(state)) return false;
+            prototype = ta_pack_value(TA_RECORD, ta_pop(state));
+        } else if (native == TA_NATIVE_GLOBAL_URL || native == TA_NATIVE_GLOBAL_URLSEARCHPARAMS) {
+            if (!ta_url_prototype(state, native)) return false;
             prototype = ta_pack_value(TA_RECORD, ta_pop(state));
         } else if (native == TA_NATIVE_GLOBAL_TEXTENCODER || native == TA_NATIVE_GLOBAL_TEXTDECODER) {
             if (!ta_encoding_prototype(state, native)) return false;
@@ -504,11 +547,11 @@ static bool ta_init_constructor(ta_tinyscript_executor *state, unsigned slot)
         ta_key key = ta_fixed_key(TA_FIELD_PROTOTYPE);
         key.read_only = true;
         key.permanent = true;
-        if (!ta_function_header(state, record, (ta_function_label){.length = ta_pack_value(TA_NUMBER, ta_native_methods[native].arity), .name = ta_pack_value(TA_STRING, TA_NATIVE_NAME_REFERENCE + (int32_t)native)}) ||
+        if (!ta_function_header(state, record, (ta_function_label){.length = ta_pack_value(TA_NUMBER, ta_native_method_at(native)->arity), .name = ta_pack_value(TA_STRING, TA_NATIVE_NAME_REFERENCE + (int32_t)native)}) ||
             (native != TA_NATIVE_GLOBAL_PROXY && /* Proxy has no prototype property (28.2.2). */
              !ta_hidden_field(state, record, (ta_property_entry){.key = key, .value = prototype}))) return false;
         for (size_t i = 1; i < sizeof ta_static_functions / sizeof ta_static_functions[0]; ++i) {
-            if (!ta_equal(ta_text(ta_static_functions[i].owner), ta_text(ta_native_methods[native].name))) continue;
+            if (!ta_equal(ta_text(ta_static_functions[i].owner), ta_text(ta_native_method_at(native)->name))) continue;
             uint32_t id = ta_static_functions[i].id;
             if (!ta_hidden_field(state, record, (ta_property_entry){.key = ta_native_key(id), .value = ta_pack_value(TA_NATIVE, id)})) return false;
         }
@@ -594,7 +637,7 @@ bool ta_function_properties(ta_tinyscript_executor *state, ta_binary64 *receiver
          * itself and hold their prototype, fixed (27.7.2, 27.3.2, 27.4.2). */
         r->prototype = ta_tag_kind(made.bits) == TA_RECORD ? ta_pack_value(TA_NATIVE, TA_NATIVE_GLOBAL_FUNCTION) : ta_function_proto_ref();
         ta_binary64 name = ta_pack_value(TA_STRING, TA_NATIVE_NAME_REFERENCE + (int32_t)native);
-        if (!ta_function_header(state, r, (ta_function_label){.length = ta_pack_value(TA_NUMBER, ta_native_methods[native].arity), .name = name})) return false;
+        if (!ta_function_header(state, r, (ta_function_label){.length = ta_pack_value(TA_NUMBER, ta_native_method_at(native)->arity), .name = name})) return false;
         ta_key fixed = ta_fixed_key(TA_FIELD_PROTOTYPE);
         fixed.read_only = fixed.permanent = true;
         if (ta_tag_kind(made.bits) == TA_RECORD && !ta_hidden_field(state, r, (ta_property_entry){.key = fixed, .value = made})) return false;
@@ -683,7 +726,7 @@ bool ta_construct_receiver(ta_tinyscript_executor *state, ta_binary64 callee, ta
      * one, the trap makes the object. */
     const ta_object *proxy = ta_proxy_object(state, callee);
     if (proxy && !ta_require_constructor(state, callee)) return false;
-    while (proxy && !ta_proxy_has_trap(state, proxy, "construct")) {
+    while (proxy && ta_tag_kind(proxy->value.proxy.handler.bits) != TA_NULL && !ta_proxy_has_trap(state, proxy, "construct")) {
         if (callee.bits == new_target.bits) {
             if (ta_proxy_has_trap(state, proxy, "get"))
                 return ta_unsupported(state, "constructing a Proxy with a get trap and no construct trap (its prototype would be read through the trap)");
@@ -778,6 +821,7 @@ bool ta_invoke_native_constructor(ta_tinyscript_executor *state, const ta_native
     if (id == TA_NATIVE_GLOBAL_PROXY) return ta_proxy_construct(state, args);
     if (id == TA_NATIVE_GLOBAL_FINALIZATIONREGISTRY) return ta_finalization_construct(state, &(ta_registry_call){id, new_target, args});
     if (id == TA_NATIVE_GLOBAL_DOMEXCEPTION) return ta_exception_construct(state, new_target, args);
+    if (id == TA_NATIVE_GLOBAL_URL || id == TA_NATIVE_GLOBAL_URLSEARCHPARAMS) return ta_url_construct(state, &(ta_web_call){id, new_target, args});
     if (id == TA_NATIVE_GLOBAL_TEXTENCODER || id == TA_NATIVE_GLOBAL_TEXTDECODER)
         return ta_encoding_construct(state, &(ta_web_call){id, new_target, args});
     if (id == TA_NATIVE_GLOBAL_REGEXP)

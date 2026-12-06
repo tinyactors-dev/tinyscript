@@ -26,9 +26,11 @@
 typedef struct ta_tree_lowering ta_tree_lowering;
 typedef struct ta_tree_frame ta_tree_frame;
 
-/* The bindings a function lowers as dynamic (ta_tree_widen): at most one per frame local. */
+/* The bindings a function lowers as dynamic (ta_tree_widen): at most TA_TREE_WIDENED, past which a
+ * binding that needs widening is refused, as it was when a frame held no more locals than that. */
+enum { TA_TREE_WIDENED = 256 };
 typedef struct {
-    uint32_t bindings[TA_MAX_LOCALS];
+    uint32_t bindings[TA_TREE_WIDENED];
     uint32_t count;
     bool asked; /* A case asked for a widening the last lowering did not have. */
     bool result; /* An annotated result returns a tagged value: it is lowered as dynamic (ta_tree_widen_result). */
@@ -111,8 +113,6 @@ typedef struct {
 /* The direct reads of parameters in their dead zone one function's defaults may hold. */
 enum { TA_TREE_DEAD_READS = 8 };
 
-/* The pattern temporaries a finished destructuring gave back, for the next one to take. */
-enum { TA_TREE_SPARE = 256 };
 /* The most frame slots the collections' iterator protocol shares in a function (ta_pattern_walk.shared_used is a 32-bit mask). */
 enum { TA_TREE_COLLECTION_SLOTS = 32 };
 
@@ -126,9 +126,10 @@ struct ta_tree_lowering {
     uint32_t function; /* The resolve pass's entry of the function being lowered. */
     /* Eval code's completion value (ta_tree_eval_code): the local each expression statement writes,
      * which the statements that start one again set to undefined, and the body returns. Inside a
-     * finally (finally_depth) nothing is written: a finally that completes normally keeps the value. */
+     * finally it is the finally's own local (ta_tree_finally_enter): a finally that completes
+     * normally keeps the try's value. */
     bool completes;
-    uint32_t completion, finally_depth;
+    uint32_t completion;
     ta_bytes text; /* The source's text. */
     const ta_tree_case *const *cases; /* By symbol. */
     ta_ir ir;
@@ -136,8 +137,11 @@ struct ta_tree_lowering {
     uint32_t frame_count, frame_capacity;
     uint32_t *values;
     uint32_t value_count, value_capacity;
-    ta_tree_local locals[TA_MAX_LOCALS];
-    uint32_t local_count;
+    /* Where the arena's top was after the value stack or a table last grew (ta_tree_push,
+     * ta_tree_add_entry, ta_tree_take_entry), or 0: the attempt gives the top back from there too. */
+    size_t grown_low;
+    ta_tree_local *locals; /* From the arena's top while an attempt runs, growing (ta_tree_add_entry). */
+    uint32_t local_count, local_capacity;
     uint32_t arguments; /* The arguments object's slot, one-based; 0 when the function makes none. */
     uint32_t overflow; /* The slot of the arguments past the width (d-call-overflow), one-based; 0 when it takes none. */
     uint8_t returns; /* The type the returns give so far, 0 before the first. */
@@ -179,8 +183,8 @@ struct ta_tree_lowering {
     uint32_t spare_count;
     /* The temporaries ta_tree_take_temporary gave out, in order: a statement of a statement list gives back
      * those it took when it is lowered (ta_tree_close). */
-    uint32_t taken[TA_MAX_LOCALS];
-    uint32_t taken_count;
+    uint32_t *taken; /* Growing as locals does (ta_tree_take_entry). */
+    uint32_t taken_count, taken_capacity;
     uint32_t instance_fields_cell; /* An arrow's super(): its constructor's class.fields cell, local + 1, or 0. */
     uint32_t fields_cell; /* While a class evaluates: its instance fields' list's cell local + 1, or 0. */
     /* While an enum member's initializer lowers at run time (lower-tree-enum.c): the enum's object's
@@ -252,6 +256,13 @@ bool ta_tree_sloppy_this(const ta_tree_lowering *lowering);
 uint32_t ta_tree_frame_full(ta_tree_lowering *lowering);
 /* The diagnostic of a lowering that kept a message: an early error, a limit, or a refusal. */
 bool ta_tree_report(const ta_place *reader, const ta_tree_lowering *lowering);
+/* What an attempt takes from the arena's top beside its frame and value stacks to begin with: room
+ * for TA_TREE_FIRST_ENTRIES locals and temporaries taken, which double as they fill (ta_tree_tables). */
+enum { TA_TREE_FIRST_ENTRIES = 32, TA_TREE_TABLE_BYTES = TA_TREE_FIRST_ENTRIES * (sizeof(ta_tree_local) + sizeof(uint32_t)) };
+/* Points the lowering's locals and taken at the tables at bytes. */
+void ta_tree_tables(ta_tree_lowering *lowering, uint8_t *bytes);
+/* Adds a binding's local entry; false past TA_MAX_LOCALS (the frame's LIMIT) or the workspace. */
+bool ta_tree_add_entry(ta_tree_lowering *lowering, ta_tree_local entry);
 /* A lowering whose IR ran out of the compilation's arena: LIMIT at the node it stopped at (a larger
  * workspace compiles it), never "not lowered yet". */
 bool ta_tree_exhausted(ta_place *reader, const ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *whole);
@@ -590,12 +601,13 @@ bool ta_tree_enum_bare(const ta_tree_lowering *lowering, const tinyparse_tree_cu
 uint32_t ta_tree_enum_member_read(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node);
 bool ta_tree_scan(const ta_resolve_request *request, ta_source_facts *facts);
 
-/* The tree a source's functions lower from, parsed again when a function of it is compiled
- * and kept until a function of another source needs its own: one tree at a time. */
+/* The tree a source's functions lower from, and the text it was parsed from: a source whose text
+ * was replaced since (each array visitor's, under one source) is parsed again. */
 typedef struct ta_tree_source {
     tinyparse_parser *parser;
     ta_syntax syntax;
     uint32_t source;
+    ta_bytes text;
 } ta_tree_source;
 
 /* What parsing a source again gives besides its parser: its grammar, or why it failed. */
@@ -613,24 +625,42 @@ tinyparse_parser *ta_tree_parse(ta_tinyscript_compiler *scanner, const ta_tinysc
 /* Compiles the function from its tree: true when its code is written. On false the compilation has
  * failed: "not lowered yet: <construct>" at the construct, or the status a step set. held keeps the
  * source's tree. */
+/* The trees a compile keeps parsed: each scan's, then the ones lowering parses, so a source is parsed
+ * once and lowering that moves between sources (a program's functions, their generic entries, the
+ * library's) finds its tree: a cache, not a limit. Past TA_TREE_KEPT sources the least recently used
+ * tree is freed, and parsed again if asked for; a parse that runs out of parser workspace frees every
+ * kept tree and parses again. current is the tree the last ta_tree_hold gave. */
+enum { TA_TREE_KEPT = 8 };
+typedef struct ta_tree_trees {
+    ta_tree_source kept[TA_TREE_KEPT];
+    uint32_t used[TA_TREE_KEPT], clock;
+    ta_tree_source *current;
+} ta_tree_trees;
+
 typedef struct ta_tree_unit {
     ta_compilation *compilation;
     ta_tinyscript_compiler *scanner;
-    ta_tree_source *held;
 } ta_tree_unit;
 bool ta_tree_function(const ta_tree_unit *unit, ta_place *place, ta_body *body);
-/* Frees the held tree. */
-void ta_tree_release(ta_tree_source *held);
-/* The source's tree held in unit->held, parsed again when another source's is held; false when the
+/* Frees every kept tree. */
+void ta_tree_release(ta_tree_trees *trees);
+/* Keeps a tree, in place of the least recently used one when all are taken. */
+void ta_tree_retain(ta_tree_trees *trees, ta_tree_source tree);
+/* The source's tree, kept or parsed now, as the unit's current tree (ta_tree_held); false when the
  * parser refuses it. */
 bool ta_tree_hold(const ta_tree_unit *unit, uint32_t source);
+ta_tree_source *ta_tree_held(const ta_tree_unit *unit);
 
 /* The compile error for code not lowered: "not lowered yet: " and what, or the node's kind, at the
  * node. */
+/* The refusal of a function whose frame is full. */
+static const char TA_TREE_FRAME_FULL[] = "a function needs more than 4096 locals (its bindings and temporaries)";
+
 typedef struct {
     ta_place *place;
     const ta_syntax *syntax;
     const char *what;
+    const ta_function *function; /* Whose frame filled (frame_full): the refusal is a LIMIT that says so. */
 } ta_tree_unlowered;
 bool ta_tree_unlowered_at(const ta_tree_unlowered *error, const tinyparse_tree_cursor_storage *node);
 

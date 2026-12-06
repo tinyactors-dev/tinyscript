@@ -34,6 +34,18 @@ static bool ta_region_operand(ta_region_builder *builder, const ta_instruction *
     /* value_arithmetic's operator is a constant above its two values: SUB, MUL and DIV take
      * a register operation of their own, which computes on two numbers and leaves the rest
      * to the import. */
+    /* value_relational's operator is a constant above its two values likewise: each of < > <= >=
+     * compares two numbers in a register and leaves the rest to the import. */
+    if (opcode == TA_REG_VALUE_RELATIONAL) {
+        if (builder->operand_count < 3 || builder->operation_count == TA_REGION_OPERATIONS ||
+            builder->operands[builder->operand_count - 1].kind != TA_CONSTANT) return false;
+        double constant = builder->operands[builder->operand_count - 1].constant;
+        int symbol = constant >= 0 && constant <= 255 ? (int)constant : -1;
+        opcode = symbol == TA_OP_F64_LT ? TA_REG_VALUE_LT : symbol == TA_OP_F64_GT ? TA_REG_VALUE_GT :
+            symbol == TA_OP_F64_LE ? TA_REG_VALUE_LE : symbol == TA_OP_F64_GE ? TA_REG_VALUE_GE : 0;
+        if (!opcode) return false;
+        --builder->operand_count;
+    }
     if (opcode == TA_REG_VALUE_ARITHMETIC) {
         if (builder->operand_count < 3 || builder->operation_count == TA_REGION_OPERATIONS ||
             builder->operands[builder->operand_count - 1].kind != TA_CONSTANT) return false;
@@ -46,7 +58,8 @@ static bool ta_region_operand(ta_region_builder *builder, const ta_instruction *
     }
     bool integral = opcode >= TA_OP_F64_CEIL && opcode <= TA_OP_F64_NEAREST;
     bool unary = integral || opcode == TA_REG_INTRINSIC_BINDING || opcode == TA_REG_LOOKUP_RETURN || opcode == TA_REG_TO_INT32 || opcode == TA_OP_I32_CLZ || opcode == TA_OP_I32_EQZ || opcode == TA_OP_F64_NEG || opcode == TA_REG_BOX_NUMBER || opcode == TA_REG_TO_NUMBER || opcode == TA_REG_ITER_STEP;
-    bool binary = opcode == TA_REG_VALUE_ADD || opcode == TA_REG_VALUE_SUBTRACT || opcode == TA_REG_VALUE_MULTIPLY || opcode == TA_REG_VALUE_DIVIDE || opcode == TA_REG_CALL_UNARY || opcode == TA_OP_I32_MUL || opcode == TA_OP_I32_EQ || opcode == TA_OP_I64_EQ || (opcode >= TA_OP_F64_EQ && opcode <= TA_OP_F64_GE) ||
+    bool relational = opcode >= TA_REG_VALUE_LT && opcode <= TA_REG_VALUE_GE;
+    bool binary = relational || opcode == TA_REG_VALUE_ADD || opcode == TA_REG_VALUE_SUBTRACT || opcode == TA_REG_VALUE_MULTIPLY || opcode == TA_REG_VALUE_DIVIDE || opcode == TA_REG_CALL_UNARY || opcode == TA_OP_I32_MUL || opcode == TA_OP_I32_EQ || opcode == TA_OP_I64_EQ || (opcode >= TA_OP_F64_EQ && opcode <= TA_OP_F64_GE) ||
         (opcode >= TA_OP_F64_ADD && opcode <= TA_OP_F64_MAX) ||
         opcode == TA_REG_REMAINDER || opcode == TA_REG_CASE_INDEX || opcode == TA_REG_ARRAY_READ || opcode == TA_REG_DEFAULT || opcode == TA_REG_MAP_GET || opcode == TA_REG_MAP_HAS || opcode == TA_REG_FIELD_READ || opcode == TA_REG_VALUE_FIELD_READ;
     bool write = opcode == TA_REG_ARRAY_WRITE;
@@ -58,7 +71,7 @@ static bool ta_region_operand(ta_region_builder *builder, const ta_instruction *
         builder->writes = builder->guarded = true;
     }
     if (opcode == TA_REG_ITER_STEP) builder->writes = builder->guarded = true;
-    if (opcode == TA_REG_INTRINSIC_BINDING || opcode == TA_REG_CALL_UNARY || opcode == TA_REG_VALUE_ADD ||
+    if (relational || opcode == TA_REG_INTRINSIC_BINDING || opcode == TA_REG_CALL_UNARY || opcode == TA_REG_VALUE_ADD ||
         opcode == TA_REG_VALUE_SUBTRACT || opcode == TA_REG_VALUE_MULTIPLY || opcode == TA_REG_VALUE_DIVIDE ||
         opcode == TA_REG_ARRAY_READ || opcode == TA_REG_TO_NUMBER || opcode == TA_REG_MAP_GET || opcode == TA_REG_MAP_HAS || opcode == TA_REG_FIELD_READ || opcode == TA_REG_VALUE_FIELD_READ) builder->guarded = true;
     ta_operand_reference right = builder->operands[--builder->operand_count];
@@ -131,8 +144,12 @@ static ta_choice_cost ta_region_choice(ta_region_builder *builder, const ta_prep
     return (ta_choice_cost){.taken = end - pc, .skipped = length + 1};
 }
 
+/* A numeric block's registers are bytes: its function's locals, its temporaries and its constants
+ * in all. A function with more locals than that runs without blocks. */
+enum { TA_REGISTERS = 256 };
+
 typedef struct {
-    double values[TA_MAX_LOCALS];
+    double values[TA_REGISTERS];
     uint32_t first;
     uint32_t count;
 } ta_register_constants;
@@ -149,7 +166,7 @@ static bool ta_register_for(ta_register_constants *pool, ta_operand_reference op
         uint32_t i = 0;
         while (i < pool->count && (ta_binary64){.number = pool->values[i]}.bits != bits) ++i;
         if (i == pool->count) {
-            if (pool->first + i >= TA_MAX_LOCALS) return false;
+            if (pool->first + i >= TA_REGISTERS) return false;
             pool->values[pool->count++] = operand.constant;
         }
         *reg = (uint8_t)(pool->first + i);
@@ -333,7 +350,7 @@ void ta_prepare_regions(ta_prepared_function *fn, ta_arena *arena)
 {
     ta_register_constants pool = {.first = fn->local_count + TA_REGION_OPERATIONS};
     fn->frame_width = fn->local_count;
-    if (pool.first >= TA_MAX_LOCALS || fn->count < 4) return;
+    if (pool.first >= TA_REGISTERS || fn->count < 4) return;
     size_t before = arena->used;
     fn->blocks = ta_allocate(arena, fn->count * sizeof *fn->blocks, _Alignof(ta_numeric_block *));
     if (fn->blocks == NULL) return;

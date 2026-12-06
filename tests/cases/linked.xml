@@ -69,4 +69,100 @@ export function main() {
 TypeError
 0</stdout></command>
   </case>
+  <case id="evaluate-script">
+  <description>tinyscript:compiler's evaluateScript runs a second script in the realm: its var and function names on the global object, its let in the script environment, a colliding name a SyntaxError before any of it runs, a source that does not parse a SyntaxError, and undefined as its result.</description>
+  <file name="evaluate.js">import { evaluateScript } from "tinyscript:compiler";
+export function main() {
+  console.log(evaluateScript("var counter = 1; function bump() { return ++counter; } let kept = 'x';"));
+  console.log(globalThis.counter, bump(), typeof globalThis.kept);
+  evaluateScript("console.log(kept, counter);");
+  try { evaluateScript("var kept; counter = 100;"); } catch (e) { console.log(e.name, counter); }
+  try { evaluateScript("let counter;"); } catch (e) { console.log(e.name); }
+  try { evaluateScript("let ("); } catch (e) { console.log(e.name); }
+  try { evaluateScript(4); } catch (e) { console.log(e.name); }
+  return 0;
+}</file>
+  <command args="run evaluate.js"><stdout>undefined
+1 2 undefined
+x 2
+SyntaxError 2
+SyntaxError
+SyntaxError
+TypeError
+0</stdout></command>
+  </case>
+  <case id="run-global">
+  <description>tinyscript run --script --global NAME=FILE#EXPORT binds the realm's global NAME to what the module FILE's EXPORT returns, before the Script runs: here a $262 whose evalScript runs a second script.</description>
+  <file name="host.js">import { evaluateScript } from "tinyscript:compiler";
+export function make() { return { evalScript(source) { return evaluateScript(source); }, global: globalThis }; }</file>
+  <file name="test.js">$262.evalScript("var fromScript = 4; let lexical = 5;");
+console.log(fromScript, lexical, $262.global === globalThis, typeof $262);
+try { $262.evalScript("var lexical;"); } catch (e) { console.log(e.name); }</file>
+  <command args="run --script --global $262=host.js#make test.js"><stdout>4 5 true object
+SyntaxError</stdout></command>
+  <command args="run --global $262=host.js#make test.js"><exit>failure</exit></command>
+  </case>
+  <case id="run-time-syntax-error-message">
+  <description>Source compiled at run time that does not parse throws a SyntaxError with the message the compiler gives the same text ahead of time: through indirect eval, direct eval, Function's body and parameters, and evaluateScript.</description>
+  <file name="syntax.js">import { evaluateScript } from "tinyscript:compiler";
+function direct(code) { return eval(code); }
+export function main() {
+  const tries = [() =&gt; (0, eval)("let ("), () =&gt; direct("1 +"), () =&gt; Function("a", "return ("),
+    () =&gt; Function("a b", "return a"), () =&gt; evaluateScript("var 1;")];
+  for (const attempt of tries) {
+    try { attempt(); console.log("none"); } catch (e) { console.log(e instanceof SyntaxError, e.message); }
+  }
+  return 0;
+}</file>
+  <command args="run syntax.js"><stdout>true expected `super`, `import`, `new` or `)` here
+true expected `this`, `super`, `import` or `new` here
+true expected `this`, `super`, `import` or `new` here
+true expected `=`, `,` or `)` here
+true expected `import`, `new`, identifier or end of input here
+0</stdout></command>
+  </case>
+  <case id="script-function-over-protected-global">
+  <description>A Script's function declaration over a non-configurable global property that is not a writable, enumerable data property throws a TypeError before any of the Script runs (CanDeclareGlobalFunction); a writable, enumerable one takes it.</description>
+  <file name="declare.js">import { evaluateScript } from "tinyscript:compiler";
+export function main() {
+  Object.defineProperty(globalThis, "hidden", { configurable: false, writable: true, enumerable: false, value: 0 });
+  Object.defineProperty(globalThis, "shown", { configurable: false, writable: true, enumerable: true, value: 0 });
+  try { evaluateScript("var before = 1; function hidden() {}"); } catch (e) { console.log(e.name, typeof before); }
+  evaluateScript("function shown() { return 2; }");
+  console.log(shown());
+  return 0;
+}</file>
+  <command args="run declare.js"><stdout>TypeError undefined
+2
+0</stdout></command>
+  </case>
+  <case id="direct-eval-arguments">
+  <description>A direct eval's code reads its caller's arguments object: from the function itself, through an arrow around the eval, and from a closure made in eval code after the caller returned; a function made in eval code has its own.</description>
+  <file name="eval-arguments.js">function count(a) { return eval("arguments.length + a"); }
+function keep() { return eval("() =&gt; arguments[1]"); }
+function viaArrow(x) { return (() =&gt; eval("arguments[0] * 2"))(); }
+function inner() { return eval("(function () { return arguments.length; })(1, 2)"); }
+export function main() {
+  const kept = keep("order", "payment");
+  console.log(count(1, 2, 3), kept(), viaArrow(21), inner(9));
+  return 0;
+}</file>
+  <command args="run eval-arguments.js"><stdout>4 payment 42 2
+0</stdout></command>
+  </case>
+  <case id="direct-eval-new-target">
+  <description>A direct eval's code reads its caller's new.target: constructed or called, through an arrow around the eval, and from a closure made in eval code; at a script's top level new.target in eval code is a SyntaxError.</description>
+  <file name="eval-target.js">function Order() { this.seen = eval("new.target"); }
+function plain() { return eval("new.target"); }
+function Payment() { this.seen = (() =&gt; eval("new.target"))(); }
+function Ticket() { this.later = eval("() =&gt; new.target"); }
+export function main() {
+  console.log(new Order().seen === Order, plain(), new Payment().seen === Payment, new Ticket().later() === Ticket);
+  return 0;
+}</file>
+  <file name="top-target.js">try { eval("new.target"); } catch (e) { console.log(e.name); }</file>
+  <command args="run eval-target.js"><stdout>true undefined true true
+0</stdout></command>
+  <command args="run --script top-target.js"><stdout>SyntaxError</stdout></command>
+  </case>
 </cases>

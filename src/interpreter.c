@@ -298,8 +298,8 @@ static bool ta_generator_start(ta_tinyscript_executor *state)
 }
 
 /* async_start(callee): an async function's call (27.7.5.1). Its frame becomes a generator's, the
- * driver's async mode takes the frame's place and steps it, and the call's result is the promise
- * the driver returns. The generator never reaches guest code, so it has no prototype. */
+ * native async driver (ta_promise_async) takes the frame's place and steps it, and the call's result
+ * is the promise the driver returns. The generator never reaches guest code, so it has no prototype. */
 static bool ta_async_start(ta_tinyscript_executor *state)
 {
     ta_binary64 callee = ta_pop_slot(state);
@@ -655,7 +655,7 @@ static __attribute__((noinline, cold)) bool ta_notified(ta_tinyscript_executor *
     return true;
 }
 
-static bool ta_leave_frame(ta_tinyscript_executor *invocation)
+bool ta_leave_frame(ta_tinyscript_executor *invocation)
 {
     const ta_frame *frame = ta_pop_frame(invocation);
     bool has_result = frame->function->type->result != TA_VOID;
@@ -1073,7 +1073,9 @@ static bool ta_unwind(ta_tinyscript_executor *state, uint32_t tag, ta_promise_ou
         ta_cut_frames(state, depth);
         state->hot.value_count = frame->value_base + best->base;
         frame->position = best->target;
-        if (best->tag != TA_NO_TARGET && carries) return ta_push_slot(state, payload);
+        /* A native driver catches everything, and takes the payload on its stack, where a collection
+         * while paused before its resume finds it. */
+        if ((best->tag != TA_NO_TARGET || ta_driver_code_at(fn->instructions)) && carries) return ta_push_slot(state, payload);
         return true;
     }
     if (__builtin_expect(state->promise_jobs || state->promise_draining, 0)) {
@@ -1738,6 +1740,12 @@ static uint32_t ta_value_registers(ta_tinyscript_executor *state, ta_binary64 *r
                     return i;
                 registers[op.destination] = ta_pack_value(TA_NUMBER, left + right);
                 continue;
+            case TA_REG_VALUE_LT: case TA_REG_VALUE_GT: case TA_REG_VALUE_LE: case TA_REG_VALUE_GE:
+                if (ta_tag_kind(registers[op.left].bits) != TA_NUMBER || ta_tag_kind(registers[op.right].bits) != TA_NUMBER)
+                    return i;
+                registers[op.destination].number = op.opcode == TA_REG_VALUE_LT ? left < right : op.opcode == TA_REG_VALUE_GT ?
+                    left > right : op.opcode == TA_REG_VALUE_LE ? left <= right : left >= right;
+                continue;
             case TA_REG_VALUE_SUBTRACT: case TA_REG_VALUE_MULTIPLY: case TA_REG_VALUE_DIVIDE:
                 if (ta_tag_kind(registers[op.left].bits) != TA_NUMBER || ta_tag_kind(registers[op.right].bits) != TA_NUMBER)
                     return i;
@@ -1761,9 +1769,7 @@ static uint32_t ta_value_registers(ta_tinyscript_executor *state, ta_binary64 *r
                 const ta_object *obj = ta_iterator_object(state, left);
                 if (!obj || obj->value.iterator->mode == TA_ITER_ENTRIES || obj->value.iterator->source == TA_STRING) return i;
                 ta_iterator *it = obj->value.iterator;
-                /* An element may be a getter: the slow step calls it. */
-                if (state->hot.has_guest_accessors && (it->array_like || it->source == TA_ARRAY)) return i;
-                if (!ta_iterator_advance(state, it)) return i;
+                if (!ta_iterator_advance(state, it)) return i; /* An index getter's step is the slow one's. */
                 registers[op.destination].bits = it->done ? ta_tag_prefix(0) : it->current;
                 continue;
             }

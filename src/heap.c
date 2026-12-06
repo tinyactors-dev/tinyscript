@@ -116,6 +116,18 @@ static __attribute__((noinline)) void ta_trace_brand(ta_heap_trace *trace, const
         if (store) ta_mark_id(trace, store);
         return;
     }
+    if (object->value.ordinary.brand == TA_BRAND_URL) {
+        const ta_url_box *url = (const ta_url_box *)object->value.ordinary.record;
+        ta_heap_root(trace, url->href);
+        ta_heap_root(trace, url->params);
+        return;
+    }
+    if (object->value.ordinary.brand == TA_BRAND_URLSEARCHPARAMS) {
+        const ta_params_box *params = (const ta_params_box *)object->value.ordinary.record;
+        ta_heap_root(trace, params->url);
+        ta_heap_root(trace, params->list);
+        return;
+    }
     if (object->value.ordinary.brand == TA_BRAND_DOMEXCEPTION) {
         const ta_exception_box *exception = (const ta_exception_box *)object->value.ordinary.record;
         ta_heap_root(trace, exception->name);
@@ -411,7 +423,7 @@ static void ta_fix_object(const ta_move_plan *p, ta_object *o)
             if (o->value.ordinary.record->indices == TA_INDICES_STRING) {
                 ta_string_box *string = (ta_string_box *)o->value.ordinary.record;
                 string->units.data = ta_moved(p, string->units.data);
-            } else if (o->value.ordinary.record->indices == TA_INDICES_BYTES) {
+            } else if (ta_typed_indices(o->value.ordinary.record)) {
                 ta_byte_box *bytes = (ta_byte_box *)o->value.ordinary.record;
                 if (bytes->bytes.length) bytes->bytes.data = ta_moved(p, bytes->bytes.data); /* Inside its store. */
             }

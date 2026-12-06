@@ -1,6 +1,25 @@
 /* Native calls: argument counts and the dispatch of built-in functions and methods. */
 #include "runtime.h"
 
+/* The table of natives is read here only: in any other file a read of it would make a copy of it,
+ * 67 KB, in that file's object. */
+const ta_native_method *ta_native_method_at(uint32_t id)
+{
+    return &ta_native_methods[id];
+}
+
+ta_key ta_native_key(unsigned id)
+{
+    ta_key key = {.type = TA_STRING, .value = TA_NATIVE_NAME_REFERENCE + (int32_t)id};
+    ta_bytes units = {ta_native_methods[id].units, ta_native_methods[id].length};
+    if (units.length > sizeof ((ta_string_view *)0)->single) key.tail = units;
+    else {
+        key.bits = (uint64_t)units.length << 32;
+        for (size_t i = 0; i < units.length; ++i) key.bits |= (uint64_t)units.data[i] << (8 * i);
+    }
+    return key;
+}
+
 /* A spread call's list wider than the frame (d-wide-spread). */
 typedef struct {
     ta_binary64 list, callee;
@@ -239,7 +258,7 @@ static bool ta_invoke_native(ta_tinyscript_executor *state, const ta_native_invo
         case TA_NATIVE_GLOBAL_UINT8ARRAY: case TA_NATIVE_GLOBAL_INT8ARRAY: case TA_NATIVE_GLOBAL_UINT8CLAMPEDARRAY:
         case TA_NATIVE_GLOBAL_INT16ARRAY: case TA_NATIVE_GLOBAL_UINT16ARRAY: case TA_NATIVE_GLOBAL_INT32ARRAY:
         case TA_NATIVE_GLOBAL_UINT32ARRAY: case TA_NATIVE_GLOBAL_FLOAT32ARRAY: case TA_NATIVE_GLOBAL_FLOAT64ARRAY:
-        case TA_NATIVE_GLOBAL_FLOAT16ARRAY:
+        case TA_NATIVE_GLOBAL_FLOAT16ARRAY: case TA_NATIVE_GLOBAL_BIGINT64ARRAY: case TA_NATIVE_GLOBAL_BIGUINT64ARRAY:
             return ta_language_error(state, TA_ERROR_TYPEERROR, "Constructor of a typed array requires 'new'");
         case TA_NATIVE_GET_TYPEDARRAY_BUFFER: case TA_NATIVE_GET_TYPEDARRAY_BYTELENGTH: case TA_NATIVE_GET_TYPEDARRAY_BYTEOFFSET:
         case TA_NATIVE_GET_TYPEDARRAY_LENGTH: case TA_NATIVE_GET_TYPEDARRAY_TOSTRINGTAG:
@@ -250,6 +269,8 @@ static bool ta_invoke_native(ta_tinyscript_executor *state, const ta_native_invo
             return ta_arraybuffer_method(state, &(ta_typedarray_call){id, receiver, args});
         case TA_NATIVE_GLOBAL_PROXY: return ta_language_error(state, TA_ERROR_TYPEERROR, "Constructor Proxy requires 'new'");
         case TA_NATIVE_PROXY_SLOTS: return ta_proxy_slots(state, arg);
+        case TA_NATIVE_STATIC_PROXY_REVOCABLE: return ta_proxy_revocable(state, args);
+        case TA_NATIVE_PROXY_REVOKE: return ta_proxy_revoke(state, arg);
         case TA_NATIVE_GLOBAL_FINALIZATIONREGISTRY: return ta_language_error(state, TA_ERROR_TYPEERROR, "Constructor FinalizationRegistry requires 'new'");
         case TA_NATIVE_GLOBAL_TYPEDARRAY: return ta_language_error(state, TA_ERROR_TYPEERROR, "Abstract class TypedArray not directly constructable");
         case TA_NATIVE_GLOBAL_DATAVIEW: case TA_NATIVE_GET_DATAVIEW_BUFFER: case TA_NATIVE_GET_DATAVIEW_BYTELENGTH:
@@ -262,6 +283,14 @@ static bool ta_invoke_native(ta_tinyscript_executor *state, const ta_native_invo
         case TA_NATIVE_GLOBAL_TEXTENCODER: case TA_NATIVE_GLOBAL_TEXTDECODER: case TA_NATIVE_GET_TEXTENCODER_ENCODING:
         case TA_NATIVE_GET_TEXTDECODER_ENCODING: case TA_NATIVE_GET_TEXTDECODER_FATAL: case TA_NATIVE_GET_TEXTDECODER_IGNOREBOM:
             return ta_encoding_method(state, &(ta_web_call){id, receiver, args});
+        case TA_NATIVE_GLOBAL_URL: case TA_NATIVE_GLOBAL_URLSEARCHPARAMS: case TA_NATIVE_STATIC_URL_PARSE: case TA_NATIVE_STATIC_URL_CANPARSE:
+        case TA_NATIVE_GET_URL_HREF: case TA_NATIVE_SET_URL_HREF: case TA_NATIVE_GET_URL_ORIGIN: case TA_NATIVE_GET_URL_PROTOCOL:
+        case TA_NATIVE_SET_URL_PROTOCOL: case TA_NATIVE_GET_URL_USERNAME: case TA_NATIVE_SET_URL_USERNAME: case TA_NATIVE_GET_URL_PASSWORD:
+        case TA_NATIVE_SET_URL_PASSWORD: case TA_NATIVE_GET_URL_HOST: case TA_NATIVE_SET_URL_HOST: case TA_NATIVE_GET_URL_HOSTNAME:
+        case TA_NATIVE_SET_URL_HOSTNAME: case TA_NATIVE_GET_URL_PORT: case TA_NATIVE_SET_URL_PORT: case TA_NATIVE_GET_URL_PATHNAME:
+        case TA_NATIVE_SET_URL_PATHNAME: case TA_NATIVE_GET_URL_SEARCH: case TA_NATIVE_SET_URL_SEARCH: case TA_NATIVE_GET_URL_SEARCHPARAMS:
+        case TA_NATIVE_GET_URL_HASH: case TA_NATIVE_SET_URL_HASH: case TA_NATIVE_GET_URLSEARCHPARAMS_SIZE:
+            return ta_url_method(state, &(ta_web_call){id, receiver, args});
         case TA_NATIVE_THROW_TYPE_ERROR: /* %ThrowTypeError%: the callee of a strict function's arguments object. */
             return ta_language_error(state, TA_ERROR_TYPEERROR, "'callee' may not be accessed on the arguments object of a strict function");
         case TA_NATIVE_STATIC_OBJECT_GROUPBY: case TA_NATIVE_STATIC_MAP_GROUPBY: case TA_NATIVE_PROTO_OBJECT_TOLOCALESTRING:
@@ -354,6 +383,8 @@ static bool ta_invoke_native(ta_tinyscript_executor *state, const ta_native_invo
     if (ta_native_methods[id].owner == TA_ARRAYBUFFER) return ta_arraybuffer_method(state, &(ta_typedarray_call){id, receiver, args});
     if (ta_native_methods[id].owner == TA_FINALIZATIONREGISTRY) return ta_finalization_method(state, &(ta_registry_call){id, receiver, args});
     if (ta_native_methods[id].owner == TA_DATAVIEW) return ta_dataview_method(state, &(ta_typedarray_call){id, receiver, args});
+    if (ta_native_methods[id].owner == TA_URL || ta_native_methods[id].owner == TA_URLSEARCHPARAMS)
+        return ta_url_method(state, &(ta_web_call){id, receiver, args});
     if (ta_native_methods[id].owner == TA_TEXTENCODER || ta_native_methods[id].owner == TA_TEXTDECODER)
         return ta_encoding_method(state, &(ta_web_call){id, receiver, args});
     if (ta_native_methods[id].owner == TA_REGEXP || id == TA_NATIVE_PROTO_STRING_SEARCH) {
@@ -471,8 +502,11 @@ static bool ta_native_proxy(ta_tinyscript_executor *state, const ta_native_invoc
         return ta_push_slot(state, ta_pack_value(TA_BOOLEAN, ta_tag_kind(proxy->value.proxy.target.bits) == TA_ARRAY));
     }
     static const uint16_t keepers[] = {
-        TA_NATIVE_GLOBAL_PROXY, TA_NATIVE_PROXY_SLOTS, TA_NATIVE_STATIC_OBJECT_IS, TA_NATIVE_ARRAY_APPEND, TA_NATIVE_PROTO_ARRAY_UNSHIFT, TA_NATIVE_ARRAY_INCLUDES, TA_NATIVE_ARRAY_INDEX_OF,
+        TA_NATIVE_GLOBAL_PROXY, TA_NATIVE_PROXY_SLOTS, TA_NATIVE_STATIC_PROXY_REVOCABLE, TA_NATIVE_PROXY_REVOKE, TA_NATIVE_STATIC_OBJECT_IS, TA_NATIVE_ARRAY_APPEND, TA_NATIVE_PROTO_ARRAY_UNSHIFT, TA_NATIVE_ARRAY_INCLUDES, TA_NATIVE_ARRAY_INDEX_OF,
         TA_NATIVE_ARRAY_LAST_INDEX_OF,
+        /* Tests of a value's kind or of a slot a proxy lacks ([[IsRawJSON]], [[ViewedArrayBuffer]]): false. */
+        TA_NATIVE_STATIC_JSON_ISRAWJSON, TA_NATIVE_STATIC_ARRAYBUFFER_ISVIEW, TA_NATIVE_STATIC_NUMBER_ISFINITE, TA_NATIVE_STATIC_NUMBER_ISNAN,
+        TA_NATIVE_STATIC_NUMBER_ISINTEGER, TA_NATIVE_STATIC_NUMBER_ISSAFEINTEGER,
     };
     /* The collections' keyed methods (Set add to WeakSet delete, 26 to 41) keep or compare by identity. */
     bool keeper = id >= TA_NATIVE_SET_ADD && id <= TA_NATIVE_WEAK_SET_DELETE && id != TA_NATIVE_SET_CLEAR && id != TA_NATIVE_MAP_CLEAR;
@@ -506,6 +540,67 @@ static bool ta_overflow_window(ta_tinyscript_executor *state, const ta_overflow_
     for (uint32_t i = 0; i < extra; ++i) window->frame[2 + window->width + i].bits = array->elements.values[i];
     ta_cover_window(state, window->frame + 2 + window->count);
     return true;
+}
+
+/* The other own-property listings of a proxy run in the one wide body Object.keys has, proxyListing,
+ * with their kind as its option (1 ownKeys, 2 names, 3 symbols, 4 descriptors, 5 one descriptor, 6 values, 7 entries): one
+ * mode of the wide visitor for all of them, which every program linking the visitor prepares. Reached
+ * from the cold path where a native meets a proxy; -1 for any other native. */
+static int ta_listing_kind(uint32_t id)
+{
+    switch (id) {
+        case TA_NATIVE_STATIC_REFLECT_OWNKEYS: return 1;
+        case TA_NATIVE_STATIC_OBJECT_VALUES: return 6;
+        case TA_NATIVE_STATIC_OBJECT_ENTRIES: return 7;
+        case TA_NATIVE_STATIC_OBJECT_GETOWNPROPERTYNAMES: return 2;
+        case TA_NATIVE_STATIC_OBJECT_GETOWNPROPERTYSYMBOLS: return 3;
+        case TA_NATIVE_STATIC_OBJECT_GETOWNPROPERTYDESCRIPTORS: return 4;
+        case TA_NATIVE_STATIC_OBJECT_GETOWNPROPERTYDESCRIPTOR: case TA_NATIVE_STATIC_REFLECT_GETOWNPROPERTYDESCRIPTOR: return 5;
+        default: return -1;
+    }
+}
+
+typedef struct { const ta_binary64 *frame; uint32_t count, base; bool truth_result; int kind; } ta_listing_route;
+
+/* Starts proxyListing for a listing native given a proxy, in the linked wide visitor or the library
+ * image's; *started false, with nothing done, where neither runs, and the native's refusal stands. */
+static bool ta_proxy_listing_call(ta_tinyscript_executor *state, const ta_listing_route *route, bool *started)
+{
+    uint32_t mode = ta_visitor_modes[TA_NATIVE_STATIC_OBJECT_KEYS] & ~(uint32_t)TA_WIDE_VISITOR;
+    ta_binary64 list = route->frame[2], key = route->count > 1 ? route->frame[3] : ta_pack_value(TA_VOID, 0);
+    ta_binary64 kind = ta_pack_value(TA_NUMBER, route->kind);
+    const ta_prepared_function *wide = state->module->array_visitor ? &state->module->functions[state->module->array_visitor - 1] : NULL;
+    *started = true;
+    if (wide && wide->type->count == TA_WIDE_VISITOR_PARAMETERS) {
+        state->hot.value_count = route->base;
+        if (!ta_push_slot(state, list) || !ta_push_slot(state, key) || !ta_push_slot(state, kind) || !ta_push(state, 0) ||
+            !ta_push(state, mode) || !ta_push(state, 1) || !ta_start_frame(state, wide))
+            return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+        ta_frame_top(state)->truth_result = route->truth_result;
+        return true;
+    }
+    if (state->compile_cache_bytes)
+        return ta_linked_library(state, &(ta_library_call){list, key, kind, mode, route->base, route->truth_result, false});
+    *started = false;
+    return true;
+}
+
+bool ta_iterator_call_getter(ta_tinyscript_executor *state, const ta_iterator *it, ta_index_getter getter)
+{
+    bool entry = it->mode == TA_ITER_ENTRIES;
+    uint8_t mode = entry ? (getter.result ? TA_RETURN_ENTRY_ITERATION : TA_RETURN_ENTRY) :
+        getter.result ? TA_RETURN_ITERATION : TA_RETURN_PLAIN;
+    if (entry && !ta_push_slot(state, (ta_binary64){.number = getter.index})) return false;
+    uint32_t frames = state->frame_count;
+    ta_accessor_call call = {0};
+    if (!ta_push_slot(state, (ta_binary64){.bits = getter.accessor}) ||
+        !ta_get_plan(state, ta_pack_value(it->source, it->receiver), &call) || !ta_complete_access(state, &call)) return false;
+    if (state->frame_count > frames) {
+        ta_frame_top(state)->return_mode = mode;
+        return true;
+    }
+    /* An accessor without a getter reads undefined, as its frame would have returned. */
+    return mode == TA_RETURN_PLAIN || ta_trap_return(state, mode, ta_pop_slot(state));
 }
 
 bool ta_call_native(ta_tinyscript_executor *state, ta_native_frame shape)
@@ -675,7 +770,6 @@ bool ta_call_native(ta_tinyscript_executor *state, ta_native_frame shape)
             }
         }
     } else if (!construct && ta_tag_kind(frame[1].bits) == TA_NATIVE && id < TA_NATIVE_COUNT && ta_visitor_modes[id]) {
-        if (!state->module->array_visitor) return ta_runtime_error(state, TA_TINYSCRIPT_UNSUPPORTED);
         ta_binary64 list = frame[0], undef = ta_pack_value(TA_VOID, 0);
         if (ta_tag_kind(list.bits) == TA_NULL || ta_tag_kind(list.bits) == TA_VOID)
             return ta_language_error(state, TA_ERROR_TYPEERROR, "Array method requires a receiver");
@@ -684,6 +778,12 @@ bool ta_call_native(ta_tinyscript_executor *state, ta_native_frame shape)
             list = state->hot.values[--state->hot.value_count];
         }
         ta_binary64 callback = count ? frame[2] : undef, option = count > 1 ? frame[3] : undef;
+        /* An array's callback method runs as a native driver (visit.c); the guest visitor takes the rest. */
+        bool driven;
+        if (!ta_visit_start(state, &(ta_visit_request){list, callback, option, ta_visitor_modes[id], base, count > 1, truth_result}, &driven))
+            return false;
+        if (driven) return true;
+        if (!state->module->array_visitor) return ta_runtime_error(state, TA_TINYSCRIPT_UNSUPPORTED);
         const ta_prepared_function *visitor = &state->module->functions[state->module->array_visitor - 1];
         state->hot.value_count = base;
         /* The wide form takes its trailing flag for every mode. */
@@ -693,6 +793,20 @@ bool ta_call_native(ta_tinyscript_executor *state, ta_native_frame shape)
             return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
         ta_frame_top(state)->truth_result = truth_result;
         return true;
+    }
+    if (!construct && __builtin_expect(ta_has_guest_accessors(state), 0) && ta_tag_kind(frame[1].bits) == TA_NATIVE &&
+        id < TA_NATIVE_COUNT && ta_native_methods[id].owner == TA_ITERATOR) {
+        /* An array iterator's next() meeting an index getter calls it on a guest frame, whose return
+         * makes the iteration result (d-native-reentry). */
+        ta_binary64 iterator = frame[0];
+        ta_index_getter getter = {0};
+        const ta_object *object = ta_tag_kind(iterator.bits) == TA_ITERATOR ? ta_iterator_object(state, ta_unpack_scalar(iterator)) : NULL;
+        bool own = object && ta_iterator_next_id(object->value.iterator) == id;
+        if (own && !ta_iterator_next_getter(state, iterator, &getter)) return false;
+        if (getter.accessor) {
+            state->hot.value_count = base;
+            return ta_iterator_call_getter(state, object->value.iterator, getter);
+        }
     }
     if (!construct && ta_tag_kind(frame[1].bits) == TA_NATIVE && id < TA_NATIVE_COUNT && ta_native_methods[id].owner >= TA_GENERATOR &&
         ta_native_methods[id].owner <= TA_ASYNCITERATOR) {
@@ -707,9 +821,40 @@ bool ta_call_native(ta_tinyscript_executor *state, ta_native_frame shape)
     }
     ta_native_arguments args = {frame + 2, count};
     if (__builtin_expect(ta_native_meets_proxy(state, &(ta_native_invocation){frame[0], frame[1], args}), 0) &&
-        !(id == TA_NATIVE_STATIC_REFLECT_GET && count && !ta_proxy_object(state, args.values[0]) && !construct))
+        !(id == TA_NATIVE_STATIC_REFLECT_GET && count && !ta_proxy_object(state, args.values[0]) && !construct)) {
+        if (id == TA_NATIVE_STATIC_REFLECT_GET && !construct && !truth_result && count && ta_tag_kind(frame[1].bits) == TA_NATIVE &&
+            ta_proxy_object(state, args.values[0]) && (count < 3 || args.values[2].bits == args.values[0].bits)) {
+            /* Reflect.get(proxy, key) with the proxy as its receiver: the property read, whose get trap runs on
+             * a guest frame (chord's tracker reads its node marker through its proxies this way). */
+            ta_binary64 target = args.values[0], key = count > 1 ? args.values[1] : ta_pack_value(TA_VOID, 0);
+            state->hot.value_count = base;
+            return ta_push_slot(state, target) && ta_push_slot(state, key) && ta_vm_property_on(state, TA_INTRINSIC_PROPERTY_READ, NULL);
+        }
+        bool prototype = id == TA_NATIVE_STATIC_OBJECT_GETPROTOTYPEOF || id == TA_NATIVE_STATIC_REFLECT_GETPROTOTYPEOF;
+        if (!construct && ta_tag_kind(frame[1].bits) == TA_NATIVE && ((prototype && count && ta_proxy_object(state, args.values[0])) ||
+            (id == TA_NATIVE_TOSTRING && ta_proxy_object(state, frame[0])))) {
+            /* A getPrototypeOf trap, or the get trap reading @@toStringTag, runs on a guest frame, which
+             * answers no truth test; with no trap, the native answers for the target. */
+            if (truth_result) return ta_unsupported(state, "a Proxy's getPrototypeOf or toString tested for truth");
+            ta_binary64 object = prototype ? args.values[0] : frame[0];
+            bool started;
+            state->hot.value_count = base;
+            if (!(prototype ? ta_proxy_prototype : ta_proxy_tag)(state, (ta_proxy_answer){&object, &started})) return false;
+            if (started) return true;
+            ta_binary64 rest[1] = {object}; /* Only getPrototypeOf answers without a trap's frame. */
+            return ta_invoke_native(state, &(ta_native_invocation){frame[0], frame[1], {rest, 1}});
+        }
+        int kind = construct || !count || ta_tag_kind(frame[1].bits) != TA_NATIVE ? -1 : ta_listing_kind(id);
+        if (kind >= 0 && ta_proxy_object(state, args.values[0])) {
+            bool started;
+            if (!ta_proxy_listing_call(state, &(ta_listing_route){frame, count, base, truth_result, kind}, &started)) return false;
+            if (started) return true;
+        }
         return ta_native_proxy(state, &(ta_native_invocation){frame[0], frame[1], args}, construct);
+    }
     ta_accessor_call access = {0};
+    if (!construct && id == TA_NATIVE_OBJECT_REST)
+        return ta_object_rest(state, &(ta_rest_call){count ? args.values[0] : ta_pack_value(TA_VOID, 0), base, truth_result});
     if (!construct && id == TA_NATIVE_STATIC_OBJECT_ASSIGN) {
         if (!count || ta_tag_kind(args.values[0].bits) == TA_VOID || ta_tag_kind(args.values[0].bits) == TA_NULL)
             return ta_language_error(state, TA_ERROR_TYPEERROR, "Cannot assign properties to null or undefined");
@@ -765,6 +910,8 @@ bool ta_call_native(ta_tinyscript_executor *state, ta_native_frame shape)
         return ta_direct_eval(state, &(ta_direct_call){args, frame[0], base, truth_result});
     if (!construct && ta_tag_kind(frame[1].bits) == TA_NATIVE && id == TA_NATIVE_GLOBAL_EVAL)
         return ta_indirect_eval(state, &(ta_dynamic_call){args, base, 0, truth_result});
+    if (!construct && ta_tag_kind(frame[1].bits) == TA_NATIVE && id == TA_NATIVE_EVALUATE_SCRIPT)
+        return ta_evaluate_script(state, &(ta_dynamic_call){args, base, 0, truth_result});
     if (ta_tag_kind(frame[1].bits) == TA_NATIVE && id < TA_NATIVE_COUNT && ta_dynamic_kind(id)) {
         /* A subclass's new target would give the function its own prototype: not built yet. */
         if (construct && frame[0].bits != frame[1].bits) return ta_unsupported(state, "constructing a subclass of Function");

@@ -165,8 +165,11 @@ static bool ta_primitive_by_methods(ta_tinyscript_executor *state, ta_primitive_
             if (ta_tag_kind(method) == TA_FUNCTION || ta_tag_kind(method) == TA_ACCESSOR)
                 return ta_unsupported(state, "converting an object whose conversion method is guest code, where no guest frame runs it");
             if (ta_tag_kind(method) != TA_NATIVE) continue;
-        }
-        if (ta_tag_kind(method) != TA_NATIVE) return false;
+        } else if (ta_tag_kind(method) == TA_FUNCTION || ta_tag_kind(method) == TA_ACCESSOR)
+            /* @@toPrimitive is guest code, refused as a guest valueOf or toString is. */
+            return ta_unsupported(state, "converting an object whose Symbol.toPrimitive is guest code, where no guest frame runs it");
+        else if (ta_tag_kind(method) != TA_NATIVE) /* GetMethod (7.3.11): a value that is not callable. */
+            return ta_language_error(state, TA_ERROR_TYPEERROR, "Symbol.toPrimitive is not a function");
         switch ((uint32_t)method) {
             case TA_NATIVE_PROTO_SYMBOL_VALUEOF: case TA_NATIVE_PROTO_SYMBOL_TOSTRING: case TA_NATIVE_PROTO_SYMBOL_TOPRIMITIVE:
             case TA_NATIVE_PROTO_BOOLEAN_VALUEOF: case TA_NATIVE_PROTO_BOOLEAN_TOSTRING:
@@ -175,7 +178,7 @@ static bool ta_primitive_by_methods(ta_tinyscript_executor *state, ta_primitive_
             case TA_NATIVE_PROTO_NUMBER_VALUEOF: case TA_NATIVE_PROTO_BIGINT_VALUEOF: {
                 uint32_t id = (uint32_t)method;
                 *result = ta_pack_value(TA_RECORD, record->identity);
-                if (!ta_primitive_receiver(state, result, (uint8_t)ta_native_methods[id].owner)) return false; /* A primitive tag kind. */
+                if (!ta_primitive_receiver(state, result, (uint8_t)ta_native_method_at(id)->owner)) return false; /* A primitive tag kind. */
                 if (id == TA_NATIVE_PROTO_SYMBOL_TOSTRING || id == TA_NATIVE_PROTO_BOOLEAN_TOSTRING || id == TA_NATIVE_PROTO_NUMBER_TOSTRING || id == TA_NATIVE_PROTO_BIGINT_TOSTRING)
                     *result = ta_pack_value(TA_BOXED_PRIMITIVE_TEXT, record->identity);
                 return true;
@@ -187,7 +190,7 @@ static bool ta_primitive_by_methods(ta_tinyscript_executor *state, ta_primitive_
             case TA_NATIVE_PROTO_DATE_TOSTRING: case TA_NATIVE_PROTO_DATE_VALUEOF:
                 return ta_date_primitive(state, &(ta_primitive_call){record, hint, method, result});
             case TA_NATIVE_PROTO_ARRAY_TOSTRING: /* %TypedArray%.prototype.toString is Array.prototype.toString. */
-                if (record->indices != TA_INDICES_BYTES || !ta_typedarray_text(state, record)) return false;
+                if (!ta_typed_indices(record) || !ta_typedarray_text(state, record)) return false;
                 *result = ta_pop_slot(state);
                 return true;
             case TA_NATIVE_ISPROTOTYPEOF: *result = ta_pack_value(TA_BOOLEAN, 0); return true;
@@ -344,7 +347,7 @@ static bool ta_write_callable_text(ta_tinyscript_executor *state, ta_binary64 re
     if (ta_tag_kind(receiver.bits) == TA_NATIVE) {
         uint32_t id = (uint32_t)receiver.bits;
         if (!id || id >= TA_NATIVE_COUNT) return false;
-        name = ta_text(ta_native_methods[id].name);
+        name = ta_text(ta_native_method_at(id)->name);
     } else if (!ta_bound_at(state, receiver)) {
         ta_bytes source = ta_function_info(state, receiver).source;
         if (source.length) {
@@ -452,6 +455,15 @@ static bool ta_number_string(ta_tinyscript_executor *state, double number)
     return ta_store_object(state, (ta_object){.kind = TA_OBJECT_STRING, .value.string = {storage, 2 * length}});
 }
 
+/* ToPrimitive of a proxy reads @@toPrimitive, toString and valueOf through its traps, which run as
+ * guest code that no conversion here can call: refused, where its tag would otherwise answer. */
+static bool ta_proxy_converted(ta_tinyscript_executor *state, ta_binary64 value)
+{
+    uint8_t kind = ta_tag_kind(value.bits);
+    return (kind == TA_PROXY || kind == TA_FUNCTION) && ta_proxy_object(state, value) &&
+        !ta_unsupported(state, "converting a Proxy to a primitive (its methods are read through its traps)");
+}
+
 /* Write UTF-16 once into the free arena. Array traversal frames grow
  * towards the output from the opposite end and disappear on return. */
 static __attribute__((noinline)) bool ta_value_text(ta_tinyscript_executor *state, ta_binary64 value)
@@ -469,6 +481,7 @@ again:;
     ta_join_frame *frame = NULL;
     value = original;
     for (;;) {
+        if (ta_proxy_converted(state, value)) return false;
         uint8_t kind = ta_tag_kind(value.bits);
         if (kind == TA_RECORD) {
             if (!ta_record_primitive(state, &value, TA_HINT_STRING))
@@ -561,6 +574,7 @@ bool ta_numeric_type_error(ta_tinyscript_executor *state, ta_binary64 value, con
 bool ta_value_convert(ta_tinyscript_executor *state, uint32_t intrinsic)
 {
     ta_binary64 value = state->hot.values[--state->hot.value_count];
+    if (ta_proxy_converted(state, value)) return false;
     uint8_t kind = ta_tag_kind(value.bits);
     double scalar = ta_unpack_scalar(value);
     if (kind == TA_RECORD) {
@@ -626,6 +640,7 @@ bool ta_same_value(ta_tinyscript_executor *state, ta_binary64 left, ta_binary64 
 bool ta_binary_primitive(ta_tinyscript_executor *state, ta_binary64 *value, ta_primitive_hint hint)
 {
     if (!ta_object_type(ta_tag_kind(value->bits))) return true;
+    if (ta_proxy_converted(state, *value)) return false;
     if (ta_tag_kind(value->bits) == TA_RECORD) {
         if (!ta_record_primitive(state, value, hint)) return ta_primitive_refused(state);
         if (ta_tag_kind(value->bits) != TA_OBJECT_TAG_TEXT && ta_tag_kind(value->bits) != TA_ERROR_TEXT &&
@@ -637,6 +652,13 @@ bool ta_binary_primitive(ta_tinyscript_executor *state, ta_binary64 *value, ta_p
 }
 
 /* ToNumeric preserves a BigInt after ToPrimitive. Coerce in source order. */
+bool ta_to_bigint(ta_tinyscript_executor *state, ta_binary64 value)
+{
+    if (ta_tag_kind(value.bits) == TA_RECORD && !ta_record_primitive(state, &value, TA_HINT_NUMBER)) return ta_primitive_refused(state);
+    if (ta_tag_kind(value.bits) == TA_NUMBER) return ta_numeric_type_error(state, value, "Cannot convert a Number to a BigInt");
+    return ta_push_slot(state, value) && ta_value_convert(state, TA_INTRINSIC_VALUE_TO_BIGINT);
+}
+
 bool ta_to_numeric(ta_tinyscript_executor *state, ta_binary64 *value)
 {
     if (ta_tag_kind(value->bits) == TA_RECORD &&

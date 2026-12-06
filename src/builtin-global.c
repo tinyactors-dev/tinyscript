@@ -153,6 +153,13 @@ static bool ta_environment_request(ta_tinyscript_executor *state, uint32_t mode,
             return ta_language_error(state, TA_ERROR_TYPEERROR, "Cannot declare a property on a non-extensible global");
         if (mode == TA_ENV_CHECK_FUNCTION && ta_readonly_property(state, ta_record_ref(global), &entry.key))
             return ta_language_error(state, TA_ERROR_TYPEERROR, "Cannot declare function on protected global");
+        /* CanDeclareGlobalFunction (9.1.1.4.16): a non-configurable own property takes a function only
+         * when it is a writable, enumerable data property. */
+        uint64_t existing;
+        const ta_key *own = mode == TA_ENV_CHECK_FUNCTION ? ta_own_key(global, &entry.key) : NULL;
+        if (own && own->permanent && ta_record_own(global, &entry.key, &existing) &&
+            (own->read_only || own->hidden || ta_tag_kind(existing) == TA_ACCESSOR))
+            return ta_language_error(state, TA_ERROR_TYPEERROR, "Cannot declare function on protected global");
     } else if (!declared || (mode == TA_ENV_CREATE_FUNCTION && entry.value == ta_var_marker())) {
         entry.value = mode >= TA_ENV_CREATE_LET ? ta_tag_prefix(0) :
             mode == TA_ENV_CREATE_FUNCTION ? ta_function_marker() : ta_var_marker();
@@ -190,26 +197,18 @@ bool ta_read_intrinsic_binding(ta_tinyscript_executor *state)
  * property lookup and argument evaluation to the ordinary call arm. */
 bool ta_constructor_original(ta_tinyscript_executor *state)
 {
-    ta_key name = {.type = TA_STRING, .value = ta_pop(state)};
+    unsigned id = (uint32_t)(int32_t)ta_pop(state);
+    if (id == 0 || id >= TA_NATIVE_COUNT || !ta_initial_binding[id]) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
     /* Even a read from a fresh array can invoke an inherited getter which
      * replaces a binding used later in this otherwise scalar kernel. */
     if (ta_has_guest_accessors(state)) return ta_push(state, 0);
-    if (!ta_make_key(state, &name)) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
-    /* A constructor whose name is not as long is passed before its key is made: each constructor the
-     * search passes costs every guard (d-executor-cost). */
-    size_t length = name.tail.length ? name.tail.length : (size_t)(name.bits >> 32);
-    for (unsigned slot = 1; slot < TA_CTOR_COUNT; ++slot) {
-        uint32_t id = ta_constructors[slot].id;
-        if (ta_native_methods[id].length != length) continue;
-        ta_key key = ta_native_key(id);
-        if (!ta_same_property(&name, &key)) continue;
-        if (!ta_well_known_id(state, TA_WELL_KNOWN_GLOBAL_OBJECT)) return ta_push(state, 1);
-        uint64_t value;
-        const ta_record *env = ta_record_at(state, ta_well_known_id(state, TA_WELL_KNOWN_SCRIPT_ENVIRONMENT));
-        if (env && ta_record_own(env, &key, &value) && ta_environment_lexical(value)) return ta_push(state, 0);
-        return ta_push(state, ta_global_own(state, &key, &value) && value == ta_pack_value(TA_NATIVE, id).bits);
-    }
-    return ta_push(state, 0);
+    /* A realm with no global object has every binding as it began. */
+    if (!ta_well_known_id(state, TA_WELL_KNOWN_GLOBAL_OBJECT)) return ta_push(state, 1);
+    ta_key key = ta_native_key(id);
+    uint64_t value;
+    const ta_record *env = ta_record_at(state, ta_well_known_id(state, TA_WELL_KNOWN_SCRIPT_ENVIRONMENT));
+    if (env && ta_record_own(env, &key, &value) && ta_environment_lexical(value)) return ta_push(state, 0);
+    return ta_push(state, ta_global_own(state, &key, &value) && value == ta_pack_value(TA_NATIVE, id).bits);
 }
 
 

@@ -55,6 +55,8 @@ enum {
     TA_GENERATORFUNCTION = 263, /* %AsyncGeneratorFunction% themselves (builtin-function.c): */
     TA_ASYNCGENERATORFUNCTION = 264, /* each is its prototype's constructor, never a global. */
     TA_FINALIZATIONREGISTRY = 265, /* Method owner of FinalizationRegistry.prototype's methods (builtin-collection.c). */
+    TA_URL = 266, /* Method owners of URL.prototype's and URLSearchParams.prototype's methods */
+    TA_URLSEARCHPARAMS = 267, /* (builtin-url.c). */
     TA_REGEXPSTRING = 21, /* Iterator source only: a RegExp String Iterator. */
     TA_NAMESPACE = 22, /* A module namespace object (d-namespace-object). */
     TA_PROXY = 23, /* A Proxy exotic object (d-proxy-slice): a handle naming its target and handler. */
@@ -62,7 +64,10 @@ enum {
     TA_SOURCE_PARAMETERS = 16,
     TA_MAX_PARAMETERS = TA_SOURCE_PARAMETERS + 4, /* Receiver, callee, new.target and actual count. */
     TA_LITERAL_FIELDS = 32, /* Image layout ordinals and value lanes. */
-    TA_MAX_LOCALS = 256,
+    /* A function's locals: as many as a frame of the executor's locals holds (TA_LOCAL_CHUNK). */
+    TA_MAX_LOCALS = 4096,
+    TA_INLINE_LOCAL_TYPES = 256, /* The types a function keeps inline (ta_function). */
+    TA_MAX_OPERANDS = 256, /* A lowering's operands of one call or list: lanes, arguments, steps. */
     TA_PAGE_BYTES = 65536,
     TA_INPUT_ADDRESS = TA_PAGE_BYTES,
 };
@@ -179,6 +184,9 @@ typedef struct {
     bool method; /* A direct eval's call in a method: its code's super is the method's, which it is not given yet. */
     const ta_eval_module_binding *module_bindings; /* A direct eval's: the caller's module bindings it may name. */
     uint32_t module_binding_count;
+    /* A direct eval's: one past the records' lines of its caller's arguments object and new.target
+     * ('f'), 0 for none. */
+    uint32_t arguments_record, new_target_record;
 } ta_wrapped_function;
 
 /* A source whose text the compiler wrapped (a CommonJS module's, d-commonjs-interop): its
@@ -204,8 +212,11 @@ typedef struct {
     bool blocked;
 } ta_lookup_table;
 
+struct ta_tree_trees;
+
 typedef struct {
     const ta_tinyscript_compile_request *request;
+    struct ta_tree_trees *trees; /* The parsed trees a scan keeps for lowering (lower-tree.h). */
     ta_tinyscript_source *sources;
     ta_source_shift *shifts;
     ta_lookup_table *lookup; /* A resumable compile's answers, or NULL. */
@@ -247,12 +258,13 @@ typedef struct ta_literal_site {
 /* The families of intrinsics an image builds only when its program can reach them, as the bits of
  * tinyscript.intrinsics (d-intrinsic-families): typed (ArrayBuffer, DataView, %TypedArray%, the typed
  * arrays, TextEncoder and TextDecoder), proxy (Proxy), collections (Map, Set, WeakMap, WeakSet and
- * WeakRef; since the section's version 2), date (Date; since version 3) and web (DOMException, which atob,
- * btoa and a host's reply can throw; since version 4). TA_FAMILIES_KNOWN[v] is
+ * WeakRef; since the section's version 2), date (Date; since version 3), web (DOMException, which atob,
+ * btoa and a host's reply can throw; since version 4) and url (URL and URLSearchParams, whose
+ * prototype has native setters; since version 5). TA_FAMILIES_KNOWN[v] is
  * the bits version v knows: an image of an older version builds the families it could not name. */
 enum { TA_FAMILY_TYPED = 1u, TA_FAMILY_PROXY = 2u, TA_FAMILY_COLLECTIONS = 4u, TA_FAMILY_DATE = 8u, TA_FAMILY_WEB = 16u,
-       TA_FAMILY_ALL = 31u, TA_FAMILIES_VERSION = 4 };
-static const uint8_t TA_FAMILIES_KNOWN[TA_FAMILIES_VERSION + 1] = {0, 3u, 7u, 15u, 31u};
+       TA_FAMILY_URL = 32u, TA_FAMILY_ALL = 63u, TA_FAMILIES_VERSION = 5 };
+static const uint8_t TA_FAMILIES_KNOWN[TA_FAMILIES_VERSION + 1] = {0, 3u, 7u, 15u, 31u, 63u};
 
 typedef struct {
     ta_ts_declaration *type_names;
@@ -288,7 +300,11 @@ typedef struct {
     ta_parameter_form *parameter_forms; /* Lazily allocated: patterns and initializers. */
     uint8_t rest_parameter; /* One-based index of a rest parameter, 0 for none. */
     bool names_arguments; /* Reads its arguments object: its own code or its arrows' names arguments. */
-    uint8_t local_types[TA_MAX_LOCALS];
+    /* Its locals' types (ta_append_local_type, ta_local_type): the first TA_INLINE_LOCAL_TYPES here, the
+     * rest to TA_MAX_LOCALS in a block of the compilation's arena, taken when a function first needs it. */
+    uint8_t local_types[TA_INLINE_LOCAL_TYPES];
+    uint8_t *more_local_types;
+    bool frame_full; /* A local was refused past TA_MAX_LOCALS (ta_append_local_type). */
     uint32_t parameter_count;
     uint32_t inferred_parameters; /* Unannotated formals initially specialized as Numbers. */
     uint32_t local_count;
@@ -321,6 +337,9 @@ typedef struct {
     const void *inline_nodes; /* ta_ir_node (ir.h), in preorder. */
     uint32_t inline_count;
 } ta_function;
+
+/* The type of the function's local at index (code.c). */
+uint8_t ta_local_type(const ta_function *fn, uint32_t index);
 
 typedef struct ta_module_binding {
     struct ta_module_binding *next;

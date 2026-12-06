@@ -5,14 +5,21 @@
  * an emission lowers the arena's used bytes, never its top, so a table
  * grown inside a speculative emission keeps its block. The old block stays
  * until the compilation ends; doubling bounds what the copies leave. */
-void *ta_grow_table(ta_arena *arena, ta_bytes old, size_t bytes)
+void *ta_take_top(ta_arena *arena, size_t bytes)
 {
     size_t room = arena->capacity - arena->used;
-    if (bytes < old.length || bytes > room) return NULL;
+    if (bytes > room) return NULL;
     size_t padding = (size_t)((uintptr_t)(arena->data + arena->capacity - bytes) & 7u);
     if (padding > room - bytes) return NULL;
     arena->capacity -= bytes + padding;
-    uint8_t *block = arena->data + arena->capacity;
+    return arena->data + arena->capacity;
+}
+
+void *ta_grow_table(ta_arena *arena, ta_bytes old, size_t bytes)
+{
+    if (bytes < old.length) return NULL;
+    uint8_t *block = ta_take_top(arena, bytes);
+    if (block == NULL) return NULL;
     if (old.length) ta_copy(block, old.data, old.length);
     ta_zero(block + old.length, bytes - old.length);
     return block;
@@ -243,8 +250,8 @@ static bool ta_compile_initializers(ta_compilation *compilation, ta_program *p, 
     size_t start = p->code.length;
     if (p->module_body) {
         /* An async function's start (27.7.5.1), whose callee operand async_start drops. */
-        uint32_t self = ta_frame_local(fn, TA_BOOLEAN);
-        if (ta_frame_local(fn, TA_DYNAMIC) != self + 1 || ta_frame_local(fn, TA_BOOLEAN) != self + 2) return false;
+        uint32_t self = ta_frame_local(p->scratch, fn, TA_BOOLEAN);
+        if (ta_frame_local(p->scratch, fn, TA_DYNAMIC) != self + 1 || ta_frame_local(p->scratch, fn, TA_BOOLEAN) != self + 2) return false;
         body.generator = self + 1;
         ta_box_value(&body, TA_VOID);
         ta_call_intrinsic(&body, TA_INTRINSIC_ASYNC_START);
@@ -420,23 +427,44 @@ static size_t ta_instruction_end(ta_bytes code, size_t at)
     return at;
 }
 
-/* A line and byte column in a source, found by reading forward from the last one asked for. */
+/* Lines and byte columns in the sources: each source's line starts, found once when a site first
+ * names it, then searched. Functions are not in source order, so reading forward from the last site
+ * would read a source again for each function that goes back in it. */
+typedef struct { const uint32_t *starts; size_t count; } ta_line_starts;
+
 typedef struct {
     const ta_tinyscript_source *sources;
-    uint32_t source, offset, line, column;
+    ta_arena *scratch;
+    ta_line_starts *lines; /* per source; starts is NULL until a site names it */
+    uint32_t line, column;
 } ta_source_cursor;
 
-static void ta_locate(ta_source_cursor *cursor, uint32_t source, uint32_t offset)
+static bool ta_locate(ta_source_cursor *cursor, uint32_t source, uint32_t offset)
 {
-    if (cursor->line == 0 || source != cursor->source || offset < cursor->offset)
-        *cursor = (ta_source_cursor){cursor->sources, source, 0, 1, 1};
     ta_bytes text = cursor->sources[source].text;
-    for (; cursor->offset < offset && cursor->offset < text.length; ++cursor->offset) {
-        if (text.data[cursor->offset] == '\n') {
-            ++cursor->line;
-            cursor->column = 1;
-        } else ++cursor->column;
+    ta_line_starts *lines = &cursor->lines[source];
+    if (lines->starts == NULL) {
+        size_t count = 1;
+        for (size_t at = 0; at < text.length; ++at) count += text.data[at] == '\n';
+        uint32_t *line_starts = ta_allocate(cursor->scratch, count * sizeof *line_starts, _Alignof(uint32_t));
+        if (line_starts == NULL) return false;
+        size_t line = 0;
+        line_starts[line++] = 0;
+        for (size_t at = 0; at < text.length; ++at)
+            if (text.data[at] == '\n') line_starts[line++] = (uint32_t)at + 1;
+        *lines = (ta_line_starts){line_starts, count};
     }
+    const uint32_t *line_starts = lines->starts;
+    if (offset > text.length) offset = (uint32_t)text.length;
+    size_t low = 0, high = lines->count; /* the last line start at or before offset */
+    while (high - low > 1) {
+        size_t middle = low + (high - low) / 2;
+        if (line_starts[middle] <= offset) low = middle;
+        else high = middle;
+    }
+    cursor->line = (uint32_t)low + 1;
+    cursor->column = offset - line_starts[low] + 1;
+    return true;
 }
 
 /* tinyscript.positions: each function's position sites, by instruction ordinal, with their line and
@@ -457,7 +485,10 @@ static bool ta_collect_positions(const ta_compilation *compilation, ta_program *
     for (const ta_position_site *site = program->positions; site != NULL; site = site->previous) sites[--index] = site;
     ta_buffer entry_buffer = {entry_bytes, (size_t)count * 25, 0};
     ta_writer entries = {&entry_buffer, false};
-    ta_source_cursor cursor = {.sources = compilation->sources};
+    ta_line_starts *lines = ta_allocate(program->scratch, compilation->source_count * sizeof *lines, _Alignof(ta_line_starts));
+    if (lines == NULL) return false;
+    for (uint32_t source = 0; source < compilation->source_count; ++source) lines[source] = (ta_line_starts){0};
+    ta_source_cursor cursor = {compilation->sources, program->scratch, lines, 0, 0};
     uint32_t entry_count = 0, written_function = 0;
     for (uint32_t function = 0; function < program->function_count; ++function) {
         ta_bytes code = program->functions[function].code;
@@ -475,7 +506,7 @@ static bool ta_collect_positions(const ta_compilation *compilation, ta_program *
             if (next < count && sites[next]->at == code.data + at) {
                 while (next + 1 < count && sites[next + 1]->at == code.data + at) ++next;
                 const ta_position_site *site = sites[next++];
-                ta_locate(&cursor, site->source, site->offset);
+                if (!ta_locate(&cursor, site->source, site->offset)) return false;
                 /* A wrapped source's first line starts after its wrapper's prefix. */
                 uint32_t at_column = cursor.column;
                 if (cursor.line == 1) {
@@ -548,7 +579,7 @@ static ta_tinyscript_status ta_invalid_request(ta_tinyscript_compile_result *res
     return TA_TINYSCRIPT_INVALID;
 }
 
-static ta_tinyscript_status ta_compile_program(const ta_compile_call *compile, ta_program **made)
+static ta_tinyscript_status ta_compile_parsed(const ta_compile_call *compile, ta_program **made, ta_tree_trees *trees)
 {
     ta_tinyscript_compiler *compiler = compile->compiler;
     const ta_tinyscript_compile_request *request = compile->request;
@@ -576,7 +607,7 @@ static ta_tinyscript_status ta_compile_program(const ta_compile_call *compile, t
     result->image.length = 0;
     result->diagnostic = (ta_tinyscript_diagnostic){0};
     ta_compilation compilation = {
-        .request = request, .source_count = request->source_count, .diagnostic = &result->diagnostic,
+        .request = request, .trees = trees, .source_count = request->source_count, .diagnostic = &result->diagnostic,
         .arena = {.data = request->workspace.data, .capacity = request->workspace.capacity},
         .wrapped = compile->wrapped,
     };
@@ -654,29 +685,18 @@ static ta_tinyscript_status ta_compile_program(const ta_compile_call *compile, t
         if (!ta_intern_string((ta_emitter){&at, &literals}, (ta_string_request){.literal = b->literal}, &offset)) return compilation.status;
         b->bits |= offset;
     }
-    /* The tree of the source whose functions lower from it (lower-tree.h), one source at a time, for
-     * the definitions and then for the generic entries of nested functions. */
-    ta_tree_source held = {0};
-    const ta_tree_unit unit = {&compilation, compiler, &held};
+    const ta_tree_unit unit = {&compilation, compiler};
     bool lowered = ta_inventory_closures(&compilation, program) && ta_size_definitions(program) &&
         ta_compile_functions(&compilation, program, &unit) && ta_compile_initializers(&compilation, program, &unit) &&
         ta_build_dispatch(&compilation, &unit, program);
     ta_library_causes causes = {asked, UINT32_MAX};
-    if (!lowered) {
-        ta_tree_release(&held);
-        return ta_library_refusal(&compilation, program, &causes);
-    }
+    if (!lowered) return ta_library_refusal(&compilation, program, &causes);
     if ((program->dispatch && (!ta_build_descriptor_driver(program) || !ta_build_own_value_driver(program) || !ta_build_iterable_driver(program))) ||
-        !ta_reserve_sources(&compilation, program, compilation.source_count + 1)) {
-        ta_tree_release(&held);
+        !ta_reserve_sources(&compilation, program, compilation.source_count + 1))
         return compilation.status != TA_TINYSCRIPT_OK ? compilation.status : TA_TINYSCRIPT_LIMIT;
-    }
     causes.visitor_source = compilation.source_count;
-    if (!ta_build_visitors(&unit, program) || (program->dispatch && !ta_build_coercion_driver(&compilation, program))) {
-        ta_tree_release(&held);
+    if (!ta_build_visitors(&unit, program) || (program->dispatch && !ta_build_coercion_driver(&compilation, program)))
         return ta_library_refusal(&compilation, program, &causes);
-    }
-    ta_tree_release(&held);
     /* A call names its target in a two-byte LEB operand, intrinsics first:
      * the image format's limit. */
     if (program->function_count + program->intrinsic_count >= (1u << 14)) {
@@ -729,6 +749,15 @@ static ta_tinyscript_status ta_compile_program(const ta_compile_call *compile, t
 
 /* An early error in a module only an import() reaches rejects that import() when it runs, which is
  * not built: the program is refused, not reported invalid. */
+/* A compile, with the trees its scans and its lowering keep parsed (lower-tree.h) freed once it ends. */
+static ta_tinyscript_status ta_compile_program(const ta_compile_call *compile, ta_program **made)
+{
+    ta_tree_trees trees = {0};
+    ta_tinyscript_status status = ta_compile_parsed(compile, made, &trees);
+    ta_tree_release(&trees);
+    return status;
+}
+
 static ta_tinyscript_status ta_compile_module(const ta_compile_call *compile)
 {
     ta_program *program = NULL;

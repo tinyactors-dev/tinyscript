@@ -103,7 +103,6 @@ ta_emission_mark ta_mark_emission(const ta_body *body)
         .arena_used = program->scratch->used, .code_length = program->code.length, .data_length = program->data.length,
         .calls = program->calls, .positions = program->positions, .intrinsic_count = program->intrinsic_count, .layouts = program->layouts,
         .argument_slot_count = body->argument_slot_count,
-        .live_temporary_count = body->live_temporary_count,
         .local_count = body->function->local_count,
         .temporary_slots = {body->temporary_slots[0], body->temporary_slots[1], body->temporary_slots[2], body->temporary_slots[3]},
         .input_memory = program->input_memory, .export_memory = program->export_memory,
@@ -128,11 +127,11 @@ void ta_restore_emission(ta_body *body, const ta_emission_mark *mark)
     program->positions = mark->positions;
     program->input_memory = mark->input_memory;
     program->export_memory = mark->export_memory;
-ta_release_temporaries(body, mark->live_temporary_count);
-for (uint32_t slot = body->function->parameter_count + mark->local_count;
-     slot < body->function->parameter_count + body->function->local_count; ++slot) body->free_locals[slot] = false;
-body->function->local_count = mark->local_count;
-ta_copy(body->temporary_slots, mark->temporary_slots, sizeof body->temporary_slots);
+    body->function->local_count = mark->local_count;
+    /* A block of local types taken after the mark goes with the arena's part the mark gives back. */
+    if ((uintptr_t)body->function->more_local_types >= (uintptr_t)(program->scratch->data + mark->arena_used))
+        body->function->more_local_types = NULL;
+    ta_copy(body->temporary_slots, mark->temporary_slots, sizeof body->temporary_slots);
     body->argument_slot_count = mark->argument_slot_count;
     while (program->layouts != mark->layouts) {
         const ta_image_layout *retired = program->layouts;
@@ -239,21 +238,32 @@ bool ta_describe_callable(ta_emitter at, const ta_function *source, ta_function 
     return ta_intern_string(at, (ta_string_request){.literal = name}, &entry->name_offset);
 }
 
-uint32_t ta_frame_local(ta_function *fn, uint8_t type)
+bool ta_append_local_type(ta_arena *arena, ta_function *fn, uint8_t type)
 {
-    uint32_t slot = fn->parameter_count + fn->local_count;
-    if (slot >= TA_MAX_LOCALS) return UINT32_MAX;
-    fn->local_types[fn->local_count++] = type;
-    return slot;
+    uint32_t index = fn->local_count;
+    if (fn->parameter_count + index >= TA_MAX_LOCALS) return fn->frame_full = true, false;
+    if (index < TA_INLINE_LOCAL_TYPES) {
+        fn->local_types[index] = type;
+    } else {
+        if (fn->more_local_types == NULL)
+            fn->more_local_types = ta_allocate(arena, TA_MAX_LOCALS - TA_INLINE_LOCAL_TYPES, 1);
+        if (fn->more_local_types == NULL) return false;
+        fn->more_local_types[index - TA_INLINE_LOCAL_TYPES] = type;
+    }
+    ++fn->local_count;
+    return true;
 }
 
-void ta_release_temporaries(ta_body *body, uint32_t count)
+uint8_t ta_local_type(const ta_function *fn, uint32_t index)
 {
-    uint32_t top = body->function->parameter_count + body->function->local_count;
-    while (body->live_temporary_count > count) {
-        uint16_t slot = body->live_temporaries[--body->live_temporary_count];
-        if (slot < top) body->free_locals[slot] = true;
-    }
+    return index < TA_INLINE_LOCAL_TYPES ? fn->local_types[index] : fn->more_local_types[index - TA_INLINE_LOCAL_TYPES];
+}
+
+uint32_t ta_frame_local(ta_arena *arena, ta_function *fn, uint8_t type)
+{
+    uint32_t slot = fn->parameter_count + fn->local_count;
+    if (!ta_append_local_type(arena, fn, type)) return UINT32_MAX;
+    return slot;
 }
 
 

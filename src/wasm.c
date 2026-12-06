@@ -469,6 +469,7 @@ static bool ta_validate_instruction(ta_validation *state, ta_instruction *instru
                     case TA_INTRINSIC_CALL_UNARY: instruction->register_opcode = TA_REG_CALL_UNARY; break;
                     case TA_INTRINSIC_VALUE_ADD: instruction->register_opcode = TA_REG_VALUE_ADD; break;
                     case TA_INTRINSIC_VALUE_ARITHMETIC: instruction->register_opcode = TA_REG_VALUE_ARITHMETIC; break;
+                    case TA_INTRINSIC_VALUE_RELATIONAL: instruction->register_opcode = TA_REG_VALUE_RELATIONAL; break;
                     case TA_INTRINSIC_VALUE_NUMBER: instruction->register_opcode = TA_REG_BOX_NUMBER; break;
                     case TA_INTRINSIC_VALUE_DEFAULT: instruction->register_opcode = TA_REG_DEFAULT; break;
                     case TA_INTRINSIC_VALUE_NUMERIC_PLUS: case TA_INTRINSIC_VALUE_TO_NUMBER: instruction->register_opcode = TA_REG_TO_NUMBER; break;
@@ -664,15 +665,26 @@ static uint32_t ta_label_destination(const ta_validation *state, uint32_t openin
 static bool ta_decode_body(ta_input *input, ta_validation *state, ta_arena *arena)
 {
     ta_prepared_function *function = state->function;
-    function->local_count = function->type->count;
-    ta_copy(function->local_types, function->type->arguments, function->type->count);
-    uint32_t runs = ta_unsigned(input);
+    /* Its locals' types, exactly as many as it declares: the runs are read once to count them. */
+    size_t start = input->position;
+    uint32_t runs = ta_unsigned(input), total = function->type->count;
     if (runs > TA_MAX_LOCALS) return false;
     for (uint32_t run = 0; run < runs; ++run) {
         uint32_t count = ta_unsigned(input);
+        if (!ta_value_type(ta_byte(input)) || count > TA_MAX_LOCALS - total) return false;
+        total += count;
+    }
+    uint8_t *types = input->failed ? NULL : ta_allocate(arena, total ? total : 1, 1);
+    if (types == NULL) return false;
+    input->position = start;
+    function->local_types = types;
+    function->local_count = function->type->count;
+    ta_copy(types, function->type->arguments, function->type->count);
+    runs = ta_unsigned(input);
+    for (uint32_t run = 0; run < runs; ++run) {
+        uint32_t count = ta_unsigned(input);
         uint8_t type = ta_byte(input);
-        if (!ta_value_type(type) || count > TA_MAX_LOCALS - function->local_count) return false;
-        while (count-- != 0) function->local_types[function->local_count++] = type;
+        while (count-- != 0) types[function->local_count++] = type;
         function->frame_width = function->local_count;
     }
     if (input->failed) return false;
@@ -812,7 +824,7 @@ static bool ta_custom_section(ta_input *section, ta_tinyscript_module *module)
     if (ta_equal(name, ta_text("tinyscript.intrinsics"))) {
         /* The families its program can reach, as bits (d-intrinsic-families); an image without the
          * section builds every family. Each version knows the bits TA_FAMILIES_KNOWN gives it (1: typed
-         * and proxy, 2: and the collections, 3: and Date, 4: and web), so an older image builds the families it
+         * and proxy, 2: and the collections, 3: and Date, 4: and web, 5: and URL), so an older image builds the families it
          * could not name; a bit its version does not know refuses the image. */
         uint8_t version = ta_byte(section);
         if (module->families_known || version < 1 || version > TA_FAMILIES_VERSION) return false;

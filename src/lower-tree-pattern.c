@@ -75,7 +75,7 @@ static uint32_t ta_pattern_local(ta_pattern_walk *walk, uint8_t type)
     if (walk->shared) {
         for (uint32_t i = 0; i < lowering->collection_slot_count; ++i) {
             uint32_t shared = lowering->collection_slots[i];
-            if (!(walk->shared_used & (1u << i)) && function->local_types[shared - function->parameter_count] == type) {
+            if (!(walk->shared_used & (1u << i)) && ta_local_type(function, shared - function->parameter_count) == type) {
                 walk->shared_used |= 1u << i;
                 return shared;
             }
@@ -83,20 +83,20 @@ static uint32_t ta_pattern_local(ta_pattern_walk *walk, uint8_t type)
         if (lowering->collection_slot_count >= TA_TREE_COLLECTION_SLOTS) return ta_tree_frame_full(lowering);
         if (function->parameter_count + function->local_count >= TA_MAX_LOCALS) return ta_tree_frame_full(lowering);
         slot = function->parameter_count + function->local_count;
-        function->local_types[function->local_count++] = type;
+        if (!ta_append_local_type(lowering->program->scratch, function, type)) return ta_tree_frame_full(lowering);
         walk->shared_used |= 1u << lowering->collection_slot_count;
         lowering->collection_slots[lowering->collection_slot_count++] = slot;
         return slot;
     }
     for (uint32_t i = 0; i < lowering->spare_count && slot == UINT32_MAX; ++i)
-        if (function->local_types[lowering->spare[i] - function->parameter_count] == type) {
+        if (ta_local_type(function, lowering->spare[i] - function->parameter_count) == type) {
             slot = lowering->spare[i];
             lowering->spare[i] = lowering->spare[--lowering->spare_count];
         }
     if (slot == UINT32_MAX) {
         if (function->parameter_count + function->local_count >= TA_MAX_LOCALS) return ta_tree_frame_full(lowering);
         slot = function->parameter_count + function->local_count;
-        function->local_types[function->local_count++] = type;
+        if (!ta_append_local_type(lowering->program->scratch, function, type)) return ta_tree_frame_full(lowering);
     }
     if (walk->taken_count < TA_TREE_SPARE) walk->taken[walk->taken_count++] = slot;
     return slot;
@@ -909,19 +909,21 @@ static uint32_t ta_pattern_key(ta_pattern_walk *walk, ta_pattern_frame *frame, c
 }
 
 /* The object rest: a copy of the source's own enumerable properties without the keys the pattern
- * named before it (14.3.3.3, CopyDataProperties). */
+ * named before it (14.3.3.3, CopyDataProperties), made by the hidden native OBJECT_REST from the list
+ * [source, excluded keys...], which skips those keys before it reads them. */
 static bool ta_pattern_object_rest(ta_pattern_walk *walk, const ta_pattern_frame *frame, uint32_t slot)
 {
     ta_ir *ir = walk->ir;
-    uint32_t copied[] = {ta_pattern_intrinsic(walk, (ta_pattern_call_fields){TA_INTRINSIC_OBJECT_LITERAL, TA_RECORD, (ta_ir_children){0}}),
-                         ta_pattern_get(walk, frame->source, TA_DYNAMIC)};
-    ta_ir_attach(ir, frame->list, ta_pattern_set(walk, (ta_pattern_store){slot, TA_DYNAMIC, ta_pattern_intrinsic(walk, (ta_pattern_call_fields){TA_INTRINSIC_OBJECT_SPREAD, TA_RECORD, (ta_ir_children){copied, 2}})}));
-    for (uint32_t index = 0; index < frame->key_count; ++index) {
-        uint32_t removed[] = {ta_pattern_get(walk, slot, TA_DYNAMIC), ta_pattern_get(walk, walk->keys[frame->first_key + index], TA_DYNAMIC),
-                              ta_pattern_boolean(walk, 1)};
-        ta_ir_attach(ir, frame->list, ta_ir_drop(ir, (ta_ir_drop_fields){.value =
-            ta_pattern_intrinsic(walk, (ta_pattern_call_fields){TA_INTRINSIC_PROPERTY_DELETE, TA_BOOLEAN, (ta_ir_children){removed, 3}})}));
+    uint32_t list = ta_pattern_intrinsic(walk, (ta_pattern_call_fields){TA_INTRINSIC_ARRAY_NEW, TA_ARRAY, (ta_ir_children){0}});
+    for (uint32_t index = 0; index <= frame->key_count; ++index) {
+        uint32_t appended[] = {list, index == 0 ? ta_pattern_get(walk, frame->source, TA_DYNAMIC) :
+            ta_pattern_get(walk, walk->keys[frame->first_key + index - 1], TA_DYNAMIC)};
+        list = ta_pattern_intrinsic(walk, (ta_pattern_call_fields){TA_INTRINSIC_ARRAY_APPEND, TA_ARRAY, (ta_ir_children){appended, 2}});
     }
+    uint32_t boxed = ta_ir_box(ir, list, walk->site);
+    uint32_t made = boxed ? ta_tree_native(walk->lowering, &(ta_tree_native_call){TA_NATIVE_OBJECT_REST, 1, walk->site, &boxed}) : 0;
+    if (made == 0) return false;
+    ta_ir_attach(ir, frame->list, ta_pattern_set(walk, (ta_pattern_store){slot, TA_DYNAMIC, made}));
     return true;
 }
 
@@ -1192,7 +1194,7 @@ uint32_t ta_tree_collection_source(ta_tree_lowering *lowering)
     ta_function *function = lowering->body->function;
     if (function->parameter_count + function->local_count >= TA_MAX_LOCALS) return ta_tree_frame_full(lowering);
     uint32_t slot = function->parameter_count + function->local_count;
-    function->local_types[function->local_count++] = TA_DYNAMIC;
+    if (!ta_append_local_type(lowering->program->scratch, function, TA_DYNAMIC)) return ta_tree_frame_full(lowering);
     lowering->collection_source = slot + 1;
     return slot;
 }

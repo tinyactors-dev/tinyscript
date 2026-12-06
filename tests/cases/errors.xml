@@ -4,14 +4,40 @@
     <command args="run --max-memory 12X tests/conversions.js"><exit>failure</exit></command>
   </case>
   <case id="locals-limit">
-    <description>A function past its 256 frame locals is refused as a LIMIT that names them, not as an unlowered construct.</description>
+    <description>A function takes as many locals as a frame holds (4096): one with 300 runs, one with 4000 runs, and one past them is refused as a LIMIT that names them, not as an unlowered construct.</description>
     <file name="locals.js">
 function sum(t) {
 <repeat count="300">const x<i/> = t + <i/>;
 </repeat>return x0 + x299; }
 console.log(sum(1));
     </file>
-    <command args="run locals.js"><exit>any</exit><contains stream="output">a function needs more than 256 locals</contains></command>
+    <file name="wide.js">
+function sum(t) { let <repeat count="4000">x<i/> = t + <i/>, </repeat>last = t; return x0 + x3999 + last; }
+console.log(sum(1));
+    </file>
+    <file name="past.js">
+function sum(t) { let <repeat count="4200">x<i/> = t, </repeat>last = t; return x0 + last; }
+console.log(sum(1));
+    </file>
+    <command args="run locals.js"><stdout>301</stdout></command>
+    <command args="run wide.js"><stdout>4002</stdout></command>
+    <command args="run past.js"><exit>failure</exit><contains stream="output">a function needs more than 4096 locals</contains></command>
+  </case>
+  <case id="many-statements">
+    <description>A function body or a module's top level with 5000 statements lowers: each statement's value waits on the lowering's value stack, which grows as it fills.</description>
+    <file name="body.js">
+function sum(t) { let s = 0;
+<repeat count="5000">s += t + <i/>;
+</repeat>return s; }
+console.log(sum(1));
+    </file>
+    <file name="top.js">
+let s = 0;
+<repeat count="5000">s += <i/>;
+</repeat>console.log(s);
+    </file>
+    <command args="run body.js"><stdout>12502500</stdout></command>
+    <command args="run top.js"><stdout>12497500</stdout></command>
   </case>
   <case id="assertion-invalid-and">
     <description>What TypeScript's type parser takes for the type and then rejects is a syntax error, not an operator: &amp; the type cannot use.</description>
@@ -81,8 +107,8 @@ console.log(a as Foo &lt; b);
   </case>
   <case id="planned-global">
     <description>A planned global is absent to feature detection and refused, by name, where it is used.</description>
-    <file name="planned.js">export function main() { try { BigUint64Array.of(1); } catch (error) { return 1; } return 2; }</file>
-    <command args="run planned.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: BigUint64Array</contains></command>
+    <file name="planned.js">export function main() { try { DisposableStack.from(1); } catch (error) { return 1; } return 2; }</file>
+    <command args="run planned.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: DisposableStack</contains></command>
   </case>
   <case id="this-parameter-arrow">
     <description>An arrow function has no 'this' parameter: a syntax error.</description>
@@ -128,11 +154,26 @@ eval("2");
     <description>A built-in's refusal carries its reason too.</description>
     <file name="collection.js">export function main() { const Collection = Map; const entries = { [Symbol.iterator]() { return [[1, 2]][Symbol.iterator](); } }; return new Collection(entries).size; }</file>
     <command args="run collection.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: a collection built from an iterable other than an array, a collection of its kind or a string</contains></command>
-  </case><case id="index-getter-refusals"><description>A built-in that would read an array's index getter from C refuses by name; it never traps or answers without calling the getter: at, includes, a Set built from the array, an iterator's next() and entries(), Array.from.</description><file name="at.js">const lines = [10, 20]; Object.defineProperty(lines, "0", { get() { return 15; } }); console.log(lines.at(0));</file><file name="includes.js">const lines = [10, 20]; Object.defineProperty(lines, "0", { get() { return 15; } }); console.log(lines.includes(15));</file><file name="set.js">const lines = [10, 20]; Object.defineProperty(lines, "0", { get() { return 15; } }); console.log(new Set(lines).size);</file><file name="next.js">const lines = [10, 20]; Object.defineProperty(lines, "0", { get() { return 15; } }); console.log(lines.values().next().value);</file><file name="entries.js">const lines = [10, 20]; Object.defineProperty(lines, "0", { get() { return 15; } }); console.log([...lines.entries()].length);</file><file name="from.js">const lines = [10, 20]; Object.defineProperty(lines, "0", { get() { return 15; } }); console.log(Array.from(lines).length);</file><command args="run at.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: a built-in reading an index getter</contains></command><command args="run includes.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: an array search over an index getter</contains></command><command args="run set.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: a collection built from an index getter</contains></command><command args="run next.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: an iterator's next() over an index getter</contains></command><command args="run entries.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: an entries iterator over an index getter</contains></command><command args="run from.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: an iterator's next() over an index getter</contains></command></case>
+  </case><case id="index-getter-refusals"><description>A built-in that would read an array's index getter from C refuses by name; it never traps or answers without calling the getter: at, includes, and a Set built from the array.</description><file name="at.js">const lines = [10, 20]; Object.defineProperty(lines, "0", { get() { return 15; } }); console.log(lines.at(0));</file><file name="includes.js">const lines = [10, 20]; Object.defineProperty(lines, "0", { get() { return 15; } }); console.log(lines.includes(15));</file><file name="set.js">const lines = [10, 20]; Object.defineProperty(lines, "0", { get() { return 15; } }); console.log(new Set(lines).size);</file><command args="run at.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: a built-in reading an index getter</contains></command><command args="run includes.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: an array search over an index getter</contains></command><command args="run set.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: a collection built from an index getter</contains></command></case>
   <case id="weakref-property-refusal">
     <description>A WeakRef holds no own property yet: a write of one is refused by name, never a trap of the engine.</description>
     <file name="weakref.js">const session = { id: 7 }; const ref = new WeakRef(session); ref.label = "session"; console.log(ref.label);</file>
     <command args="run --script weakref.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: an own property of a WeakRef</contains></command>
+  </case>
+  <case id="url-search-params-foreach-refusal">
+    <description>URLSearchParams's forEach calls guest code, which a native does not: refused by name until it runs on the native driver (p2-native-builtins).</description>
+    <file name="for-each.js"><![CDATA[const filters = new URLSearchParams("status=open&tag=urgent"); filters.forEach((value, name) => console.log(name, value));]]></file>
+    <command args="run --script for-each.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: URLSearchParams's forEach, which calls guest code</contains></command>
+  </case>
+  <case id="url-search-params-iterator-refusal">
+    <description>URLSearchParams's entries, keys and values are refused by name until its iterators are built (p2-web-platform).</description>
+    <file name="entries.js">const filters = new URLSearchParams("status=open"); console.log(filters.entries());</file>
+    <command args="run --script entries.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: URLSearchParams's iterators</contains></command>
+  </case>
+  <case id="url-search-params-iterable-refusal">
+    <description>A URLSearchParams made from an iterable other than an array or a URLSearchParams (here a Map) is refused by name until the iterable is read on the native driver (p2-web-platform).</description>
+    <file name="iterable.js">const filters = new URLSearchParams(new Map([["status", "open"]])); console.log(filters.toString());</file>
+    <command args="run --script iterable.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: a URLSearchParams made from an iterable other than an array or a URLSearchParams</contains></command>
   </case>
   <case id="proxy-for-in">
     <description>A for-in over a Proxy is refused by name until its traps run in guest code, never a trap of the engine.</description>
@@ -1474,5 +1515,23 @@ console.log(c, -1 &lt;!--x
 , eval("1 &lt;!-- c\n + 1"));</file>
     <command args="run --script html.js"><stdout>2 -1 2</stdout></command>
     <command args="run html.js"><exit>failure</exit><contains stream="stderr">html.js:2:1: syntax error: an HTML-like comment in a module</contains></command>
+  </case>
+  <case id="to-primitive-guest-native">
+    <description>A native that converts an object whose Symbol.toPrimitive is a guest function refuses, naming it, as it refuses a guest valueOf or toString, never a trap of the engine.</description>
+    <file name="to-primitive.js">"use strict";
+console.log(new Uint8Array(4).at({ [Symbol.toPrimitive]: function () { return 0; } }));</file>
+    <command args="run --script to-primitive.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: converting an object whose Symbol.toPrimitive is guest code, where no guest frame runs it</contains></command>
+  </case>
+  <case id="to-primitive-guest-max">
+    <description>Math.max converts an object whose Symbol.toPrimitive is a guest function on a guest frame, never a trap of the engine.</description>
+    <file name="to-primitive.js">"use strict";
+console.log(Math.max({ [Symbol.toPrimitive]: function () { return 0; } }));</file>
+    <command args="run --script to-primitive.js"><stdout>0</stdout></command>
+  </case>
+  <case id="to-primitive-not-callable">
+    <description>A Symbol.toPrimitive that is neither undefined nor callable is a TypeError (GetMethod), never a trap of the engine.</description>
+    <file name="to-primitive.js">"use strict";
+try { new Uint8Array(4).at({ [Symbol.toPrimitive]: 5 }); } catch (error) { console.log(error.name); }</file>
+    <command args="run --script to-primitive.js"><stdout>TypeError</stdout></command>
   </case>
 </cases>

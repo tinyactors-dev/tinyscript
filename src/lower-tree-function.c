@@ -26,16 +26,16 @@ static uint32_t ta_tree_add_local(ta_tree_lowering *lowering, uint32_t binding, 
      * the class ended), before a new one. */
     uint32_t slot = UINT32_MAX;
     for (uint32_t i = 0; i < lowering->spare_count && slot == UINT32_MAX; ++i)
-        if (function->local_types[lowering->spare[i] - function->parameter_count] == type) {
+        if (ta_local_type(function, lowering->spare[i] - function->parameter_count) == type) {
             slot = lowering->spare[i];
             lowering->spare[i] = lowering->spare[--lowering->spare_count];
         }
     if (slot == UINT32_MAX) {
         slot = function->parameter_count + function->local_count;
         if (slot >= TA_MAX_LOCALS) return ta_tree_frame_full(lowering);
-        function->local_types[function->local_count++] = type;
+        if (!ta_append_local_type(lowering->program->scratch, function, type)) return ta_tree_frame_full(lowering);
     }
-    lowering->locals[lowering->local_count++] = (ta_tree_local){binding, slot, TA_DYNAMIC, cell};
+    if (!ta_tree_add_entry(lowering, (ta_tree_local){binding, slot, TA_DYNAMIC, cell})) return UINT32_MAX;
     return slot;
 }
 
@@ -250,13 +250,20 @@ static uint32_t ta_tree_capture(ta_tree_lowering *lowering, const ta_tree_closur
      * its parent's [[GetPrototypeOf]]) and the cell of its instance fields' list (class.fields), when
      * the class has fields. */
     static const char *const frame_names[6] = {"this", "new.target", "arguments", "super.home", "super.callee", "class.fields"};
-    for (uint32_t which = 0; fn->arrow && which < 6; ++which) {
+    for (uint32_t which = 0; (fn->arrow || fn->eval_frame) && which < 6; ++which) {
         if (!ta_lexical_uses(lowering->program, fn, ta_text(frame_names[which]))) continue;
         uint32_t kept = which == 0 ? lowering->this_cell : which == 1 ? lowering->new_target_cell :
             which == 2 ? lowering->arguments_cell : which == 3 ? lowering->home_cell :
             which == 4 ? lowering->callee_cell : lowering->instance_fields_cell;
         uint32_t cell = 0;
-        if (kept != 0) cell = ta_tree_cell_handle(lowering, kept - 1);
+        /* A direct eval's code: a cell holding its records index, which ta_direct_eval_link swaps for
+         * the caller's cell; a name its caller did not pass is not captured (an early error where read). */
+        const ta_wrapped_function *wrapped = &lowering->compilation->wrapped;
+        uint32_t record = which == 2 ? wrapped->arguments_record : which == 1 ? wrapped->new_target_record : 0;
+        if (fn->eval_frame && !fn->arrow) {
+            if (record == 0) continue;
+            cell = ta_tree_cell_new(lowering, ta_ir_box(ir, ta_ir_f64_const(ir, (ta_ir_f64_const_fields){.f64 = (double)(record - 1)}), 0));
+        } else if (kept != 0) cell = ta_tree_cell_handle(lowering, kept - 1);
         else if (which == 5) {
             cell = ta_tree_instance_fields_cell(lowering);
             if (cell == 0) continue; /* The class has no instance fields. */
@@ -494,7 +501,7 @@ static uint32_t ta_tree_rest_array(ta_tree_lowering *lowering, uint32_t index, u
     ta_function *function = lowering->body->function;
     uint32_t list = function->parameter_count + function->local_count;
     if (list >= TA_MAX_LOCALS) return 0;
-    function->local_types[function->local_count++] = TA_ARRAY;
+    if (!ta_append_local_type(lowering->program->scratch, function, TA_ARRAY)) return 0;
     ta_tree_prologue_add(lowering, prologue, ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = list, .variable = TA_ARRAY,
         .value = ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_ARRAY_NEW, .type = TA_ARRAY})}));
     uint32_t arity = lowering->body->program->arity;
@@ -748,7 +755,7 @@ static bool ta_tree_parameter_environment(ta_tree_lowering *lowering, const tiny
         ta_function *function = lowering->body->function;
         uint32_t slot = function->parameter_count + function->local_count;
         if (slot >= TA_MAX_LOCALS) return false;
-        function->local_types[function->local_count++] = TA_BOOLEAN;
+        if (!ta_append_local_type(lowering->program->scratch, function, TA_BOOLEAN)) return false;
         uint32_t handle = ta_tree_cell_handle(lowering, local->slot);
         uint32_t value = ta_ir_call_intrinsic(&lowering->ir, (ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_CELL_READ,
             .type = TA_DYNAMIC, .arguments = {&handle, 1}});
@@ -765,7 +772,7 @@ static uint32_t ta_tree_frame_slot(ta_tree_lowering *lowering, uint8_t type)
     ta_function *function = lowering->body->function;
     if (function->parameter_count + function->local_count >= TA_MAX_LOCALS) return ta_tree_frame_full(lowering);
     uint32_t slot = function->parameter_count + function->local_count;
-    function->local_types[function->local_count++] = type;
+    if (!ta_append_local_type(lowering->program->scratch, function, type)) return ta_tree_frame_full(lowering);
     return slot;
 }
 
@@ -885,7 +892,7 @@ bool ta_tree_prologue(ta_tree_lowering *lowering, const tinyparse_tree_cursor_st
     const ta_lexical *lexical = body_of->lexical;
     for (uint32_t i = 0; lexical && i < lexical->capture_count; ++i) {
         ta_bytes name = lexical->captures[i].name;
-        uint32_t *frame_cell = !lexical->arrow ? NULL : ta_equal(name, ta_text("this")) ? &lowering->this_cell :
+        uint32_t *frame_cell = !lexical->arrow && !lexical->eval_frame ? NULL : ta_equal(name, ta_text("this")) ? &lowering->this_cell :
             ta_equal(name, ta_text("new.target")) ? &lowering->new_target_cell :
             ta_equal(name, ta_text("arguments")) ? &lowering->arguments_cell :
             ta_equal(name, ta_text("super.home")) ? &lowering->home_cell :
@@ -909,8 +916,7 @@ bool ta_tree_prologue(ta_tree_lowering *lowering, const tinyparse_tree_cursor_st
     uint32_t scope = resolved->functions[lowering->function].scope;
     for (uint32_t binding = resolved->scopes[scope].first_binding; binding != TA_RESOLVE_NONE; binding = resolved->bindings[binding].next) {
         if (resolved->bindings[binding].kind != TA_BIND_SELF || resolved->scopes[scope].kind == TA_SCOPE_CLASS) continue;
-        if (!body_of->generic_source || lowering->local_count >= TA_MAX_LOCALS) return false;
-        lowering->locals[lowering->local_count++] = (ta_tree_local){binding, callee, TA_DYNAMIC, false};
+        if (!body_of->generic_source || !ta_tree_add_entry(lowering, (ta_tree_local){binding, callee, TA_DYNAMIC, false})) return false;
     }
     /* A captured parameter or name moves into a cell holding its value, read through it from here on;
      * a parameter in the parameters' dead zone, into an uninitialized cell (ta_tree_parameters). */
@@ -921,7 +927,7 @@ bool ta_tree_prologue(ta_tree_lowering *lowering, const tinyparse_tree_cursor_st
         ta_function *function = lowering->body->function;
         uint32_t slot = function->parameter_count + function->local_count;
         if (slot >= TA_MAX_LOCALS) return false;
-        function->local_types[function->local_count++] = TA_BOOLEAN;
+        if (!ta_append_local_type(lowering->program->scratch, function, TA_BOOLEAN)) return false;
         bool dead = resolved->bindings[local->binding].kind == TA_BIND_PARAMETER &&
             resolved->bindings[local->binding].start >= lowering->parameter_zone;
         uint32_t argument = dead ? 0 : ta_ir_local_get(ir, (ta_ir_local_get_fields){.local = local->slot, .type = local->type});
@@ -1321,9 +1327,9 @@ uint32_t ta_tree_dispatch_entry(ta_tree_lowering *lowering)
     ta_body *body = lowering->body;
     const ta_function *function = body->function;
     uint32_t arity = program->arity;
-    if (function->parameter_count > arity || arity + 3 > TA_MAX_LOCALS || !ta_address_definition(program, body->owner)) return 0;
+    if (function->parameter_count > arity || arity + 3 > TA_MAX_OPERANDS || !ta_address_definition(program, body->owner)) return 0;
     ta_ir *ir = &lowering->ir;
-    uint32_t arguments[TA_MAX_LOCALS + 3];
+    uint32_t arguments[TA_MAX_OPERANDS + 3];
     arguments[0] = ta_ir_i64_const(ir, (ta_ir_i64_const_fields){.i64 = ta_tag_prefix(TA_VOID), .type = TA_DYNAMIC});
     arguments[1] = ta_ir_box(ir, ta_ir_i32_const(ir, (ta_ir_i32_const_fields){.i32 = (int32_t)(TA_FIRST_GUEST_SLOT + body->owner),
         .type = TA_FUNCTION}), 0);
@@ -1354,11 +1360,11 @@ static bool ta_tree_meta_property(ta_tree_lowering *lowering, ta_tree_frame *fra
         return ta_tree_push(lowering, ta_tree_import_meta(lowering, ta_tree_site(lowering, &frame->node)));
     }
     if (ta_symbol(lowering->syntax, cursor) != TA_GRAMMAR_kw_new) return false;
-    /* Eval code is global code: new.target there, or in an arrow of it, is an early error (19.2.1.1). */
-    if (ta_tree_eval_code(lowering, true))
-        return lowering->compilation->wrapped.direct ? /* The caller's new.target: not passed yet. */
-            ta_tree_unsupported(lowering, &frame->node, "new.target in a direct eval's code") :
-            ta_tree_early_error(lowering, &frame->node, "new.target outside a function");
+    /* Eval code is global code: new.target there, or in an arrow of it, is an early error (19.2.1.1),
+     * unless the code is a direct eval's in a function, whose new.target it reads (ta_tree_new_target). */
+    if (ta_tree_eval_code(lowering, true) &&
+        !(lowering->compilation->wrapped.direct && lowering->compilation->wrapped.new_target_record))
+        return ta_tree_early_error(lowering, &frame->node, "new.target outside a function");
     uint32_t value = ta_tree_new_target(lowering);
     if (value == 0) return ta_tree_unsupported(lowering, &frame->node, "new.target here is not lowered yet");
     frame->visit = TA_TREE_NONE;

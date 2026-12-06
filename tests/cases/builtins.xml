@@ -167,11 +167,19 @@ console.log(many("ab", new Set([1, 2])), [...[...new Set("abca")].map((c) =&gt; 
     <command args="run backtrack.js"><stdout>true z true</stdout></command>
   </case><case id="long-join"><description>The CLI's program heap grows from its allocator, and a long join copies each unit once per level: strings of hundreds of kilobytes beside each other, and joins of 300,000 parts, as Node gives them.</description><file name="long-join.js">const parts = Array(300000).fill("ab"); console.log("ab".repeat(100000).length, "x".repeat(200000).length, parts.join("").length, parts.join(", ").length, new Float64Array(100000).fill(1.5).join().length);</file><command args="run long-join.js"><stdout>200000 200000 600000 1199998 399999</stdout></command></case>
   <case id="proxy-rest">
-    <description>An object spread or rest of a Proxy is refused, not trapped: its ownKeys and getOwnPropertyDescriptor traps are guest calls.</description>
-    <file name="proxy-rest.js">const p = new Proxy({a: 1}, {}); const {a, ...rest} = p; console.log(a, rest);</file>
+    <description>An object spread and an object rest of a Proxy run its ownKeys, getOwnPropertyDescriptor and get traps in Node's order, and a rest skips the keys its pattern named before reading them: an excluded getter runs once, as in Node.</description>
+    <file name="proxy-rest.js">const log = []; const order = new Proxy({ id: 1, total: 2 }, { ownKeys: (t) =&gt; { log.push("ownKeys"); return Reflect.ownKeys(t); }, getOwnPropertyDescriptor: (t, k) =&gt; { log.push("describe " + k); return Reflect.getOwnPropertyDescriptor(t, k); }, get: (t, k) =&gt; { log.push("get " + String(k)); return t[k]; } }); const { id, ...rest } = order; const copy = { ...order }; const payment = { get status() { log.push("status"); return "paid"; }, amount: 5 }; const { status, ...others } = payment; console.log(id, JSON.stringify(rest), JSON.stringify(copy), status, JSON.stringify(others)); console.log(log.join(", "));</file>
     <command args="run proxy-rest.js">
+      <stdout>1 {"total":2} {"id":1,"total":2} paid {"amount":5}
+get id, ownKeys, describe total, get total, ownKeys, describe id, get id, describe total, get total, status</stdout>
+    </command>
+  </case>
+  <case id="proxy-to-primitive">
+    <description>Converting a Proxy to a primitive (a template, a concatenation, String, a comparison) is refused by name, not trapped: ToPrimitive reads its methods through its traps.</description>
+    <file name="proxy-text.js">const order = new Proxy({ id: 1 }, { get: (t, k) =&gt; k === "toString" ? () =&gt; "order 1" : t[k] }); console.log(`${order}`);</file>
+    <command args="run proxy-text.js">
       <exit>failure</exit>
-      <contains stream="stderr" line="true">tinyscript: unsupported runtime operation: an object spread or rest of a Proxy (its ownKeys and getOwnPropertyDescriptor traps are guest calls)</contains>
+      <contains stream="stderr" line="true">tinyscript: unsupported runtime operation: converting a Proxy to a primitive (its methods are read through its traps)</contains>
     </command>
   </case>
   <case id="object-assign">
@@ -232,6 +240,19 @@ setter entered
   <description>tests/typedarrays.js runs and prints what it should.</description>
   <command args="run tests/typedarrays.js"><stdout>0</stdout></command>
   </case>
+  <case id="bigint-typedarray-console">
+    <description>console.log prints a BigInt64Array's and a BigUint64Array's elements as BigInts, as Node does: each element read makes a BigInt.</description>
+    <file name="bigint-console.js">const ledger = new BigInt64Array([-1n, 2n ** 62n]); console.log(ledger, new BigUint64Array(ledger.buffer), { ...ledger });</file>
+    <command args="run bigint-console.js"><stdout>BigInt64Array(2) [ -1n, 4611686018427387904n ] BigUint64Array(2) [ 18446744073709551615n, 4611686018427387904n ] { '0': -1n, '1': 4611686018427387904n }</stdout></command>
+  </case>
+  <case id="bigint-typedarray-method-refused">
+    <description>A %TypedArray% method that reads elements as Numbers (at, join, includes, indexOf, lastIndexOf, fill, sort, toSorted, with, toString) is refused on a BigInt64Array by name, not answered with Numbers.</description>
+    <file name="bigint-method.js">const balances = new BigInt64Array([5n]); console.log(balances.at(0));</file>
+    <command args="run bigint-method.js">
+      <exit>failure</exit>
+      <contains stream="stderr" line="true">tinyscript: unsupported runtime operation: this method of a BigInt64Array or BigUint64Array</contains>
+    </command>
+  </case>
   <case id="dataview">
   <description>tests/dataview.js runs and prints what it should.</description>
   <command args="run tests/dataview.js"><stdout>0</stdout></command>
@@ -255,6 +276,10 @@ setter entered
   <case id="encoding">
   <description>tests/encoding.js runs and prints what it should.</description>
   <command args="run tests/encoding.js"><stdout>0</stdout></command>
+  </case>
+  <case id="url">
+  <description>tests/url.js runs and prints what it should: URL's parser, hosts, getters and setters, and URLSearchParams on its own and as a URL's searchParams.</description>
+  <command args="run tests/url.js"><stdout>0</stdout></command>
   </case>
   <case id="console">
   <description>console with any number of arguments: one message each (WHATWG Console, Logger and Formatter).</description>

@@ -1,7 +1,13 @@
 # The guest library lowered ahead of time (p2-library-ahead): design note
 
-Status: step 0 (measurement) done; the linker is not written. From the orders.js audit
-(docs/audits/orders-a5e9ad93.xml, S3 and f-library-source).
+Status: step 1 landed: each source is parsed once per compile, in its scan, and lowering keeps the
+scan's tree; positions read a line table; lowering's stacks are not cleared and a body no longer
+carries 20 KB of tables. orders.js compiles in 134.2 M, from 318.3 M; a small new Function in
+0.718 M, from 1.19 M, under its target of 1 M. orders.js's target (104 M) waits on
+p2-native-builtins, which removes the promise drivers (`ta_link_promise`, 70 M, and the parse of
+16.9 KB of their sources). Step 2 fixed one defect in the parser (below); what is left of it is
+spread thin. From the orders.js audit (docs/audits/orders-a5e9ad93.xml,
+S3 and f-library-source).
 
 ## Whom it serves, who pays
 
@@ -50,6 +56,69 @@ The lowering rows include the parses they cause. What the numbers say:
    in 1.19 M (`ta_compile_linked`), because a small body reaches no library. The audit's 20 M was
    measured on bodies that reach library code: the compile of the library image itself, which links
    the visitors. Prebuilding the visitors serves that case.
+
+## Step 1: a tree cache (measured 2026-12-05)
+
+Lowering keeps up to eight parsed trees, by source, and evicts the least recently used one. The
+cache is not a limit: a ninth source evicts a tree, which is parsed again if lowering returns to
+it. When the parser's pool runs out, every kept tree is released, the scanner is reset and the
+source is parsed again. The trees are released before a visitor's scan, which may reset the
+parser.
+
+| | before | after |
+|---|---|---|
+| orders.js's compile | 318.3 M | 221.7 M |
+| parses in `ta_tree_hold` | 11 (143.6 M) | 5 (52.1 M) |
+| `ta_scan` | 102.6 M | 99.6 M |
+| `new Function("a", "b", "return a * b + 1;")` | 1.19 M | 1.19 M |
+
+orders.js's image is byte-identical to origin's. The new Function parses one source once for
+lowering, so the cache does not change it.
+
+## The scan's tree is the lowering's (measured 2026-12-05)
+
+After the cache, each source was still parsed twice: once by its scan, which freed the tree, and
+once by lowering. The cache now belongs to the compilation, and a scan keeps its tree there. A scan
+that runs out of parser workspace frees every kept tree before it starts the engine over, as
+lowering does; no lowering runs during a scan. A kept tree records the text it was parsed from, so a
+source whose text was replaced (each array visitor's, under one source) is parsed again.
+
+| | before | after |
+|---|---|---|
+| orders.js's compile | 200.4 M | 146.7 M |
+| `tp_parser_run` (all parses) | 102.6 M, 10 parses | 51.3 M, 5 parses |
+| `new Function("a", "b", "return a * b + 1;")` | 1.19 M | 1.03 M |
+
+The image is byte-identical, with and without `-g`, and with first workspaces from 200 KB to 5 MB,
+where the parser's pool runs out and the engine starts over 6 or 7 times in a compile.
+
+What is left of the parser is its cost per byte: 51.3 M for 28.4 KB, about 1,800 instructions a
+byte. promise.js and async-generator.js are 16.9 KB of it, which p2-native-builtins removes.
+
+## Positions: a line table per source (measured 2026-12-05)
+
+`ta_collect_positions` found each site's line and column by reading forward from the last site, and
+read the source again from its start whenever a function went back in it or changed source.
+Functions are not in source order, so this cost 32.4 M of orders.js's compile. Each source's line
+starts are now found once and searched: 1.7 M, with the image byte-identical, with and without
+`-g`. orders.js compiles in 200.4 M.
+
+## What else a compile cleared and parsed (measured 2026-12-05)
+
+| change | orders.js | new Function |
+|---|---|---|
+| before these | 146.7 M | 1.165 M (origin had moved from 1.03 M) |
+| lowering's stacks (about 300 KB a function) taken without clearing | 136.4 M | 1.006 M |
+| `ta_body` from 20,608 to 632 bytes: two dead tables deleted, `module_spare` cut to the 256 entries a lowering reads | 134.2 M | 0.718 M |
+
+The stacks were checked by filling them with 0xA5 instead of zeros: the image and the cases did not
+change. Every image is byte-identical to origin's.
+
+In tinyparse, the inline reject of whitespace and comments (`tp_vm_extras`) tested `held_count`,
+which a flush never lowers, so after a source's first held leading comment every rule entry and
+terminal made the full call. It tests the pending count now: 9% of the parse on 1 MB of
+corpus/vendor. What remains of the parser, about 900 instructions a byte on the corpus, is spread
+over node pushes (6%), hidden-rule collapse (5%) and sink growth (2%).
 
 ## Form: emitted functions with relocations
 
@@ -154,7 +223,8 @@ Not refuted:
 ## Order of work
 
 1. Lower functions grouped by source, or keep the scan's trees, so no source is parsed twice for
-   lowering: most of 143.6 M, no output change. Measured, then landed.
+   lowering: most of 143.6 M, no output change. Done: a tree cache, then the scan's tree kept for
+   lowering, 318.3 M to 146.7 M with positions' line table.
 2. Wait for S1 (the promise drivers in C).
 3. Prebuild what remains: the visitors and the wide lowered bodies, in two forms, with the
    relocations above.

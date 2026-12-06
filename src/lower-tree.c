@@ -9,7 +9,8 @@
 /* The walk's stacks, per function lowered (transient, from the top of the arena): deep enough for
  * nesting far past what people write (4096 syntax nodes, about 1000 parenthesized levels); deeper
  * nesting is a LIMIT at its node (ta_tree_open). */
-enum { TA_TREE_FRAMES = 4096, TA_TREE_VALUES = 4096 };
+/* The walk's frames, at most; its values to begin with, as many again each time they fill. */
+enum { TA_TREE_FRAMES = 4096, TA_TREE_VALUES = 256 };
 
 /* The frame's own rows: what holds code together without being code. */
 static const ta_tree_case ta_tree_frame_rows[] = {
@@ -255,10 +256,69 @@ ta_ir_children ta_tree_values(const ta_tree_lowering *lowering, const ta_tree_fr
     return (ta_ir_children){lowering->values + frame->values, lowering->value_count - frame->values};
 }
 
+void ta_tree_tables(ta_tree_lowering *lowering, uint8_t *bytes)
+{
+    lowering->locals = (ta_tree_local *)bytes;
+    lowering->taken = (uint32_t *)(bytes + TA_TREE_FIRST_ENTRIES * sizeof(ta_tree_local));
+    lowering->local_capacity = lowering->taken_capacity = TA_TREE_FIRST_ENTRIES;
+}
+
+/* A table of the walk doubled at the arena's top, its entries copied, as the value stack grows
+ * (ta_tree_grow_values); NULL when the workspace has no room. */
+typedef struct { const void *entries; uint32_t count, *capacity; size_t size; } ta_tree_table;
+
+static void *ta_tree_grow_table(ta_tree_lowering *lowering, ta_tree_table table)
+{
+    ta_arena *arena = lowering->program->scratch;
+    uint32_t capacity = *table.capacity * 2;
+    void *grown = capacity > *table.capacity ? ta_grow_table(arena, (ta_bytes){table.entries, (size_t)table.count * table.size},
+        (size_t)capacity * table.size) : NULL;
+    if (grown == NULL) return lowering->ir.failed = lowering->ir.exhausted = true, NULL; /* LIMIT, never "not lowered yet". */
+    *table.capacity = capacity;
+    lowering->grown_low = arena->capacity;
+    return grown;
+}
+
+bool ta_tree_add_entry(ta_tree_lowering *lowering, ta_tree_local entry)
+{
+    if (lowering->local_count >= TA_MAX_LOCALS) return ta_tree_frame_full(lowering), false;
+    if (lowering->local_count == lowering->local_capacity) {
+        ta_tree_local *grown = ta_tree_grow_table(lowering, (ta_tree_table){lowering->locals, lowering->local_count,
+            &lowering->local_capacity, sizeof *grown});
+        if (grown == NULL) return false;
+        lowering->locals = grown;
+    }
+    lowering->locals[lowering->local_count++] = entry;
+    return true;
+}
+
+/* Keeps a temporary the walk took, for its statement to give back (ta_tree_close). */
+static void ta_tree_take_entry(ta_tree_lowering *lowering, uint32_t slot)
+{
+    if (lowering->taken_count == lowering->taken_capacity) {
+        uint32_t *grown = ta_tree_grow_table(lowering, (ta_tree_table){lowering->taken, lowering->taken_count,
+            &lowering->taken_capacity, sizeof *grown});
+        if (grown == NULL) return;
+        lowering->taken = grown;
+    }
+    lowering->taken[lowering->taken_count++] = slot;
+}
+
+/* The value stack doubled at the arena's top, its values copied; the old block stays until the
+ * attempt gives the top back, so a view of the values taken before still reads them. */
+static bool ta_tree_grow_values(ta_tree_lowering *lowering)
+{
+    uint32_t *grown = ta_tree_grow_table(lowering, (ta_tree_table){lowering->values, lowering->value_count,
+        &lowering->value_capacity, sizeof *grown});
+    if (grown == NULL) return false;
+    lowering->values = grown;
+    return true;
+}
+
 bool ta_tree_push(ta_tree_lowering *lowering, uint32_t node)
 {
     if (node == 0 || lowering->ir.failed) return false;
-    if (lowering->value_count == lowering->value_capacity) return false;
+    if (lowering->value_count == lowering->value_capacity && !ta_tree_grow_values(lowering)) return false;
     lowering->values[lowering->value_count++] = node;
     return true;
 }
@@ -328,7 +388,7 @@ static bool ta_tree_widened(const ta_tree_lowering *lowering, uint32_t binding)
 bool ta_tree_widen(ta_tree_lowering *lowering, uint32_t binding)
 {
     ta_tree_widening *widening = lowering->widening;
-    if (binding == TA_RESOLVE_NONE || ta_tree_widened(lowering, binding) || widening->count == TA_MAX_LOCALS) return false;
+    if (binding == TA_RESOLVE_NONE || ta_tree_widened(lowering, binding) || widening->count == TA_TREE_WIDENED) return false;
     /* An annotated parameter keeps its annotation: the refusal stands. */
     ta_function *function = lowering->body->function;
     for (uint32_t i = 0; i < lowering->local_count; ++i)
@@ -396,8 +456,7 @@ bool ta_tree_redeclare(ta_tree_lowering *lowering, uint32_t binding, uint32_t *s
             if (earlier.binding != other || *slot != UINT32_MAX) continue;
             /* A typed parameter keeps its type: a var of the same name is refused (not widened yet). */
             if (!earlier.cell && earlier.type != TA_DYNAMIC) return false;
-            if (lowering->local_count >= TA_MAX_LOCALS) return false;
-            lowering->locals[lowering->local_count++] = (ta_tree_local){binding, earlier.slot, earlier.type, earlier.cell};
+            if (!ta_tree_add_entry(lowering, (ta_tree_local){binding, earlier.slot, earlier.type, earlier.cell})) return false;
             *slot = earlier.slot;
         }
     }
@@ -420,16 +479,16 @@ uint32_t ta_tree_declare_binding(ta_tree_lowering *lowering, uint32_t binding, u
     uint32_t slot = UINT32_MAX;
     /* A slot a scope or a statement gave back, of the type. */
     for (uint32_t i = 0; i < lowering->spare_count && slot == UINT32_MAX; ++i)
-        if (function->local_types[lowering->spare[i] - function->parameter_count] == type) {
+        if (ta_local_type(function, lowering->spare[i] - function->parameter_count) == type) {
             slot = lowering->spare[i];
             lowering->spare[i] = lowering->spare[--lowering->spare_count];
         }
     if (slot == UINT32_MAX) {
         if (function->parameter_count + function->local_count >= TA_MAX_LOCALS) return ta_tree_frame_full(lowering);
         slot = function->parameter_count + function->local_count;
-        function->local_types[function->local_count++] = type;
+        if (!ta_append_local_type(lowering->program->scratch, function, type)) return ta_tree_frame_full(lowering);
     }
-    lowering->locals[lowering->local_count++] = (ta_tree_local){binding, slot, type, false};
+    if (!ta_tree_add_entry(lowering, (ta_tree_local){binding, slot, type, false})) return UINT32_MAX;
     return slot;
 }
 
@@ -535,7 +594,7 @@ bool ta_tree_report(const ta_place *reader, const ta_tree_lowering *lowering)
 uint32_t ta_tree_frame_full(ta_tree_lowering *lowering)
 {
     if (lowering->frame_count && ta_tree_message(lowering, &lowering->frames[lowering->frame_count - 1].node,
-            "a function needs more than 256 locals (its bindings and temporaries)"))
+            TA_TREE_FRAME_FULL))
         lowering->early_status = TA_TINYSCRIPT_LIMIT;
     return UINT32_MAX;
 }
@@ -568,16 +627,16 @@ uint32_t ta_tree_take_temporary(ta_tree_lowering *lowering, uint8_t type)
     ta_function *function = lowering->body->function;
     uint32_t slot = UINT32_MAX;
     for (uint32_t i = 0; i < lowering->spare_count && slot == UINT32_MAX; ++i)
-        if (function->local_types[lowering->spare[i] - function->parameter_count] == type) {
+        if (ta_local_type(function, lowering->spare[i] - function->parameter_count) == type) {
             slot = lowering->spare[i];
             lowering->spare[i] = lowering->spare[--lowering->spare_count];
         }
     if (slot == UINT32_MAX) {
         if (function->parameter_count + function->local_count >= TA_MAX_LOCALS) return ta_tree_frame_full(lowering);
         slot = function->parameter_count + function->local_count;
-        function->local_types[function->local_count++] = type;
+        if (!ta_append_local_type(lowering->program->scratch, function, type)) return ta_tree_frame_full(lowering);
     }
-    if (lowering->taken_count < TA_MAX_LOCALS) lowering->taken[lowering->taken_count++] = slot;
+    ta_tree_take_entry(lowering, slot);
     return slot;
 }
 
@@ -633,12 +692,6 @@ static bool ta_tree_open(ta_tree_lowering *lowering, const tinyparse_tree_cursor
     ta_tree_frame *frame = &lowering->frames[lowering->frame_count++];
     *frame = (ta_tree_frame){.node = *node, .values = lowering->value_count, .symbol = (uint16_t)symbol,
         .visit = entry->coverage == TA_TREE_OPAQUE ? TA_TREE_NONE : TA_TREE_CHILDREN, .taken = lowering->taken_count};
-    if (symbol == TA_GRAMMAR_finally_clause) ++lowering->finally_depth;
-    /* A break or continue out of a finally gives eval code's completion value a rule of its own
-     * (14.15.3: the finally's completion, undefined): not followed yet. */
-    if (lowering->completes && lowering->finally_depth &&
-        (symbol == TA_GRAMMAR_break_statement || symbol == TA_GRAMMAR_continue_statement))
-        return ta_tree_unsupported(lowering, node, "break or continue inside a finally of eval code");
     return entry->enter == NULL || entry->enter(lowering, frame) || ta_tree_refuse(lowering, node);
 }
 
@@ -683,7 +736,6 @@ static bool ta_tree_close(ta_tree_lowering *lowering)
 {
     ta_tree_frame *frame = &lowering->frames[lowering->frame_count - 1];
     const ta_tree_case *entry = lowering->cases[frame->symbol];
-    if (frame->symbol == TA_GRAMMAR_finally_clause && lowering->finally_depth) --lowering->finally_depth;
     if (entry->leave == NULL) {
         if (ta_tree_block_scope(frame->symbol)) ta_tree_release_scope(lowering, frame);
         return true;
@@ -694,7 +746,7 @@ static bool ta_tree_close(ta_tree_lowering *lowering)
     uint32_t made = lowering->value_count - children;
     for (uint32_t i = 0; i < made; ++i) lowering->values[frame->values + i] = lowering->values[children + i];
     lowering->value_count = frame->values + made;
-    if (lowering->completes && !lowering->finally_depth && made == 1 && ta_tree_completion_reset(frame->symbol)) {
+    if (lowering->completes && made == 1 && ta_tree_completion_reset(frame->symbol)) {
         ta_ir *ir = &lowering->ir;
         uint32_t statement = lowering->values[frame->values];
         uint32_t reset = ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = lowering->completion, .variable = TA_DYNAMIC,
@@ -745,32 +797,76 @@ bool ta_tree_lower(ta_tree_lowering *lowering, const tinyparse_tree_cursor_stora
     return !lowering->ir.failed;
 }
 
-void ta_tree_release(ta_tree_source *held)
+static void ta_tree_free(ta_tree_source *tree)
 {
-    if (held->parser) tinyparse_parser_free(held->parser);
-    held->parser = NULL;
+    if (tree->parser) tinyparse_parser_free(tree->parser);
+    tree->parser = NULL;
 }
 
-/* The held tree of the function's source, parsed again when another source's is held. */
+void ta_tree_release(ta_tree_trees *trees)
+{
+    for (uint32_t i = 0; i < TA_TREE_KEPT; ++i) ta_tree_free(&trees->kept[i]);
+    trees->current = NULL;
+}
+
+ta_tree_source *ta_tree_held(const ta_tree_unit *unit)
+{
+    return unit->compilation->trees->current;
+}
+
+/* An empty slot, else the least recently used one, freed. */
+static uint32_t ta_tree_vacate(ta_tree_trees *trees)
+{
+    uint32_t slot = 0;
+    for (uint32_t i = 1; i < TA_TREE_KEPT && trees->kept[slot].parser != NULL; ++i)
+        if (trees->kept[i].parser == NULL || trees->used[i] < trees->used[slot]) slot = i;
+    if (trees->current == &trees->kept[slot]) trees->current = NULL;
+    ta_tree_free(&trees->kept[slot]);
+    return slot;
+}
+
+void ta_tree_retain(ta_tree_trees *trees, ta_tree_source tree)
+{
+    uint32_t slot = ta_tree_vacate(trees);
+    trees->kept[slot] = tree;
+    trees->used[slot] = ++trees->clock;
+}
+
+/* Makes the source's tree the held one: a kept tree (its scan's, or one lowering parsed), else
+ * parsed again. */
 bool ta_tree_hold(const ta_tree_unit *unit, uint32_t source)
 {
-    ta_tree_source *held = unit->held;
-    if (held->parser != NULL && held->source == source) return true;
-    ta_tree_release(held);
+    ta_tree_trees *trees = unit->compilation->trees;
+    ta_bytes text = unit->compilation->sources[source].text;
+    for (uint32_t i = 0; i < TA_TREE_KEPT; ++i) {
+        ta_tree_source *kept = &trees->kept[i];
+        if (kept->parser == NULL || kept->source != source) continue;
+        if (kept->text.data == text.data && kept->text.length == text.length) {
+            trees->used[i] = ++trees->clock;
+            trees->current = kept;
+            return true;
+        }
+        if (trees->current == kept) trees->current = NULL;
+        ta_tree_free(kept); /* parsed from a text the source no longer has */
+    }
+    ta_tree_vacate(trees); /* before the parse, which may need what it frees */
     ta_tree_parsed parsed = {0};
     tinyparse_parser *parser = ta_tree_parse(unit->scanner, &unit->compilation->sources[source], &parsed);
-    /* The pool reuses its freed chunks without merging them: lowering parses sources again and again,
-     * so a parse that once fit can run out. No parser is alive here: the engine starts over. */
-    if (parser == NULL && parsed.status == TA_TINYSCRIPT_LIMIT && ta_scanner_reset(unit->scanner))
-        parser = ta_tree_parse(unit->scanner, &unit->compilation->sources[source], &parsed);
+    /* The pool reuses its freed chunks without merging them, and kept trees hold some of it, so a parse
+     * that once fit can run out: every kept tree is freed, and with no parser alive the engine starts
+     * over. */
+    if (parser == NULL && parsed.status == TA_TINYSCRIPT_LIMIT) {
+        ta_tree_release(trees);
+        if (ta_scanner_reset(unit->scanner)) parser = ta_tree_parse(unit->scanner, &unit->compilation->sources[source], &parsed);
+    }
     if (parser == NULL) {
         /* It parsed once, in the scan: what fails now is a limit, which the diagnostic names. */
         parsed.diagnostic.source = source;
         ta_fail(unit->compilation, parsed.status, parsed.diagnostic);
         return false;
     }
-    *held = (ta_tree_source){parser, {tinyparse_parser_tree(parser), parsed.grammar}, source};
-    return true;
+    ta_tree_retain(trees, (ta_tree_source){parser, {tinyparse_parser_tree(parser), parsed.grammar}, source, text});
+    return ta_tree_hold(unit, source);
 }
 
 /* The function that starts at offset, found from the root: true at a function declaration; false
@@ -820,11 +916,10 @@ static uint32_t ta_tree_build(ta_tree_lowering *lowering, const tinyparse_tree_c
     if (lowering->function == TA_RESOLVE_NONE) return 0;
     /* Eval code's completion value: a local of its own, never a temporary another statement reuses. */
     lowering->completes = ta_tree_eval_code(lowering, false);
-    lowering->finally_depth = 0;
     if (lowering->completes) {
         if (function->parameter_count + function->local_count >= TA_MAX_LOCALS) return ta_tree_frame_full(lowering);
         lowering->completion = function->parameter_count + function->local_count;
-        function->local_types[function->local_count++] = TA_DYNAMIC;
+        if (!ta_append_local_type(lowering->program->scratch, function, TA_DYNAMIC)) return ta_tree_frame_full(lowering);
     }
     /* The parameters: the function scope's parameter bindings, by name, in the frame's first slots;
      * a generic entry's (ta_build_dispatch) after its receiver, each a tagged value. */
@@ -866,8 +961,8 @@ static uint32_t ta_tree_build(ta_tree_lowering *lowering, const tinyparse_tree_c
         if (ta_tree_parameter_form(source, index)) continue;
         /* A generic entry's parameters are tagged already; a definition's inferred one may be widened. */
         if (!base && ta_tree_widened(lowering, binding)) function->parameter_types[index] = TA_DYNAMIC;
-        lowering->locals[lowering->local_count++] = (ta_tree_local){binding, index + base,
-            base ? TA_DYNAMIC : function->parameter_types[index], false};
+        if (!ta_tree_add_entry(lowering, (ta_tree_local){binding, index + base,
+            base ? TA_DYNAMIC : function->parameter_types[index], false})) return 0;
     }
     /* An arrow's body is its arrow_body child's (a node of no field): a block, or an expression
      * whose value it returns. */
@@ -956,6 +1051,10 @@ bool ta_tree_unlowered_at(const ta_tree_unlowered *error, const tinyparse_tree_c
 {
     const tinyparse_tree_cursor *cursor = (const tinyparse_tree_cursor *)node;
     ta_place *reader = error->place;
+    if (error->function && error->function->frame_full) { /* A local refused past the frame, by a path with no lowering to say so. */
+        reader->offset = tinyparse_tree_cursor_start_byte(cursor);
+        return ta_limit(reader, TA_TREE_FRAME_FULL);
+    }
     ta_bytes what = error->what ? ta_text(error->what) : (ta_bytes){0};
     if (!error->what) {
         tinyparse_string name = tinyparse_tree_symbol_name(error->syntax->tree, tinyparse_tree_cursor_kind(cursor));
@@ -1060,16 +1159,20 @@ static uint32_t ta_tree_math_guard(ta_tree_lowering *lowering, ta_tree_math_bodi
     return ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = ir->nodes[generic].type, .body = {body, 2}});
 }
 
+
 static bool ta_tree_attempt(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *declaration)
 {
     ta_body *body = lowering->body;
     ta_arena *arena = body->program->scratch;
     size_t top = arena->capacity;
-    uint8_t *stacks = ta_grow_table(arena, (ta_bytes){0}, TA_TREE_FRAMES * sizeof(ta_tree_frame) + TA_TREE_VALUES * sizeof(uint32_t));
+    /* Not cleared: each stack and table writes an entry before it reads it, below its count. */
+    uint8_t *stacks = ta_take_top(arena, TA_TREE_FRAMES * sizeof(ta_tree_frame) + TA_TREE_TABLE_BYTES +
+        TA_TREE_VALUES * sizeof(uint32_t));
     if (stacks == NULL) return lowering->ir.exhausted = true, false; /* LIMIT, never "not lowered yet". */
     size_t bottom = arena->capacity;
     lowering->frames = (ta_tree_frame *)stacks;
-    lowering->values = (uint32_t *)(stacks + TA_TREE_FRAMES * sizeof(ta_tree_frame));
+    ta_tree_tables(lowering, stacks + TA_TREE_FRAMES * sizeof(ta_tree_frame));
+    lowering->values = (uint32_t *)(stacks + TA_TREE_FRAMES * sizeof(ta_tree_frame) + TA_TREE_TABLE_BYTES);
     ta_ir_begin(&lowering->ir, arena);
     const ta_place *saved = body->place;
     body->place = lowering->place;
@@ -1086,8 +1189,8 @@ static bool ta_tree_attempt(ta_tree_lowering *lowering, const tinyparse_tree_cur
     body->place = saved;
     lowering->image_full = body->writer.failed;
     ta_ir_end(&lowering->ir);
-    /* The stacks went first at the top; given back when nothing took the top since. */
-    if (arena->capacity == bottom) arena->capacity = top;
+    /* The stacks went first at the top; given back when nothing but the walk's values took it since. */
+    if (arena->capacity == bottom || arena->capacity == lowering->grown_low) arena->capacity = top;
     return written;
 }
 
@@ -1110,8 +1213,8 @@ bool ta_tree_function(const ta_tree_unit *unit, ta_place *reader, ta_body *body)
     const ta_source_facts *facts = reader->source;
     if (facts->tree_facts == NULL || !ta_tree_hold(unit, source->source))
         return reader->compilation->status != TA_TINYSCRIPT_OK ? false : ta_error(reader, "not lowered yet: a source the parser refuses");
-    ta_tree_source *held = unit->held;
-    ta_tree_unlowered error = {reader, &held->syntax, NULL};
+    ta_tree_source *held = ta_tree_held(unit);
+    ta_tree_unlowered error = {reader, &held->syntax, NULL, function};
     tinyparse_tree_cursor_storage declaration;
     uint8_t member = ta_tree_class_member(&(ta_tree_class_unit){&held->syntax, reader, lexical}, &declaration);
     if (!member && !ta_tree_find(&held->syntax, source->text_start, &declaration)) return ta_tree_unlowered_at(&error, &declaration);

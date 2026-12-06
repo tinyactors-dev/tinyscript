@@ -58,7 +58,8 @@ typedef struct {
 
 enum {
     TA_REG_REMAINDER = 224, TA_REG_BOX_NUMBER, TA_REG_DEFAULT, TA_REG_TO_NUMBER, TA_REG_ARRAY_READ, TA_REG_ARRAY_WRITE, TA_REG_MAP_GET, TA_REG_MAP_HAS, TA_REG_ITER_STEP, TA_REG_FIELD_READ, TA_REG_VALUE_FIELD_READ, TA_REG_SELECT, TA_REG_CASE_INDEX, TA_REG_ARRAY_NUMBER, TA_REG_TO_INT32, TA_REG_LOOKUP_RETURN, TA_REG_INTRINSIC_BINDING, TA_REG_CALL_UNARY, TA_REG_VALUE_ADD,
-    TA_REG_VALUE_ARITHMETIC, TA_REG_VALUE_SUBTRACT, TA_REG_VALUE_MULTIPLY, TA_REG_VALUE_DIVIDE
+    TA_REG_VALUE_ARITHMETIC, TA_REG_VALUE_SUBTRACT, TA_REG_VALUE_MULTIPLY, TA_REG_VALUE_DIVIDE,
+    TA_REG_VALUE_RELATIONAL, TA_REG_VALUE_LT, TA_REG_VALUE_GT, TA_REG_VALUE_LE, TA_REG_VALUE_GE
 };
 typedef struct { double constant; uint32_t index; uint8_t kind; } ta_operand_reference;
 typedef struct { ta_operand_reference left; ta_operand_reference right; uint8_t opcode; ta_operand_reference third; } ta_numeric_operation;
@@ -120,7 +121,7 @@ typedef struct {
     /* The slots a frame of it takes: its locals, then with blocks its region's temporaries and
      * constants (ta_prepare_regions); at most TA_MAX_LOCALS. */
     uint32_t frame_width;
-    uint8_t local_types[TA_MAX_LOCALS];
+    uint8_t *local_types; /* local_count of them, in the module's memory. */
 } ta_prepared_function;
 
 /* Tables in an image contain only immutable function references. A zero slot is null. */
@@ -240,6 +241,7 @@ typedef struct {
      * 2) or rethrows there (3, its catch-all's target). */
     ta_prepared_function bridge;
     ta_instruction bridge_code[4];
+    uint8_t bridge_locals[2];
     ta_handler bridge_handler;
     ta_type bridge_type;
 } ta_linked_cache;
@@ -604,6 +606,7 @@ typedef struct { ta_native_arguments args; uint32_t base, kind; bool truth_resul
 bool ta_dynamic_function(ta_tinyscript_executor *state, const ta_dynamic_call *call);
 uint32_t ta_dynamic_kind(uint32_t native);
 bool ta_indirect_eval(ta_tinyscript_executor *state, const ta_dynamic_call *call);
+bool ta_evaluate_script(ta_tinyscript_executor *state, const ta_dynamic_call *call);
 /* A direct eval's call (lower-tree-expression.c, ta_tree_direct_eval_call): source, environment and
  * records, the caller's this as receiver, where its result goes, whether a truth result is wanted. */
 typedef struct { ta_native_arguments args; ta_binary64 receiver; uint32_t base; bool truth_result; } ta_direct_call;
@@ -676,10 +679,19 @@ typedef struct { uint32_t intrinsic; ta_binary64 proxy, name, value, receiver; }
 bool ta_proxy_access(ta_tinyscript_executor *state, const ta_proxy_request *request, ta_accessor_call *call);
 /* delete of a Proxy's property in guest code: the deleteProperty trap, or the target's. */
 bool ta_proxy_delete(ta_tinyscript_executor *state, ta_binary64 proxy, ta_binary64 name);
+/* Object.getPrototypeOf, Reflect.getPrototypeOf and Object.prototype.toString given a proxy: true with
+ * *started when a trap's frame was entered or the answer pushed, else *object becomes the target
+ * whose prototype answers (getPrototypeOf with no trap). */
+typedef struct { ta_binary64 *object; bool *started; } ta_proxy_answer;
+bool ta_proxy_prototype(ta_tinyscript_executor *state, ta_proxy_answer answer);
+bool ta_proxy_tag(ta_tinyscript_executor *state, ta_proxy_answer answer);
 /* The frame of a planned trap (ta_complete_access), whose arguments are on the value stack. */
 /* proxySlots(value) in the Proxy internal methods' bodies: [target, handler] of a proxy, undefined for
  * any other value, a TypeError once the proxy is revoked. */
 bool ta_proxy_slots(ta_tinyscript_executor *state, ta_binary64 value);
+/* Proxy.revocable(target, handler), and its revoker's call on the proxy it binds. */
+bool ta_proxy_revocable(ta_tinyscript_executor *state, ta_native_arguments args);
+bool ta_proxy_revoke(ta_tinyscript_executor *state, ta_binary64 proxy);
 /* Object.keys, values, entries, getOwnPropertyNames, getOwnPropertySymbols or Reflect.ownKeys (op, the listing intrinsic) given a proxy: the native's generic call,
  * which runs their guest body (d-native-reentry). */
 bool ta_proxy_listing(ta_tinyscript_executor *state, uint32_t op);
@@ -711,6 +723,10 @@ bool ta_concat_item(ta_tinyscript_executor *state);
 /* A visit of source's own properties for op (an intrinsic or TA_VISIT_*), into the array destination. */
 typedef struct { ta_binary64 source; uint32_t op, destination; } ta_own_visit;
 bool ta_start_own_driver(ta_tinyscript_executor *state, ta_own_visit visit, uint32_t keys);
+/* The hidden native OBJECT_REST: an object rest (14.3.3.3) from list, [source, excluded keys...], made
+ * by the pattern; its result replaces the native call's window at base. */
+typedef struct { ta_binary64 list; uint32_t base; bool truth_result; } ta_rest_call;
+bool ta_object_rest(ta_tinyscript_executor *state, const ta_rest_call *call);
 bool ta_visit_source_keys(ta_tinyscript_executor *state, ta_own_visit visit);
 /* Object.values and Object.entries by visits (op), and what the call answers: the array's handle,
  * the array, or true (a call whose result is only tested). */
@@ -732,6 +748,51 @@ bool ta_value_arithmetic(ta_tinyscript_executor *state);
 bool ta_value_add(ta_tinyscript_executor *state);
 bool ta_value_negate(ta_tinyscript_executor *state);
 bool ta_value_update(ta_tinyscript_executor *state);
+
+/* driver.c: native drivers (d-native-builtins, docs/native-drivers.md). A driver is a frame of
+ * TA_DRIVER_SLOTS locals: local 0 its kind and step, the rest its operands. */
+enum { TA_DRIVER_SLOTS = 8 };
+typedef enum { TA_DRIVER_JOBS, TA_DRIVER_RESOLVE, TA_DRIVER_COPY, TA_DRIVER_VISIT, TA_DRIVER_ASYNC, TA_DRIVER_KINDS } ta_driver_kind;
+typedef enum { TA_DRIVER_INPUT_STARTED, TA_DRIVER_INPUT_RETURNED, TA_DRIVER_INPUT_THREW } ta_driver_how;
+/* How a driver resumes: its step, and the value its request returned or threw. */
+typedef struct { uint8_t how; uint32_t step; ta_binary64 value; } ta_driver_input;
+/* A driver's start: its kind, up to TA_DRIVER_SLOTS - 1 operands, and what its return does beyond
+ * giving its value, as a frame's (ta_frame). */
+typedef struct { uint8_t kind; const ta_binary64 *operands; uint32_t count; bool truth_result; uint8_t return_mode; } ta_driver_start_spec;
+/* A call request: the callee, its receiver and arguments, and the step that takes its outcome. */
+typedef struct { ta_binary64 callee, receiver; const ta_binary64 *arguments; uint32_t count, step; } ta_driver_call_spec;
+/* Pushes a driver's frame; the run loop's next step starts it. */
+bool ta_driver_start(ta_tinyscript_executor *state, const ta_driver_start_spec *spec);
+/* Whether op is one of the driver function's instructions (ta_unreachable resumes it there). */
+bool ta_driver_code_at(const ta_instruction *op);
+/* Resumes the top driver at op, its resume instruction. */
+bool ta_driver_resume(ta_tinyscript_executor *state, const ta_instruction *op);
+/* A step's end: a request outstanding, whose outcome step takes. ta_driver_await marks it for a
+ * request the kind starts itself (a frame, or a pending error the run loop answers on the stack). */
+void ta_driver_await(ta_frame *driver, uint32_t step);
+/* A step's end with no request: the run loop's next step runs step (a bounded scan's next part). */
+void ta_driver_continue(ta_frame *driver, uint32_t step);
+bool ta_driver_call(ta_tinyscript_executor *state, ta_frame *driver, const ta_driver_call_spec *call);
+/* A step's end: the driver's value, as a frame's return (ta_leave_frame), or its throw. */
+bool ta_driver_return(ta_tinyscript_executor *state, ta_frame *driver, ta_binary64 value);
+bool ta_driver_throw(ta_tinyscript_executor *state, ta_frame *driver, ta_binary64 value);
+/* Leaves the top frame with the value on the stack as its result (interpreter.c). */
+bool ta_leave_frame(ta_tinyscript_executor *invocation);
+/* The kinds' steps. */
+bool ta_promise_jobs(ta_tinyscript_executor *state, ta_frame *driver, const ta_driver_input *input);
+bool ta_promise_resolve_steps(ta_tinyscript_executor *state, ta_frame *driver, const ta_driver_input *input);
+bool ta_promise_async_steps(ta_tinyscript_executor *state, ta_frame *driver, const ta_driver_input *input);
+/* CopyDataProperties (own-property.c): an object spread of a proxy, an object rest that reads guest code. */
+bool ta_copy_steps(ta_tinyscript_executor *state, ta_frame *driver, const ta_driver_input *input);
+bool ta_visit_steps(ta_tinyscript_executor *state, ta_frame *driver, const ta_driver_input *input);
+
+/* visit.c: Array's callback methods as the driver TA_DRIVER_VISIT. A call of one, its receiver
+ * already an object: the visitor mode (ta_visitor_modes), the callback, thisArg or a reduce's
+ * initial value and whether it was given, the call's base and truth conversion. */
+typedef struct { ta_binary64 list, callback, option; unsigned mode; uint32_t base; bool provided, truth_result; } ta_visit_request;
+/* Starts the driver when it takes the call (an array receiver, and %Array% as a map's or filter's
+ * species): true in *started; else the guest visitor answers. */
+bool ta_visit_start(ta_tinyscript_executor *state, const ta_visit_request *request, bool *started);
 
 /* native.c */
 bool ta_argument_length(ta_tinyscript_executor *state, bool checked);
