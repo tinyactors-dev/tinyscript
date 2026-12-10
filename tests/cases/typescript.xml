@@ -42,8 +42,8 @@ export function main() { try { read(1); return 1; } catch (e) { return read(0) =
     <file name="plain.ts">export function main(){const ctor=Array;return ctor(1,2).length;}</file>
     <command args="compile --out build/ erased.ts"/>
     <command args="compile --out build/ plain.ts"/>
-    <same what="functions" first="build/erased.wasm" second="build/plain.wasm"/>
-    <same what="stdout" first="build/erased.wasm" second="build/plain.wasm"/>
+    <same what="functions" first="build/erased.tsb" second="build/plain.tsb"/>
+    <same what="stdout" first="build/erased.tsb" second="build/plain.tsb"/>
   </case>
   <case id="enums">
     <description>TypeScript enums: the output tsc's emit gives under Node (tests/enums.expected).</description>
@@ -91,7 +91,7 @@ console.log(Priority.High);
 const enum Priority { Low = 1, High = Low | 2 }
 export function high() { return Priority.High; }
     </file>
-    <command args="compile -g --out build/ const-enum.ts"/>
+    <command args="compile --target wasm -g --out build/ const-enum.ts"/>
     <command args="disassemble build/const-enum.wasm">
       <contains function="high">f64.const bits=0x4008000000000000</contains>
       <matches function="high" pattern="call|global.get" count="0"/>
@@ -134,7 +134,7 @@ function typed&lt;T&gt;(x: T): T { return x; }
 export function main() { return typed.toString() === "function typed&lt;T&gt;(x: T): T { return x; }" ? 0 : 1; }
     </file>
     <command args="compile -g --out build/ source-spelling.ts"/>
-    <command args="run build/source-spelling.wasm"><stdout>0</stdout></command>
+    <command args="run build/source-spelling.tsb"><stdout>0</stdout></command>
   </case>
   <case id="ambient-fields">
     <description>declare and abstract fields define nothing; an abstract class runs as a class; an index signature is erased (TypeScript's class members that have no run-time effect).</description>
@@ -229,11 +229,11 @@ anon x
     </command>
   </case>
   <case id="parameter-property-super">
-    <description>With parameter properties, super() off the constructor body's statements is refused.</description>
+    <description>tsc's error: with parameter properties, a super() that is not a statement of the constructor's body.</description>
     <file name="parameter-property-super.ts">class Payment {} class Refund extends Payment { constructor(readonly full: boolean) { if (full) super(); else super(); } } new Refund(true);</file>
     <command args="run parameter-property-super.ts">
       <exit>failure</exit>
-      <contains stream="stderr">super() must be a statement of the constructor's body</contains>
+      <contains stream="stderr">syntax error: with parameter properties, super() must be a statement of the constructor's body</contains>
     </command>
   </case>
   <case id="readonly-name">
@@ -421,4 +421,400 @@ const o: any = {};
 ({k: ((o.y satisfies unknown))} = {k: 5});
 console.log(a, o.x, o.y);</file><command args="run asserted.ts"><stdout>2 4 5</stdout></command></case><case id="asserted-pattern-target"><description>An asserted pattern is no assignment target: an early error, as tsc gives one.</description><file name="pattern.ts">let a: any;
 [([a] as any)] = [[1]];</file><command args="compile --out build/ pattern.ts"><exit>failure</exit><contains stream="output">syntax error: Invalid destructuring assignment target</contains></command></case>
+  <case id="annotated-parameter-written">
+    <description>An annotated number parameter that is assigned a value of any type keeps taking a number from its callers; its binding is a tagged local the body fills from it first, so the assignment's string or number result reads right on both targets.</description>
+    <file name="written.ts">function add(total: number, e: any): number { total += e; return total; }
+function field(total: number, e: { lines: number }): number { total += e.lines; return total; }
+const arrow = (a: number, e: any) =&gt; (a = a + e, a);
+export function main() { return [add(1, 2), add(1, "x"), field(1, { lines: 2 }), arrow(2, 3), arrow(2, "y")].join(","); }
+</file>
+    <command args="run written.ts"><stdout>"3,1x,3,5,2y"</stdout></command>
+  </case>
+  <case id="annotated-module-binding-erased">
+    <description>A module's annotated bindings hold whatever JavaScript stores in them: a value cast to any, a call returning any, a definite assignment, a write from a function; the annotation is erased as a function's is.</description>
+    <file name="module.ts">const x: number = "s" as any;
+let y: number = 1; y = "q" as any;
+let z: number = 1; z = JSON.parse("2");
+const r: number = Math.sqrt(4);
+function f(): any { return "s"; }
+let n: number = f();
+let d!: string;
+function g() { d = "late"; y = 5 as any; }
+g();
+const c: number = 7;
+console.log(x, y, z, r, n, d, c + 1);
+</file>
+    <command args="run module.ts"><stdout>s 5 2 2 s late 8
+</stdout></command>
+  </case>
+  <case id="typed-recursion-overflow-caught">
+    <description>A typed function calling itself directly past the stack's depth throws a RangeError the guest catches, as a dispatched call does, and the session runs on.</description>
+    <file name="deep.ts">function forever(n: number): number { return forever(n + 1) + 1; }
+function chain(n: number): number { return n === 0 ? 0 : 1 + chain(n - 1); }
+try { forever(0); } catch (e) { console.log(e instanceof RangeError, (e as Error).message); }
+console.log(chain(3500));
+</file>
+    <command args="run deep.ts"><stdout>true Maximum call stack size exceeded
+3500
+</stdout></command>
+  </case>
+  <case id="module-array-consts">
+    <description>A module const whose initializer is an array literal is read as that array, its elements and length by index (array_read, array_length), whatever its annotation says: a string pushed into a number[], a getter defined on an element, a hole read through a Proxy on its prototype, a shortened length and a read in its dead zone all give what JavaScript gives. From source and from an image of either target.</description>
+    <file name="arrays.ts">const xs: number[] = [];
+const ys: number[] = [];
+function total(a: number[]): number { let s = 0; for (let i = 0; i &lt; a.length; i++) s += a[i]; return s; }
+function early(): number { return zs.length; }
+let tdz = '';
+try { early(); } catch (e) { tdz = (e as Error).constructor.name; }
+const zs: string[] = [];
+export function main() {
+  let seen = 0;
+  for (let i = 0; i &lt; 4; i++) xs.push(i);
+  (xs as any[]).push('5');
+  Object.defineProperty(xs, 2, { get() { seen++; return 10; } });
+  let m: any = 0;
+  for (let i = 0; i &lt; xs.length; i++) m = m + xs[i];
+  ys.length = 3;
+  Object.setPrototypeOf(ys, new Proxy([], { get(t, k) { return k === '1' ? 'p' : undefined; } }));
+  const out: string[] = [];
+  for (let i = 0; i &lt; ys.length; i++) out.push(String(ys[i]));
+  xs.length = 2;
+  return [m, seen, out.join(','), tdz, total(xs), zs.length, xs[5]].join('|');
+}
+</file>
+    <command args="run arrays.ts"><stdout>"145|1|undefined,p,undefined|ReferenceError|1|0|"</stdout></command>
+    <command args="inspect arrays.ts"><matches pattern=" array_read | array_length " count="17"/></command>
+    <command args="build -o arrays.wasm arrays.ts"/>
+    <command args="arrays.wasm"><stdout>"145|1|undefined,p,undefined|ReferenceError|1|0|"</stdout></command>
+    <command args="build --target wasm --no-link -o host.wasm arrays.ts"/>
+    <command args="host.wasm"><stdout>"145|1|undefined,p,undefined|ReferenceError|1|0|"</stdout></command>
+  </case>
+  <case id="typed-collection-array-hints">
+    <description>Typed array annotations (Entry[], Array&lt;Entry&gt;, ReadonlyArray&lt;Entry&gt;, readonly number[], tuples) specialize to array_length and array_read for direct array callers while preserving dynamic JS fallback for non-array callers and keeping indexed access types (Entry["score"]) dynamic.</description>
+    <file name="collections.ts">interface Entry { alpha: number; score: number; }
+function sumEntries(items: Entry[]): number {
+  let s = 0;
+  for (let i = 0; i &lt; items.length; i++) s += items[i].score;
+  return s;
+}
+function sumGeneric(items: Array&lt;Entry&gt;): number {
+  let s = 0;
+  for (let i = 0; i &lt; items.length; i++) s += items[i].score;
+  return s;
+}
+function sumReadonly(items: readonly number[]): number {
+  let s = 0;
+  for (let i = 0; i &lt; items.length; i++) s += items[i];
+  return s;
+}
+function sumReadonlyArray(items: ReadonlyArray&lt;number&gt;): number {
+  let s = 0;
+  for (let i = 0; i &lt; items.length; i++) s += items[i];
+  return s;
+}
+function sumPair(pair: [number, number]): number {
+  return pair[0] + pair[1];
+}
+function readIndexed(v: Entry["score"]): number {
+  return v + 1;
+}
+export function main() {
+  const entries: Entry[] = [{ alpha: 1, score: 10 }, { alpha: 2, score: 25 }];
+  const nums: number[] = [3, 4, 5];
+  const fake: any = { length: 2, 0: { score: 7 }, 1: { score: 8 } };
+  const fakeNums: any = { length: 2, 0: 100, 1: 200 };
+  const pair: [number, number] = [6, 9];
+  return [
+    sumEntries(entries),
+    sumGeneric(entries),
+    sumReadonly(nums),
+    sumReadonlyArray(nums),
+    sumPair(pair),
+    readIndexed(41),
+    sumEntries(fake),
+    sumReadonly(fakeNums),
+  ].join(',');
+}
+</file>
+    <command args="run collections.ts"><stdout>"35,35,12,12,15,42,15,300"</stdout></command>
+    <command args="inspect collections.ts"><matches pattern=" array_read "/><matches pattern=" array_length "/></command>
+  </case><case id="shape-propagation-boundaries"><description>Object shapes propagate across function return types, local initializers, typed array/tuple/Record indexing, for-of iterables, method return types, nullable unions, and type assertions, emitting guarded shape_read/shape_write while staying sound under reordered fields, getters, Proxies, prototype lookup, deleted fields, and class instances.</description><file name="shapes.ts">interface LineItem { sku: string; price: number; qty: number; }
+interface Order { id: number; items: readonly LineItem[]; shipping: number; }
+interface Store { fetch(id: number): Order | undefined; }
+class Ledger { balance = 50; }
+
+function createOrder(id: number): Order {
+  return { id, items: [{ sku: "A", price: 10, qty: 2 }, { sku: "B", price: 5, qty: 3 }], shipping: 4 };
+}
+function openLedger(): Ledger { return new Ledger(); }
+
+function totalLines(items: readonly LineItem[]): number {
+  let sum = 0;
+  for (let i = 0; i &lt; items.length; i++) sum += items[i].price * items[i].qty;
+  return sum;
+}
+
+function runBoundaries(
+  orders: Order[],
+  grid: LineItem[][],
+  pair: [LineItem, { note: string; bonus: number }],
+  byKey: Record&lt;string, LineItem&gt;,
+  store: Store,
+  raw: unknown,
+): number {
+  let total = 0;
+  total += createOrder(1).shipping;
+  const first = orders[0];
+  total += totalLines(first.items) + first.shipping;
+  total += grid[0][0].price;
+  total += pair[0].qty + pair[1].bonus;
+  total += byKey["top"].price;
+  const fetched = store.fetch(1);
+  if (fetched) total += fetched.shipping;
+  total += store.fetch(1)!.shipping;
+  total += (raw as LineItem).price;
+  for (const item of first.items) total += item.qty;
+  grid[0][0].price = 12;
+  total += grid[0][0].price;
+  total += openLedger().balance;
+  return total;
+}
+
+export function main() {
+  const o = createOrder(1);
+  const item: LineItem = { sku: "C", price: 7, qty: 2 };
+  const normal = runBoundaries(
+    [o],
+    [[item]],
+    [item, { note: "ok", bonus: 6 }],
+    { top: item },
+    { fetch: () =&gt; o },
+    { sku: "R", price: 8, qty: 1 },
+  );
+  const reordered: any = { qty: 4, price: 3, sku: "X" };
+  let getterHits = 0;
+  const withGetter: any = { sku: "G", qty: 2 };
+  Object.defineProperty(withGetter, "price", { get() { getterHits++; return 11; } });
+  const proxied: any = new Proxy({ sku: "P", price: 9, qty: 1 }, {
+    get(target, prop) { return prop === "price" ? 20 : (target as any)[prop]; },
+  });
+  const proto = { price: 15, qty: 1 };
+  const inherited: any = Object.create(proto);
+  const mutated: any = { sku: "M", price: 6, qty: 3 };
+  delete mutated.sku;
+  const dyn = totalLines([reordered, withGetter, proxied, inherited, mutated]);
+  const lying = ((reordered as unknown) as LineItem).price;
+  return [normal, dyn, getterHits, lying].join(",");
+}
+</file><command args="run shapes.ts"><stdout>"148,87,1,3"</stdout></command><command args="inspect shapes.ts"><matches pattern=" shape_read "/><matches pattern=" shape_write "/></command></case><case id="guarded-typed-calls"><description>Calls to explicitly TypeScript-annotated functions with dynamic arguments (from shape_read or any) tag-guard and dispatch directly to the typed entry (or inline it), falling back to generic dispatch on tag mismatch while evaluating every argument once.</description><file name="guarded.ts">interface Line { price: number; qty: number; }
+interface Basket { items: Line[]; taxRate: number; express: boolean; code: string; }
+
+function sumLines(items: readonly Line[]): number {
+  let s = 0;
+  for (let i = 0; i &lt; items.length; i++) s += items[i].price * items[i].qty;
+  return s;
+}
+function applyTax(amount: number, rate: number, express: boolean): number {
+  return amount * (1 + rate) + (express ? 5 : 0);
+}
+function tagCode(code: string): number {
+  return code.length;
+}
+
+export function main() {
+  const b: Basket = { items: [{ price: 10, qty: 2 }, { price: 4, qty: 3 }], taxRate: 0.1, express: true, code: "VIP" };
+  let evals = 0;
+  function getBasket(): Basket { evals++; return b; }
+  const ok = applyTax(sumLines(getBasket().items), b.taxRate, b.express) + tagCode(b.code);
+
+  let side = 0;
+  function nextVal(v: any): any { side++; return v; }
+  const fakeArr: any = { length: 2, 0: { price: 3, qty: 4 }, 1: { price: 2, qty: 5 } };
+  const dynArr = sumLines(nextVal(fakeArr));
+  const dynNum = applyTax(nextVal("20"), nextVal(0.5), nextVal(1));
+  const dynStr = tagCode(nextVal({ length: 7 }));
+  const proxyArr: any = new Proxy([{ price: 6, qty: 2 }], {});
+  const dynProxy = sumLines(proxyArr);
+  return [Math.round(ok * 10), evals, dynArr, dynNum, dynStr, dynProxy, side].join(",");
+}
+</file><command args="run guarded.ts"><stdout>"432,1,22,35,7,12,5"</stdout></command><command args="inspect guarded.ts"><matches pattern=" call_guest "/></command></case>
+<case id="unboxed-typed-locals"><description>Definitely-assigned uninitialized let locals annotated with number or boolean (including through top-level type aliases) stay unboxed without widening callers, while partially assigned, read-before-write, self-referencing, or dynamically widened locals preserve JavaScript undefined and runtime values.</description><file name="locals.ts">type Dollars = number;
+type Line = { unitPrice: number; qty: number };
+type Lines = Line[];
+
+function quote(tier: number, weight: number, express: boolean): Dollars {
+  let rate: Dollars;
+  if (tier === 2) {
+    rate = 0;
+  } else if (tier === 1) {
+    rate = 1.5;
+  } else {
+    rate = 3.25;
+  }
+  let fast: boolean;
+  if (express) {
+    fast = weight &lt;= 8;
+  } else {
+    fast = false;
+  }
+  let fee!: number;
+  if (fast) fee = rate * weight + 12;
+  else fee = rate * weight + 4;
+  return fee;
+}
+
+function withEarlyExit(flag: boolean): number {
+  let amount: number;
+  if (!flag) {
+    return -1;
+  } else {
+    amount = 42;
+  }
+  return amount;
+}
+
+function sumLines(lines: Lines): Dollars {
+  let total: Dollars = 0;
+  for (let i = 0; i &lt; lines.length; i++) total += lines[i].unitPrice * lines[i].qty;
+  return total;
+}
+
+function partial(flag: boolean): any {
+  let x: number;
+  if (flag) {
+    x = 10;
+  }
+  return x;
+}
+
+function readBeforeWrite(): any {
+  let x: number;
+  const before = x;
+  x = 9;
+  return String(before) + ":" + String(x);
+}
+
+function selfReadRhs(): number {
+  let x: number;
+  x = (x as any) ?? 7;
+  return x;
+}
+
+function widened(flag: boolean): any {
+  let x: number;
+  if (flag) {
+    x = "override" as any;
+  } else {
+    x = 5;
+  }
+  return x;
+}
+
+function shadowedAlias(v: any): any {
+  type Dollars = string;
+  let label: Dollars;
+  if (v) label = "ok";
+  else label = "no";
+  return label;
+}
+
+export function main() {
+  const q = quote(2, 4, true) + quote(1, 10, true) + quote(0, 2, false);
+  const s = sumLines([{ unitPrice: 3, qty: 4 }, { unitPrice: 5, qty: 2 }]);
+  return [
+    q,
+    withEarlyExit(true),
+    withEarlyExit(false),
+    s,
+    String(partial(false)),
+    String(partial(true)),
+    readBeforeWrite(),
+    selfReadRhs(),
+    widened(true),
+    widened(false),
+    shadowedAlias(true),
+  ].join(",");
+}
+</file><command args="run locals.ts"><stdout>"41.5,42,-1,22,undefined,10,undefined:9,7,override,5,ok"</stdout></command></case>
+  <case id="type-namespaces-erased">
+    <description>A namespace of types only is erased: nested, exported, inside a function, ambient, and beside a declare statement; its types are read through it.</description>
+    <file name="type-namespaces.ts">
+namespace Shop { export type Id = string; export interface Order { id: Id } export namespace Inner { export type Total = number; } }
+export namespace Api { export type Reply = { ok: boolean }; }
+declare namespace Ambient { const x: number; }
+function make(): Shop.Order { namespace Local { export type T = number; } const t: Local.T = 1; return { id: "o" + t }; }
+const r: Api.Reply = { ok: true };
+const total: Shop.Inner.Total = 3;
+declare const region: string;
+console.log(make().id, r.ok, total);
+    </file>
+    <command args="run type-namespaces.ts"><stdout>o1 true 3
+</stdout></command>
+  </case>
+  <case id="value-namespace-refused">
+    <description>A namespace with values is refused with its reason, beside a declare statement too.</description>
+    <file name="value-namespace.ts">
+declare const region: string;
+namespace Shop { export const rate = 1; }
+    </file>
+    <command args="run value-namespace.ts"><exit>failure</exit><contains stream="output">a namespace with values, which erasable TypeScript leaves out</contains></command>
+  </case>
+  <case id="scalar-result-without-ending-return">
+    <description>A function typed to return a number, a string or a boolean whose body can end without a return gives undefined there, as JavaScript does: an exhaustive switch, an if, an arrow, a method with a loop.</description>
+    <file name="scalar-end.ts">
+type Tier = "gold" | "silver";
+function discount(tier: Tier): number { switch (tier) { case "gold": return 20; case "silver": return 10; } }
+function label(n: number): string { if (n &gt; 0) return "paid"; }
+const ok = (n: number): boolean =&gt; { if (n) return true; };
+class Cart { first(items: number[]): number { for (const i of items) return i; } }
+console.log(discount("gold"), discount("silver"), label(1), label(0), ok(1), ok(0), new Cart().first([4]), new Cart().first([]), label(0) + "!");
+    </file>
+    <command args="run scalar-end.ts"><stdout>20 10 paid undefined true undefined 4 undefined undefined!
+</stdout></command>
+  </case>
+  <case id="enum-member-after-string">
+    <description>tsc's error: an enum member without an initializer after a string member.</description>
+    <file name="enum-after-string.ts">
+enum Tier { Gold = "gold", Silver }
+    </file>
+    <command args="run enum-after-string.ts"><exit>failure</exit><contains stream="output">syntax error: Enum member must have initializer</contains></command>
+  </case>
+  <case id="enum-member-after-computed">
+    <description>tsc's error: an enum member without an initializer after a member whose value is computed.</description>
+    <file name="enum-after-runtime.ts">
+enum Tier { Gold = Math.max(1, 2), Silver }
+    </file>
+    <command args="run enum-after-runtime.ts"><exit>failure</exit><contains stream="output">syntax error: Enum member must have initializer</contains></command>
+  </case>
+  <case id="enum-merged-first-member">
+    <description>tsc's error: a second declaration of an enum whose first member has no initializer.</description>
+    <file name="enum-merged-first.ts">
+enum Tier { Gold = 1 }
+enum Tier { Silver }
+    </file>
+    <command args="run enum-merged-first.ts"><exit>failure</exit><contains stream="output">syntax error: In an enum with multiple declarations, only one declaration can omit an initializer</contains></command>
+  </case>
+  <case id="declare-inside-function">
+    <description>tsc's error: declare inside a function body.</description>
+    <file name="nested-declare.ts">
+function total(): number {
+  declare let rate: number;
+  return 1;
+}
+console.log(total());
+    </file>
+    <command args="run nested-declare.ts"><exit>failure</exit><contains stream="output">syntax error: declare cannot appear inside a block or a function</contains></command>
+  </case>
+  <case id="void-parameter">
+    <description>A parameter typed void holds what its caller passes, undefined when it passes nothing, as tsc's output does.</description>
+    <file name="void-parameter.ts">
+function log(note: void, n: number) { return typeof note + n; }
+console.log(log(undefined, 1));
+const cb = (x: void): number =&gt; 2;
+console.log(cb());
+    </file>
+    <command args="run void-parameter.ts"><stdout>undefined1
+2
+</stdout></command>
+  </case>
 </cases>

@@ -1,0 +1,11 @@
+#!/usr/bin/env ruby
+#MISE description="Build tinyscript-runtime.wasm and tinyscript-runtime-core.wasm, the runtimes a --target wasm module links against on an external WebAssembly engine (docs/wasm-host.md), and the tool with both built in"
+#MISE depends=["tools"]
+#USAGE flag "--build <dir>" help="the build directory (default build)"
+# vim:ft=ruby
+
+require_relative '../../lib/tinyscript'
+
+# The pinned zig cc compiles for wasm32-freestanding, as the release builds a wasm module; the pinned
+# clang assembles the exception tag.
+Tinyscript.run('runtimes', 'all', build: Tinyscript.build_directory, runtimes: 'embedded')

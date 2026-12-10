@@ -4,13 +4,10 @@
  * yet: <construct>". */
 #include "lower-tree.h"
 
-/* The walk's stacks, taken once from the arena's top before the IR: a function deeper or wider than
- * this is not lowered yet. */
-/* The walk's stacks, per function lowered (transient, from the top of the arena): deep enough for
- * nesting far past what people write (4096 syntax nodes, about 1000 parenthesized levels); deeper
- * nesting is a LIMIT at its node (ta_tree_open). */
-/* The walk's frames, at most; its values to begin with, as many again each time they fill. */
-enum { TA_TREE_FRAMES = 4096, TA_TREE_VALUES = 256 };
+/* The walk's stacks, per function lowered, from the arena's top: they begin small and grow as the
+ * function needs (ta_tree_frame_room, ta_tree_push), so neither depth nor width has a bound of its
+ * own; a workspace too small for them is a LIMIT. The values to begin with: */
+enum { TA_TREE_VALUES = 256 };
 
 /* The frame's own rows: what holds code together without being code. */
 static const ta_tree_case ta_tree_frame_rows[] = {
@@ -67,6 +64,19 @@ bool ta_tree_covered(const ta_syntax *syntax, const ta_tree_case *const *cases, 
     }
 }
 
+bool ta_tree_covers(const ta_resolved_source *resolved, const ta_tree_case *const *cases)
+{
+    if (resolved->missing) return false;
+    for (uint32_t word = 0; word < sizeof resolved->symbols / sizeof resolved->symbols[0]; ++word)
+        for (uint64_t bits = resolved->symbols[word]; bits != 0; bits &= bits - 1) {
+            uint32_t symbol = word * 64 + (uint32_t)__builtin_ctzll(bits);
+            /* Never entered by a coverage walk: the root, and export, a token only of an export
+             * statement, which its case lowers whole. */
+            if (cases[symbol] == NULL && symbol != TA_GRAMMAR_program && symbol != TA_GRAMMAR_kw_export) return false;
+        }
+    return true;
+}
+
 /* Whether the symbol is a function that lowers from its tree on its own: a declaration (its
  * definition and its generic entry), a function expression or an arrow (their generic entries). */
 static bool ta_tree_function_symbol(ta_grammar_symbol symbol)
@@ -106,18 +116,45 @@ static void ta_tree_eval_zones(ta_bytes text, ta_resolved_source *resolved)
     for (uint32_t i = 0; i < resolved->reference_count; ++i) {
         const ta_resolved_reference *reference = &resolved->references[i];
         size_t at = reference->start;
-        if (reference->binding != TA_RESOLVE_NONE || reference->function == TA_RESOLVE_NONE || at + 4 > text.length ||
+        if (reference->binding != TA_RESOLVE_NONE || at + 4 > text.length ||
             !ta_equal((ta_bytes){text.data + at, 4}, ta_text("eval"))) continue;
+        /* eval( or eval in parentheses of its own, (eval)( (ta_tree_direct_eval): as many ) after it as ( before. */
+        size_t opened = 0, before = at;
+        while (before > 0) {
+            uint8_t byte = text.data[before - 1];
+            if (byte == '(') ++opened;
+            else if (byte != ' ' && byte != '\t' && byte != '\n' && byte != '\r') break;
+            --before;
+        }
         at += 4;
-        while (at < text.length && (text.data[at] == ' ' || text.data[at] == '\t' || text.data[at] == '\n' || text.data[at] == '\r')) ++at;
+        for (;; ++at) {
+            while (at < text.length && (text.data[at] == ' ' || text.data[at] == '\t' || text.data[at] == '\n' || text.data[at] == '\r'))
+                ++at;
+            if (at >= text.length || text.data[at] != ')' || opened == 0) break;
+            --opened;
+        }
         if (at >= text.length || text.data[at] != '(') continue;
+        /* The top level's blocks around the call, its function's too (a block's class whose field
+         * initializer evals): their bindings, not the realm's. */
+        for (uint32_t binding = 0; binding < resolved->binding_count; ++binding) {
+            ta_resolved_scope *scope = &resolved->scopes[resolved->bindings[binding].scope];
+            if (scope->function == TA_RESOLVE_NONE && scope->kind != TA_SCOPE_MODULE &&
+                scope->start <= reference->start && reference->start < scope->end)
+                resolved->bindings[binding].captured = scope->sees_eval = true;
+        }
+        if (reference->function == TA_RESOLVE_NONE) continue;
         /* The function and those around it: each keeps its bindings in cells, and each closure on the
          * way captures every name in scope (ta_tree_capture), so the eval reaches them all. */
         for (uint32_t function = reference->function; function != TA_RESOLVE_NONE; function = resolved->functions[function].parent)
             resolved->functions[function].sees_eval = true;
         for (uint32_t binding = 0; binding < resolved->binding_count; ++binding) {
-            uint32_t owner = resolved->scopes[resolved->bindings[binding].scope].function;
-            if (owner != TA_RESOLVE_NONE && resolved->functions[owner].sees_eval) resolved->bindings[binding].captured = true;
+            const ta_resolved_binding *entry = &resolved->bindings[binding];
+            const ta_resolved_scope *scope = &resolved->scopes[entry->scope];
+            uint32_t owner = scope->function;
+            /* A class scope around the call, which no function owns: its name and its private names
+             * (linked.c gives the code's own class the caller's cells of these). */
+            bool class_scope = scope->kind == TA_SCOPE_CLASS && scope->start <= reference->start && reference->start < scope->end;
+            if ((owner != TA_RESOLVE_NONE && resolved->functions[owner].sees_eval) || class_scope) resolved->bindings[binding].captured = true;
         }
     }
 }
@@ -134,34 +171,6 @@ static void ta_tree_switch_zones(const ta_syntax *syntax, ta_resolved_source *re
         uint32_t declared = ta_tree_clause_at(syntax, scope->start, entry->start);
         if (declared == UINT32_MAX || declared != ta_tree_clause_at(syntax, scope->start, resolved->references[i].start))
             entry->captured = true;
-    }
-}
-
-/* A declaration where a statement stands alone, the body of a loop, an if, an else or a label: a
- * let, const or using declaration, a class, or a function (strict code has no Annex B.3.2 or
- * B.3.3), an early error (14.6.1, 14.7.1.1, 14.13.1). Its start, or TA_RESOLVE_NONE. */
-static uint32_t ta_tree_lone_declaration(const ta_syntax *syntax)
-{
-    tinyparse_tree_cursor_storage storage;
-    tinyparse_tree_cursor_init(&storage, syntax->tree);
-    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&storage;
-    for (;;) {
-        ta_grammar_symbol symbol = ta_symbol(syntax, cursor);
-        ta_grammar_field field = TA_GRAMMAR_NO_FIELD;
-        if (symbol == TA_GRAMMAR_for_statement || symbol == TA_GRAMMAR_while_statement || symbol == TA_GRAMMAR_do_statement ||
-            symbol == TA_GRAMMAR_labeled_statement || symbol == TA_GRAMMAR_with_statement) field = TA_GRAMMAR_FIELD_body;
-        else if (symbol == TA_GRAMMAR_if_statement) field = TA_GRAMMAR_FIELD_consequence;
-        else if (symbol == TA_GRAMMAR_else_clause) field = TA_GRAMMAR_FIELD_alternative;
-        tinyparse_tree_cursor_storage body = storage;
-        if (field != TA_GRAMMAR_NO_FIELD && ta_goto_field(syntax, (tinyparse_tree_cursor *)&body, field)) {
-            ta_grammar_symbol held = ta_symbol(syntax, (tinyparse_tree_cursor *)&body);
-            if (held == TA_GRAMMAR_lexical_declaration || held == TA_GRAMMAR_class_declaration ||
-                held == TA_GRAMMAR_abstract_class_declaration || held == TA_GRAMMAR_function_declaration)
-                return tinyparse_tree_cursor_start_byte((tinyparse_tree_cursor *)&body);
-        }
-        if (tinyparse_tree_cursor_goto_first_child(cursor)) continue;
-        while (!tinyparse_tree_cursor_goto_next_sibling(cursor))
-            if (!tinyparse_tree_cursor_goto_parent(cursor)) return TA_RESOLVE_NONE;
     }
 }
 
@@ -191,6 +200,11 @@ static uint32_t ta_tree_class_arguments(const ta_resolved_source *resolved, ta_b
     return TA_RESOLVE_NONE;
 }
 
+const ta_resolved_source *ta_tree_resolved(const struct ta_tree_facts *facts)
+{
+    return facts ? &facts->resolved : NULL;
+}
+
 bool ta_tree_scan(const ta_resolve_request *request, ta_source_facts *source)
 {
     struct ta_tree_facts *facts = ta_allocate(&request->compilation->arena, sizeof *facts, _Alignof(struct ta_tree_facts));
@@ -212,14 +226,14 @@ bool ta_tree_scan(const ta_resolve_request *request, ta_source_facts *source)
             "arguments in a class field initializer or static block", request->source, start, {0}});
         return false;
     }
-    start = ta_tree_lone_declaration(request->syntax);
-    if (start != TA_RESOLVE_NONE) {
+    if (facts->resolved.lone != 0) {
         ta_fail(request->compilation, TA_TINYSCRIPT_INVALID, (ta_tinyscript_diagnostic){
-            "a declaration as the body of a loop, an if or a label", request->source, start, {0}});
+            "a declaration as the body of a loop, an if or a label", request->source, facts->resolved.lone - 1, {0}});
         return false;
     }
     ta_tree_switch_zones(request->syntax, &facts->resolved);
     ta_tree_eval_zones(request->compilation->sources[request->source].text, &facts->resolved);
+    ta_resolve_lift(&facts->resolved);
     return true;
 }
 
@@ -265,25 +279,50 @@ void ta_tree_tables(ta_tree_lowering *lowering, uint8_t *bytes)
 
 /* A table of the walk doubled at the arena's top, its entries copied, as the value stack grows
  * (ta_tree_grow_values); NULL when the workspace has no room. */
-typedef struct { const void *entries; uint32_t count, *capacity; size_t size; } ta_tree_table;
-
-static void *ta_tree_grow_table(ta_tree_lowering *lowering, ta_tree_table table)
+void *ta_tree_grow_table(ta_tree_lowering *lowering, ta_tree_growth table)
 {
     ta_arena *arena = lowering->program->scratch;
-    uint32_t capacity = *table.capacity * 2;
+    uint32_t capacity = *table.capacity ? *table.capacity * 2 : TA_TREE_FIRST_ENTRIES;
     void *grown = capacity > *table.capacity ? ta_grow_table(arena, (ta_bytes){table.entries, (size_t)table.count * table.size},
         (size_t)capacity * table.size) : NULL;
-    if (grown == NULL) return lowering->ir.failed = lowering->ir.exhausted = true, NULL; /* LIMIT, never "not lowered yet". */
+    if (grown == NULL) return lowering->ir.failed = lowering->ir.exhausted = true, lowering->outcome = TA_TREE_OUTCOME_LIMIT, NULL;
     *table.capacity = capacity;
     lowering->grown_low = arena->capacity;
     return grown;
+}
+
+void ta_tree_frames(ta_tree_lowering *lowering, uint8_t *bytes)
+{
+    lowering->frame_chunks = (ta_tree_frame **)(bytes + TA_TREE_FRAME_CHUNK * sizeof(ta_tree_frame));
+    lowering->frame_chunks[0] = (ta_tree_frame *)bytes;
+    lowering->frame_capacity = TA_TREE_FRAME_CHUNK;
+    lowering->frame_chunk_capacity = TA_TREE_FIRST_FRAME_CHUNKS;
+}
+
+bool ta_tree_frame_room(ta_tree_lowering *lowering)
+{
+    if (lowering->frame_count < lowering->frame_capacity) return true;
+    uint32_t chunks = lowering->frame_capacity / TA_TREE_FRAME_CHUNK;
+    if (chunks == lowering->frame_chunk_capacity) {
+        ta_tree_frame **table = ta_tree_grow_table(lowering, (ta_tree_growth){lowering->frame_chunks, chunks,
+            &lowering->frame_chunk_capacity, sizeof *table});
+        if (table == NULL) return false;
+        lowering->frame_chunks = table;
+    }
+    ta_arena *arena = lowering->program->scratch;
+    ta_tree_frame *chunk = ta_take_top(arena, TA_TREE_FRAME_CHUNK * sizeof *chunk);
+    if (chunk == NULL) return lowering->ir.failed = lowering->ir.exhausted = true, lowering->outcome = TA_TREE_OUTCOME_LIMIT, false;
+    lowering->grown_low = arena->capacity;
+    lowering->frame_chunks[chunks] = chunk;
+    lowering->frame_capacity += TA_TREE_FRAME_CHUNK;
+    return true;
 }
 
 bool ta_tree_add_entry(ta_tree_lowering *lowering, ta_tree_local entry)
 {
     if (lowering->local_count >= TA_MAX_LOCALS) return ta_tree_frame_full(lowering), false;
     if (lowering->local_count == lowering->local_capacity) {
-        ta_tree_local *grown = ta_tree_grow_table(lowering, (ta_tree_table){lowering->locals, lowering->local_count,
+        ta_tree_local *grown = ta_tree_grow_table(lowering, (ta_tree_growth){lowering->locals, lowering->local_count,
             &lowering->local_capacity, sizeof *grown});
         if (grown == NULL) return false;
         lowering->locals = grown;
@@ -292,11 +331,39 @@ bool ta_tree_add_entry(ta_tree_lowering *lowering, ta_tree_local entry)
     return true;
 }
 
+bool ta_tree_keep_slot(ta_tree_lowering *lowering, ta_tree_slots *slots, uint32_t slot)
+{
+    if (slots->count == slots->capacity) {
+        uint32_t *grown = ta_tree_grow_table(lowering, (ta_tree_growth){slots->slots, slots->count, &slots->capacity, sizeof *grown});
+        if (grown == NULL) return false;
+        slots->slots = grown;
+    }
+    slots->slots[slots->count++] = slot;
+    return true;
+}
+
+uint32_t ta_tree_slot(ta_tree_lowering *lowering, uint8_t type)
+{
+    ta_function *function = lowering->body->function;
+    /* The latest of the type: a statement's temporaries come back together and are taken again
+     * together by the next, so the search ends near the top. */
+    for (uint32_t i = lowering->spare.count; i-- > 0;) {
+        uint32_t slot = lowering->spare.slots[i];
+        if (ta_local_type(function, slot - function->parameter_count) != type) continue;
+        lowering->spare.slots[i] = lowering->spare.slots[--lowering->spare.count];
+        return slot;
+    }
+    if (function->parameter_count + function->local_count >= TA_MAX_LOCALS) return ta_tree_frame_full(lowering);
+    uint32_t slot = function->parameter_count + function->local_count;
+    if (!ta_append_local_type(lowering->program->scratch, function, type)) return ta_tree_frame_full(lowering);
+    return slot;
+}
+
 /* Keeps a temporary the walk took, for its statement to give back (ta_tree_close). */
 static void ta_tree_take_entry(ta_tree_lowering *lowering, uint32_t slot)
 {
     if (lowering->taken_count == lowering->taken_capacity) {
-        uint32_t *grown = ta_tree_grow_table(lowering, (ta_tree_table){lowering->taken, lowering->taken_count,
+        uint32_t *grown = ta_tree_grow_table(lowering, (ta_tree_growth){lowering->taken, lowering->taken_count,
             &lowering->taken_capacity, sizeof *grown});
         if (grown == NULL) return;
         lowering->taken = grown;
@@ -308,7 +375,7 @@ static void ta_tree_take_entry(ta_tree_lowering *lowering, uint32_t slot)
  * attempt gives the top back, so a view of the values taken before still reads them. */
 static bool ta_tree_grow_values(ta_tree_lowering *lowering)
 {
-    uint32_t *grown = ta_tree_grow_table(lowering, (ta_tree_table){lowering->values, lowering->value_count,
+    uint32_t *grown = ta_tree_grow_table(lowering, (ta_tree_growth){lowering->values, lowering->value_count,
         &lowering->value_capacity, sizeof *grown});
     if (grown == NULL) return false;
     lowering->values = grown;
@@ -367,10 +434,17 @@ ta_tree_name ta_tree_resolve(ta_tree_lowering *lowering, const tinyparse_tree_cu
         if (lowering->arguments_cell) return (ta_tree_name){TA_TREE_NAME_CELL, TA_DYNAMIC, lowering->arguments_cell - 1, 0};
         return (ta_tree_name){0};
     }
-    for (uint32_t i = 0; i < lowering->local_count; ++i)
-        if (lowering->locals[i].binding == binding)
-            return (ta_tree_name){lowering->locals[i].cell ? TA_TREE_NAME_CELL : TA_TREE_NAME_LOCAL, lowering->locals[i].type,
-                                  lowering->locals[i].slot, 0};
+    return ta_tree_binding_name(lowering, binding);
+}
+
+ta_tree_name ta_tree_binding_name(ta_tree_lowering *lowering, uint32_t binding)
+{
+    for (uint32_t i = 0; i < lowering->local_count; ++i) {
+        const ta_tree_local *local = &lowering->locals[i];
+        if (local->binding != binding) continue;
+        if (local->shadow != 0) return (ta_tree_name){TA_TREE_NAME_LOCAL, local->shadow_type, local->shadow - 1, 0};
+        return (ta_tree_name){local->cell ? TA_TREE_NAME_CELL : TA_TREE_NAME_LOCAL, local->type, local->slot, 0};
+    }
     const ta_resolved_binding *entry = &lowering->resolved->bindings[binding];
     if ((entry->kind != TA_BIND_FUNCTION && entry->kind != TA_BIND_IMPORT) ||
         lowering->resolved->scopes[entry->scope].kind != TA_SCOPE_MODULE) return (ta_tree_name){0};
@@ -378,8 +452,25 @@ ta_tree_name ta_tree_resolve(ta_tree_lowering *lowering, const tinyparse_tree_cu
     return function == UINT32_MAX ? (ta_tree_name){0} : (ta_tree_name){TA_TREE_NAME_FUNCTION, 0, function, 0};
 }
 
+uint32_t ta_lifted_definition(const ta_program *program, uint32_t source, const ta_resolved_binding *binding)
+{
+    if (binding->lifted == 0) return UINT32_MAX;
+    for (uint32_t index = 0; index < program->function_count; ++index)
+        if (program->functions[index].rebound && program->functions[index].source == source &&
+            program->functions[index].text_start == binding->lifted - 1) return index;
+    return UINT32_MAX;
+}
+
+uint32_t ta_tree_lifted(const ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node)
+{
+    uint32_t binding = ta_tree_binding(lowering, tinyparse_tree_cursor_start_byte((const tinyparse_tree_cursor *)node), false);
+    if (binding == TA_RESOLVE_NONE) return UINT32_MAX;
+    return ta_lifted_definition(lowering->program, lowering->place->source_index, &lowering->resolved->bindings[binding]);
+}
+
 static bool ta_tree_widened(const ta_tree_lowering *lowering, uint32_t binding)
 {
+    if (lowering->widening->all) return true;
     for (uint32_t i = 0; i < lowering->widening->count; ++i)
         if (lowering->widening->bindings[i] == binding) return true;
     return false;
@@ -388,14 +479,11 @@ static bool ta_tree_widened(const ta_tree_lowering *lowering, uint32_t binding)
 bool ta_tree_widen(ta_tree_lowering *lowering, uint32_t binding)
 {
     ta_tree_widening *widening = lowering->widening;
-    if (binding == TA_RESOLVE_NONE || ta_tree_widened(lowering, binding) || widening->count == TA_TREE_WIDENED) return false;
-    /* An annotated parameter keeps its annotation: the refusal stands. */
-    ta_function *function = lowering->body->function;
-    for (uint32_t i = 0; i < lowering->local_count; ++i)
-        if (lowering->locals[i].binding == binding && lowering->locals[i].slot < function->parameter_count &&
-            !(function->inferred_parameters & (1u << lowering->locals[i].slot))) return false;
-    widening->bindings[widening->count++] = binding;
+    if (binding == TA_RESOLVE_NONE || ta_tree_widened(lowering, binding)) return false;
+    if (widening->count == TA_TREE_WIDENED) widening->all = true;
+    else widening->bindings[widening->count++] = binding;
     widening->asked = true;
+    if (lowering->outcome == TA_TREE_OUTCOME_OK) lowering->outcome = TA_TREE_OUTCOME_WIDEN;
     return false;
 }
 
@@ -404,6 +492,7 @@ bool ta_tree_widen_result(ta_tree_lowering *lowering)
     if (lowering->widening->result) return false;
     lowering->widening->result = true;
     lowering->widening->asked = true;
+    if (lowering->outcome == TA_TREE_OUTCOME_OK) lowering->outcome = TA_TREE_OUTCOME_WIDEN;
     return false;
 }
 
@@ -446,17 +535,26 @@ bool ta_tree_redeclare(ta_tree_lowering *lowering, uint32_t binding, uint32_t *s
         /* A parameter is declared first; a body's var or function of its name refers to it later. */
         if (entry->kind == TA_BIND_PARAMETER && ta_tree_var_scoped(resolved->bindings[other].kind) &&
             resolved->bindings[other].kind != TA_BIND_PARAMETER) continue;
-        /* A lexical name declared twice, or beside a var, is an early error, not lowered yet; so is a
-         * function declared twice in a block, where it is lexical (ECMA-262 14.2.1). */
-        if (!ta_tree_var_scoped(entry->kind) || entry->kind == TA_BIND_PARAMETER || !ta_tree_var_scoped(resolved->bindings[other].kind) ||
+        /* A lexical name declared twice, or beside a var, is an early error, and so is a function
+         * declared twice in a block, where it is lexical (ECMA-262 14.2.1): ta_resolve_redeclared
+         * reports them before any function is lowered. */
+        /* A module a ShadowRealm loads keeps its vars in its program's block scope (resolve.c), where
+         * a var may be declared again; a function is lexical there (16.2.1.1). */
+        const ta_resolved_scope *scope = &resolved->scopes[entry->scope];
+        bool instance = lowering->compilation->wrapped.module_instance && scope->kind == TA_SCOPE_BLOCK && scope->symbol == TA_GRAMMAR_program;
+        if (instance ? entry->kind != TA_BIND_VAR || resolved->bindings[other].kind != TA_BIND_VAR :
+            !ta_tree_var_scoped(entry->kind) || entry->kind == TA_BIND_PARAMETER || !ta_tree_var_scoped(resolved->bindings[other].kind) ||
             lowering->function == TA_RESOLVE_NONE || entry->scope != resolved->functions[lowering->function].scope)
             return false;
         for (uint32_t i = 0; i < lowering->local_count; ++i) {
             ta_tree_local earlier = lowering->locals[i];
             if (earlier.binding != other || *slot != UINT32_MAX) continue;
-            /* A typed parameter keeps its type: a var of the same name is refused (not widened yet). */
-            if (!earlier.cell && earlier.type != TA_DYNAMIC) return false;
-            if (!ta_tree_add_entry(lowering, (ta_tree_local){binding, earlier.slot, earlier.type, earlier.cell})) return false;
+            /* A typed parameter redeclared by var or function widens to a tagged local on retry. */
+            if (!earlier.cell && earlier.type != TA_DYNAMIC) {
+                (void)ta_tree_widen(lowering, other);
+                return false;
+            }
+            if (!ta_tree_add_entry(lowering, (ta_tree_local){.binding = binding, .slot = earlier.slot, .type = earlier.type, .cell = earlier.cell})) return false;
             *slot = earlier.slot;
         }
     }
@@ -465,7 +563,6 @@ bool ta_tree_redeclare(ta_tree_lowering *lowering, uint32_t binding, uint32_t *s
 
 uint32_t ta_tree_declare_binding(ta_tree_lowering *lowering, uint32_t binding, uint8_t type)
 {
-    ta_function *function = lowering->body->function;
     if (binding == TA_RESOLVE_NONE) return UINT32_MAX;
     if (lowering->local_count >= TA_MAX_LOCALS) return ta_tree_frame_full(lowering);
     const ta_resolved_source *resolved = lowering->resolved;
@@ -476,19 +573,10 @@ uint32_t ta_tree_declare_binding(ta_tree_lowering *lowering, uint32_t binding, u
     if (again != UINT32_MAX) return again;
     /* The first of several declarations holds whatever each assigns: two functions, a function and a var. */
     if (ta_tree_widened(lowering, binding) || ta_tree_named_again(resolved, binding)) type = TA_DYNAMIC;
-    uint32_t slot = UINT32_MAX;
     /* A slot a scope or a statement gave back, of the type. */
-    for (uint32_t i = 0; i < lowering->spare_count && slot == UINT32_MAX; ++i)
-        if (ta_local_type(function, lowering->spare[i] - function->parameter_count) == type) {
-            slot = lowering->spare[i];
-            lowering->spare[i] = lowering->spare[--lowering->spare_count];
-        }
-    if (slot == UINT32_MAX) {
-        if (function->parameter_count + function->local_count >= TA_MAX_LOCALS) return ta_tree_frame_full(lowering);
-        slot = function->parameter_count + function->local_count;
-        if (!ta_append_local_type(lowering->program->scratch, function, type)) return ta_tree_frame_full(lowering);
-    }
-    if (!ta_tree_add_entry(lowering, (ta_tree_local){binding, slot, type, false})) return UINT32_MAX;
+    uint32_t slot = ta_tree_slot(lowering, type);
+    if (slot == UINT32_MAX) return slot;
+    if (!ta_tree_add_entry(lowering, (ta_tree_local){.binding = binding, .slot = slot, .type = type})) return UINT32_MAX;
     return slot;
 }
 
@@ -522,7 +610,10 @@ static bool ta_tree_message(ta_tree_lowering *lowering, const tinyparse_tree_cur
 
 bool ta_tree_early_error(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node, const char *message)
 {
-    if (ta_tree_message(lowering, node, message)) lowering->early_status = TA_TINYSCRIPT_INVALID;
+    if (ta_tree_message(lowering, node, message)) {
+        lowering->early_status = TA_TINYSCRIPT_INVALID;
+        lowering->outcome = TA_TREE_OUTCOME_EARLY;
+    }
     return false;
 }
 
@@ -580,8 +671,26 @@ bool ta_tree_sloppy_this(const ta_tree_lowering *lowering)
 
 bool ta_tree_unsupported(ta_tree_lowering *lowering, const tinyparse_tree_cursor_storage *node, const char *message)
 {
-    if (ta_tree_message(lowering, node, message)) lowering->early_status = TA_TINYSCRIPT_UNSUPPORTED;
+    if (ta_tree_message(lowering, node, message)) {
+        lowering->early_status = TA_TINYSCRIPT_UNSUPPORTED;
+        lowering->outcome = TA_TREE_OUTCOME_UNSUPPORTED;
+    }
     return false;
+}
+
+ta_tree_outcome ta_tree_classify_failure(const ta_tree_lowering *lowering)
+{
+    if (lowering->ir.exhausted || lowering->program->output_full ||
+        (lowering->body->function && lowering->body->function->frame_full))
+        return TA_TREE_OUTCOME_LIMIT;
+    if (lowering->early != NULL) {
+        if (lowering->early_status == TA_TINYSCRIPT_LIMIT) return TA_TREE_OUTCOME_LIMIT;
+        if (lowering->early_status == TA_TINYSCRIPT_UNSUPPORTED) return TA_TREE_OUTCOME_UNSUPPORTED;
+        return TA_TREE_OUTCOME_EARLY;
+    }
+    if (lowering->widening != NULL && lowering->widening->asked) return TA_TREE_OUTCOME_WIDEN;
+    if (lowering->outcome != TA_TREE_OUTCOME_OK) return lowering->outcome;
+    return TA_TREE_OUTCOME_BUG;
 }
 
 bool ta_tree_report(const ta_place *reader, const ta_tree_lowering *lowering)
@@ -593,9 +702,11 @@ bool ta_tree_report(const ta_place *reader, const ta_tree_lowering *lowering)
 
 uint32_t ta_tree_frame_full(ta_tree_lowering *lowering)
 {
-    if (lowering->frame_count && ta_tree_message(lowering, &lowering->frames[lowering->frame_count - 1].node,
-            TA_TREE_FRAME_FULL))
+    if (lowering->frame_count && ta_tree_message(lowering, &(*ta_tree_frame_at(lowering, lowering->frame_count - 1)).node,
+            TA_TREE_FRAME_FULL)) {
         lowering->early_status = TA_TINYSCRIPT_LIMIT;
+        lowering->outcome = TA_TREE_OUTCOME_LIMIT;
+    }
     return UINT32_MAX;
 }
 
@@ -624,19 +735,8 @@ static bool ta_tree_completion_reset(uint16_t symbol)
 
 uint32_t ta_tree_take_temporary(ta_tree_lowering *lowering, uint8_t type)
 {
-    ta_function *function = lowering->body->function;
-    uint32_t slot = UINT32_MAX;
-    for (uint32_t i = 0; i < lowering->spare_count && slot == UINT32_MAX; ++i)
-        if (ta_local_type(function, lowering->spare[i] - function->parameter_count) == type) {
-            slot = lowering->spare[i];
-            lowering->spare[i] = lowering->spare[--lowering->spare_count];
-        }
-    if (slot == UINT32_MAX) {
-        if (function->parameter_count + function->local_count >= TA_MAX_LOCALS) return ta_tree_frame_full(lowering);
-        slot = function->parameter_count + function->local_count;
-        if (!ta_append_local_type(lowering->program->scratch, function, type)) return ta_tree_frame_full(lowering);
-    }
-    ta_tree_take_entry(lowering, slot);
+    uint32_t slot = ta_tree_slot(lowering, type);
+    if (slot != UINT32_MAX) ta_tree_take_entry(lowering, slot);
     return slot;
 }
 
@@ -657,9 +757,9 @@ bool ta_tree_keeps_resources(const ta_tree_lowering *lowering, const tinyparse_t
 static bool ta_tree_statement_scoped(const ta_tree_lowering *lowering)
 {
     if (lowering->frame_count < 2) return false;
-    const ta_tree_frame *frame = &lowering->frames[lowering->frame_count - 1];
+    const ta_tree_frame *frame = &(*ta_tree_frame_at(lowering, lowering->frame_count - 1));
     uint16_t symbol = frame->symbol;
-    uint16_t parent = lowering->frames[lowering->frame_count - 2].symbol;
+    uint16_t parent = (*ta_tree_frame_at(lowering, lowering->frame_count - 2)).symbol;
     bool declaration = (symbol == TA_GRAMMAR_lexical_declaration || symbol == TA_GRAMMAR_variable_declaration) &&
         !ta_tree_keeps_resources(lowering, &frame->node);
     /* An export of a declaration or a value at a module's top: the same, its bindings module bindings. */
@@ -682,14 +782,16 @@ static bool ta_tree_open(ta_tree_lowering *lowering, const tinyparse_tree_cursor
     const tinyparse_tree_cursor *cursor = (const tinyparse_tree_cursor *)node;
     ta_grammar_symbol symbol = ta_symbol(lowering->syntax, cursor);
     const ta_tree_case *entry = symbol < TA_GRAMMAR_SYMBOL_COUNT ? lowering->cases[symbol] : NULL;
-    if (lowering->frame_count == lowering->frame_capacity) {
-        ta_fail(lowering->compilation, TA_TINYSCRIPT_LIMIT, (ta_tinyscript_diagnostic){
-            "nesting deeper than the compiler's 4096 syntax nodes", lowering->place->source_index,
-            tinyparse_tree_cursor_start_byte(cursor), {0}});
-        return false;
-    }
+    if (!ta_tree_frame_room(lowering)) return false;
     if (entry == NULL) return ta_tree_refuse(lowering, node);
-    ta_tree_frame *frame = &lowering->frames[lowering->frame_count++];
+    /* A for-of's body that is no block, under a using head: a block frame first, which walks it. */
+    if (ta_tree_using_body(lowering, node)) {
+        ta_tree_frame *block = &(*ta_tree_frame_at(lowering, lowering->frame_count++));
+        *block = (ta_tree_frame){.node = *node, .values = lowering->value_count, .symbol = TA_GRAMMAR_statement_block,
+            .visit = TA_TREE_SELF, .taken = lowering->taken_count};
+        return ta_tree_using_scope_enter(lowering, block) || ta_tree_refuse(lowering, node);
+    }
+    ta_tree_frame *frame = &(*ta_tree_frame_at(lowering, lowering->frame_count++));
     *frame = (ta_tree_frame){.node = *node, .values = lowering->value_count, .symbol = (uint16_t)symbol,
         .visit = entry->coverage == TA_TREE_OPAQUE ? TA_TREE_NONE : TA_TREE_CHILDREN, .taken = lowering->taken_count};
     return entry->enter == NULL || entry->enter(lowering, frame) || ta_tree_refuse(lowering, node);
@@ -722,8 +824,8 @@ static void ta_tree_release_scope(ta_tree_lowering *lowering, const ta_tree_fram
          * hold their cells, not the slots. */
         bool own = scope != NULL && scope->kind == TA_SCOPE_CLASS;
         if (((!local.cell && lexical && (scope->kind == TA_SCOPE_BLOCK || scope->kind == TA_SCOPE_CATCH)) || own) &&
-            scope->symbol == frame->symbol && scope->start >= start && scope->end <= end && lowering->spare_count < TA_TREE_SPARE) {
-            lowering->spare[lowering->spare_count++] = local.slot;
+            scope->symbol == frame->symbol && scope->start >= start && scope->end <= end) {
+            ta_tree_keep_slot(lowering, &lowering->spare, local.slot);
             continue;
         }
         lowering->locals[kept++] = local;
@@ -734,15 +836,15 @@ static void ta_tree_release_scope(ta_tree_lowering *lowering, const ta_tree_fram
 /* Leaves the frame on top: its case's leave, whose values replace its children's. */
 static bool ta_tree_close(ta_tree_lowering *lowering)
 {
-    ta_tree_frame *frame = &lowering->frames[lowering->frame_count - 1];
+    ta_tree_frame *frame = &(*ta_tree_frame_at(lowering, lowering->frame_count - 1));
     const ta_tree_case *entry = lowering->cases[frame->symbol];
     if (entry->leave == NULL) {
         if (ta_tree_block_scope(frame->symbol)) ta_tree_release_scope(lowering, frame);
         return true;
     }
     uint32_t children = lowering->value_count;
-    if (!entry->leave(lowering, frame)) return ta_tree_refuse(lowering, &lowering->frames[lowering->frame_count - 1].node);
-    frame = &lowering->frames[lowering->frame_count - 1];
+    if (!entry->leave(lowering, frame)) return ta_tree_refuse(lowering, &(*ta_tree_frame_at(lowering, lowering->frame_count - 1)).node);
+    frame = &(*ta_tree_frame_at(lowering, lowering->frame_count - 1));
     uint32_t made = lowering->value_count - children;
     for (uint32_t i = 0; i < made; ++i) lowering->values[frame->values + i] = lowering->values[children + i];
     lowering->value_count = frame->values + made;
@@ -755,18 +857,13 @@ static bool ta_tree_close(ta_tree_lowering *lowering)
             .body = {(uint32_t[]){reset, statement}, 2}});
     }
     if (ta_tree_block_scope(frame->symbol)) ta_tree_release_scope(lowering, frame);
-    if (ta_tree_statement_scoped(lowering)) {
-        for (uint32_t i = frame->taken; i < lowering->taken_count && lowering->spare_count < TA_TREE_SPARE; ++i)
-            lowering->spare[lowering->spare_count++] = lowering->taken[i];
-        lowering->taken_count = frame->taken;
-    }
+    if (ta_tree_statement_scoped(lowering)) ta_tree_give_back(lowering, frame->taken);
     return true;
 }
 
 void ta_tree_give_back(ta_tree_lowering *lowering, uint32_t taken)
 {
-    for (uint32_t i = taken; i < lowering->taken_count && lowering->spare_count < TA_TREE_SPARE; ++i)
-        lowering->spare[lowering->spare_count++] = lowering->taken[i];
+    for (uint32_t i = taken; i < lowering->taken_count; ++i) ta_tree_keep_slot(lowering, &lowering->spare, lowering->taken[i]);
     if (taken < lowering->taken_count) lowering->taken_count = taken;
 }
 
@@ -775,22 +872,23 @@ bool ta_tree_lower(ta_tree_lowering *lowering, const tinyparse_tree_cursor_stora
     uint32_t base = lowering->frame_count;
     if (!ta_tree_open(lowering, node)) return false;
     while (lowering->frame_count > base) {
-        ta_tree_frame *frame = &lowering->frames[lowering->frame_count - 1];
+        ta_tree_frame *frame = &(*ta_tree_frame_at(lowering, lowering->frame_count - 1));
         if (!frame->leaving) {
             frame->leaving = true;
             tinyparse_tree_cursor_storage child = frame->node;
             tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&child;
             bool found = frame->visit == TA_TREE_CHILDREN ? tinyparse_tree_cursor_goto_first_child(cursor) != 0 :
-                frame->visit == TA_TREE_FIELD ? ta_goto_field(lowering->syntax, cursor, (ta_grammar_field)frame->field) : false;
+                frame->visit == TA_TREE_FIELD ? ta_tree_child(lowering, (ta_grammar_field)frame->field, &child) :
+                frame->visit == TA_TREE_SELF;
             if (found) {
                 if (!ta_tree_open(lowering, &child)) return false;
                 continue;
             }
         }
         if (!ta_tree_close(lowering)) return false;
-        tinyparse_tree_cursor_storage next = lowering->frames[--lowering->frame_count].node;
+        tinyparse_tree_cursor_storage next = (*ta_tree_frame_at(lowering, --lowering->frame_count)).node;
         if (lowering->frame_count == base) break;
-        const ta_tree_frame *parent = &lowering->frames[lowering->frame_count - 1];
+        const ta_tree_frame *parent = &(*ta_tree_frame_at(lowering, lowering->frame_count - 1));
         if (parent->visit == TA_TREE_CHILDREN && tinyparse_tree_cursor_goto_next_sibling((tinyparse_tree_cursor *)&next) &&
             !ta_tree_open(lowering, &next)) return false;
     }
@@ -850,7 +948,7 @@ bool ta_tree_hold(const ta_tree_unit *unit, uint32_t source)
         ta_tree_free(kept); /* parsed from a text the source no longer has */
     }
     ta_tree_vacate(trees); /* before the parse, which may need what it frees */
-    ta_tree_parsed parsed = {0};
+    ta_tree_parsed parsed = {.module = ta_source_module(unit->compilation, source)};
     tinyparse_parser *parser = ta_tree_parse(unit->scanner, &unit->compilation->sources[source], &parsed);
     /* The pool reuses its freed chunks without merging them, and kept trees hold some of it, so a parse
      * that once fit can run out: every kept tree is freed, and with no parser alive the engine starts
@@ -908,6 +1006,7 @@ static uint32_t ta_tree_build(ta_tree_lowering *lowering, const tinyparse_tree_c
     /* A class as the root is its default constructor, unless the root is a field's value, a class
      * expression the initializer evaluates. */
     const ta_lexical *member = lowering->body->lexical;
+    if (member != NULL && member->auto_accessor) return ta_tree_auto_accessor(lowering, declaration);
     if ((symbol == TA_GRAMMAR_class_declaration || symbol == TA_GRAMMAR_abstract_class_declaration ||
          symbol == TA_GRAMMAR_class_expression) &&
         !(member != NULL && member->initializer && !member->static_block)) return ta_tree_default_constructor(lowering);
@@ -945,6 +1044,7 @@ static uint32_t ta_tree_build(ta_tree_lowering *lowering, const tinyparse_tree_c
      * start: that function's parameters are its own, and the initializer creates its closure. */
     const ta_lexical *lexical = lowering->body->lexical;
     bool initializer = lexical != NULL && lexical->initializer && !lexical->static_block;
+    uint32_t copied = 0; /* The copies of annotated parameters whose bindings are tagged locals. */
     for (uint32_t binding = initializer ? TA_RESOLVE_NONE : resolved->scopes[scope].first_binding; binding != TA_RESOLVE_NONE;
          binding = resolved->bindings[binding].next) {
         const ta_resolved_binding *entry = &resolved->bindings[binding];
@@ -959,10 +1059,23 @@ static uint32_t ta_tree_build(ta_tree_lowering *lowering, const tinyparse_tree_c
         while (index < source->parameter_count && !ta_equal(source->parameters[index], entry->name)) ++index;
         if (index == source->parameter_count) return 0;
         if (ta_tree_parameter_form(source, index)) continue;
-        /* A generic entry's parameters are tagged already; a definition's inferred one may be widened. */
+        /* A generic entry's parameters are tagged already; a definition's inferred one may be widened.
+         * An annotated one keeps its representation, which its callers pass: its binding moves to a
+         * tagged local the body fills from it first. */
+        if (!base && ta_tree_widened(lowering, binding) && function->parameter_types[index] != TA_DYNAMIC &&
+            !(function->inferred_parameters & (1u << index))) {
+            uint8_t type = function->parameter_types[index];
+            uint32_t slot = ta_tree_declare_binding(lowering, binding, TA_DYNAMIC);
+            if (slot == UINT32_MAX) return 0;
+            uint32_t copy = ta_ir_local_set(&lowering->ir, (ta_ir_local_set_fields){.local = slot, .variable = TA_DYNAMIC,
+                .value = ta_ir_box(&lowering->ir, ta_ir_local_get(&lowering->ir, (ta_ir_local_get_fields){.local = index, .type = type}), 0)});
+            uint32_t steps[2] = {copied, copy};
+            copied = copied == 0 ? copy : ta_ir_sequence(&lowering->ir, (ta_ir_sequence_fields){.type = TA_VOID, .body = {steps, 2}});
+            continue;
+        }
         if (!base && ta_tree_widened(lowering, binding)) function->parameter_types[index] = TA_DYNAMIC;
-        if (!ta_tree_add_entry(lowering, (ta_tree_local){binding, index + base,
-            base ? TA_DYNAMIC : function->parameter_types[index], false})) return 0;
+        if (!ta_tree_add_entry(lowering, (ta_tree_local){.binding = binding, .slot = index + base,
+            .type = base ? TA_DYNAMIC : function->parameter_types[index]})) return 0;
     }
     /* An arrow's body is its arrow_body child's (a node of no field): a block, or an expression
      * whose value it returns. */
@@ -992,11 +1105,30 @@ static uint32_t ta_tree_build(ta_tree_lowering *lowering, const tinyparse_tree_c
      * undefined below ends it, as a block that runs off its end does. */
     if (expression && (body_type == TA_VOID || body_type == TA_IR_NEVER)) expression = false;
     if (expression) {
-        if (function->infer_result) return 0;
+        /* The value is returned as a return statement's is (lower-tree-statement.c): it settles an
+         * inferred result, and a tagged one widens an annotated scalar result. */
+        if (function->infer_result) lowering->returns = lowering->returns == 0 || lowering->returns == body_type ? body_type : TA_DYNAMIC;
+        else if (body_type == TA_DYNAMIC && function->result_type != TA_DYNAMIC) {
+            (void)ta_tree_widen_result(lowering);
+            return 0;
+        } else if (body_type != function->result_type && function->result_type != TA_DYNAMIC) return 0;
         /* An async arrow's value completes its generator (its promise), as a return's does. */
         uint32_t value = ta_ir_return(ir, (ta_ir_return_fields){.site = ta_tree_site(lowering, &body),
             .value = ta_tree_generator_result(lowering, statements)});
         statements = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_VOID, .body = {&value, 1}});
+    }
+    if (lowering->derived_exit != 0) {
+        /* A derived constructor whose returns in a catching try leave its body (ta_tree_derived_return):
+         * the body in the block they leave, then the one return of what they kept, undefined when the
+         * body ran off its end, whose check ta_tree_class_returns makes outside every try. */
+        uint32_t kept = lowering->derived_kept - 1;
+        ta_ir_attach(ir, lowering->derived_exit, statements);
+        uint32_t steps[3] = {
+            ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = kept, .variable = TA_DYNAMIC,
+                .value = ta_ir_i64_const(ir, (ta_ir_i64_const_fields){.i64 = ta_tag_prefix(TA_VOID), .type = TA_DYNAMIC})}),
+            lowering->derived_exit,
+            ta_ir_return(ir, (ta_ir_return_fields){.value = ta_ir_local_get(ir, (ta_ir_local_get_fields){.local = kept, .type = TA_DYNAMIC})})};
+        statements = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_IR_NEVER, .body = {steps, 3}});
     }
     /* The result: an annotation's, or what the returns gave (d-summaries: a callee compiled before
      * its callers settles it). A body that can end without a return gives undefined. */
@@ -1011,13 +1143,16 @@ static uint32_t ta_tree_build(ta_tree_lowering *lowering, const tinyparse_tree_c
         if (type == TA_NULL) type = TA_DYNAMIC;
         function->result_type = type;
     } else if (!ends && function->result_type != TA_VOID && function->result_type != TA_DYNAMIC) {
-        /* A body typed to give a number, a string or a boolean that can end without a return would give
-         * undefined, which its type cannot hold (tsc refuses it too: a missing ending return). */
-        ta_tree_unsupported(lowering, &body, "a function typed to return a scalar must return a value on all normal paths");
+        /* A body typed to give a number, a string or a boolean that can end without a return gives
+         * undefined there, which its type cannot hold: it is lowered again with a tagged result, as a
+         * tagged return value widens it. An exhaustive switch whose cases all return is one (tsc
+         * accepts it). */
+        (void)ta_tree_widen_result(lowering);
         return 0;
     }
     ir->result = function->result_type;
     uint32_t root = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_IR_NEVER});
+    if (copied != 0) ta_ir_attach(ir, root, copied);
     ta_ir_attach(ir, root, prologue);
     if (lowering->completes)
         ta_ir_attach(ir, root, ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = lowering->completion, .variable = TA_DYNAMIC,
@@ -1047,7 +1182,7 @@ bool ta_tree_exhausted(ta_place *reader, const ta_tree_lowering *lowering, const
     return ta_limit(reader, "compilation workspace exhausted");
 }
 
-bool ta_tree_unlowered_at(const ta_tree_unlowered *error, const tinyparse_tree_cursor_storage *node)
+bool ta_tree_bug_at(const ta_tree_bug *error, const tinyparse_tree_cursor_storage *node)
 {
     const tinyparse_tree_cursor *cursor = (const tinyparse_tree_cursor *)node;
     ta_place *reader = error->place;
@@ -1060,9 +1195,9 @@ bool ta_tree_unlowered_at(const ta_tree_unlowered *error, const tinyparse_tree_c
         tinyparse_string name = tinyparse_tree_symbol_name(error->syntax->tree, tinyparse_tree_cursor_kind(cursor));
         what = (ta_bytes){name.pointer, name.length};
     }
-    ta_bytes prefix = ta_text("not lowered yet: ");
+    ta_bytes prefix = ta_text("internal lowering error: ");
     char *message = ta_allocate(&reader->compilation->arena, prefix.length + what.length + 1, 1);
-    if (message == NULL) return ta_error(reader, "not lowered yet");
+    if (message == NULL) return ta_error(reader, "internal lowering error");
     ta_copy(message, prefix.data, prefix.length);
     if (what.length) ta_copy(message + prefix.length, what.data, what.length);
     message[prefix.length + what.length] = 0;
@@ -1087,6 +1222,16 @@ static bool ta_tree_kernel_intrinsic(uint32_t intrinsic)
     return false;
 }
 
+bool ta_tree_kernel(const ta_ir *ir)
+{
+    for (uint32_t node = 0; node < ir->count; ++node) {
+        uint8_t kind = ir->nodes[node].kind;
+        if (kind == TA_IR_CALL_DEFINITION || kind == TA_IR_CALL_INDIRECT ||
+            (kind == TA_IR_CALL_INTRINSIC && !ta_tree_kernel_intrinsic(ir->nodes[node].index))) return false;
+    }
+    return true;
+}
+
 /* What ta_tree_math_guard takes: the lowering as it was before the first body, and that body. */
 typedef struct {
     const ta_tree_lowering *start;
@@ -1104,13 +1249,7 @@ static uint32_t ta_tree_math_guard(ta_tree_lowering *lowering, ta_tree_math_bodi
 {
     ta_ir *ir = &lowering->ir;
     ta_tree_widening *widening = lowering->widening;
-    bool kernel = lowering->generic != NULL;
-    for (uint32_t node = 0; kernel && node < ir->count; ++node) {
-        uint8_t kind = ir->nodes[node].kind;
-        kernel = kind != TA_IR_CALL_DEFINITION && kind != TA_IR_CALL_INDIRECT &&
-            (kind != TA_IR_CALL_INTRINSIC || ta_tree_kernel_intrinsic(ir->nodes[node].index));
-    }
-    if (!kernel) {
+    if (lowering->generic == NULL || !ta_tree_kernel(ir)) {
         widening->generic_math = true;
         widening->asked = true;
         return 0;
@@ -1141,16 +1280,9 @@ static uint32_t ta_tree_math_guard(ta_tree_lowering *lowering, ta_tree_math_bodi
             ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_I32_AND, .type = TA_BOOLEAN, .left = guard, .right = original});
     }
     if (number) { /* The global Number is still the realm's own (d-patched-builtins). */
-        uint32_t key;
-        if (!ta_intern_string((ta_emitter){lowering->place, lowering->body}, (ta_string_request){.literal =
-            (ta_literal){.kind = TA_WORD, .text = ta_text("Number")}}, &key)) return 0;
-        uint32_t read = ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_OBJECT_READ_FIELD,
-            .type = TA_DYNAMIC, .arguments = {(uint32_t[]){ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){
-            .intrinsic = TA_INTRINSIC_GLOBAL_OBJECT, .type = TA_RECORD}),
-            ta_ir_i32_const(ir, (ta_ir_i32_const_fields){.i32 = (int32_t)key, .type = TA_BOOLEAN})}, 2}});
-        uint32_t original = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_I64_EQ, .type = TA_BOOLEAN, .left = read,
-            .right = ta_ir_i64_const(ir, (ta_ir_i64_const_fields){.i64 = ta_tag_prefix(TA_NATIVE) | TA_NATIVE_GLOBAL_NUMBER,
-            .type = TA_DYNAMIC})});
+        uint32_t which = ta_ir_i32_const(ir, (ta_ir_i32_const_fields){.i32 = TA_NATIVE_GLOBAL_NUMBER, .type = TA_BOOLEAN});
+        uint32_t original = ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_CONSTRUCTOR_ORIGINAL,
+            .type = TA_BOOLEAN, .arguments = {&which, 1}});
         guard = guard == 0 ? original :
             ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_I32_AND, .type = TA_BOOLEAN, .left = guard, .right = original});
     }
@@ -1164,15 +1296,16 @@ static bool ta_tree_attempt(ta_tree_lowering *lowering, const tinyparse_tree_cur
 {
     ta_body *body = lowering->body;
     ta_arena *arena = body->program->scratch;
+    ta_reserve_literals(body->program, tinyparse_tree_cursor_end_byte((const tinyparse_tree_cursor *)declaration) -
+        tinyparse_tree_cursor_start_byte((const tinyparse_tree_cursor *)declaration));
     size_t top = arena->capacity;
     /* Not cleared: each stack and table writes an entry before it reads it, below its count. */
-    uint8_t *stacks = ta_take_top(arena, TA_TREE_FRAMES * sizeof(ta_tree_frame) + TA_TREE_TABLE_BYTES +
-        TA_TREE_VALUES * sizeof(uint32_t));
-    if (stacks == NULL) return lowering->ir.exhausted = true, false; /* LIMIT, never "not lowered yet". */
+    uint8_t *stacks = ta_take_top(arena, TA_TREE_FRAME_BYTES + TA_TREE_TABLE_BYTES + TA_TREE_VALUES * sizeof(uint32_t));
+    if (stacks == NULL) return lowering->ir.exhausted = true, lowering->outcome = TA_TREE_OUTCOME_LIMIT, false;
     size_t bottom = arena->capacity;
-    lowering->frames = (ta_tree_frame *)stacks;
-    ta_tree_tables(lowering, stacks + TA_TREE_FRAMES * sizeof(ta_tree_frame));
-    lowering->values = (uint32_t *)(stacks + TA_TREE_FRAMES * sizeof(ta_tree_frame) + TA_TREE_TABLE_BYTES);
+    ta_tree_frames(lowering, stacks);
+    ta_tree_tables(lowering, stacks + TA_TREE_FRAME_BYTES);
+    lowering->values = (uint32_t *)(stacks + TA_TREE_FRAME_BYTES + TA_TREE_TABLE_BYTES);
     ta_ir_begin(&lowering->ir, arena);
     const ta_place *saved = body->place;
     body->place = lowering->place;
@@ -1182,12 +1315,16 @@ static bool ta_tree_attempt(ta_tree_lowering *lowering, const tinyparse_tree_cur
     if (root != 0 && (lowering->math_name_count != 0 || lowering->math_number))
         root = ta_tree_math_guard(lowering, (ta_tree_math_bodies){&start, declaration, root});
     if (root != 0) ta_tree_inline_keep(lowering, root);
-    bool written = root != 0 && ta_ir_represent(&lowering->ir) && ta_ir_emit(&lowering->ir, body, root);
+    lowering->ir.function = body->function;
+    bool written = root != 0 && ta_ir_optimize(&lowering->ir, &root) &&
+        ta_ir_represent(&lowering->ir) && ta_ir_rewrite(&lowering->ir, &root);
+    if (written) ta_ir_share_boxes(&lowering->ir, root);
+    body->function->bc_only = false;
+    written = written && lowering->compilation->status == TA_TINYSCRIPT_OK && ta_ir_emit_code(&lowering->ir, body, root);
     if (written) ta_write_byte(&body->writer, TA_OP_END);
-    written = written && !body->writer.failed && lowering->compilation->status == TA_TINYSCRIPT_OK;
+    written = ta_body_written(body) && written && lowering->compilation->status == TA_TINYSCRIPT_OK;
     if (!written) body->function->inline_nodes = NULL;
     body->place = saved;
-    lowering->image_full = body->writer.failed;
     ta_ir_end(&lowering->ir);
     /* The stacks went first at the top; given back when nothing but the walk's values took it since. */
     if (arena->capacity == bottom || arena->capacity == lowering->grown_low) arena->capacity = top;
@@ -1202,57 +1339,101 @@ bool ta_tree_function(const ta_tree_unit *unit, ta_place *reader, ta_body *body)
     const ta_function *source = body->generic_source ? body->generic_source : function;
     const ta_lexical *lexical = body->lexical;
     if (source->evaluator) return ta_tree_evaluator(unit, reader, body);
-    /* A module that does not link is never evaluated, and nothing outside its import()s reaches it. */
+    /* A module that does not link is never evaluated, and nothing outside its import()s reaches it: its
+     * functions trap, with register code as every function has. */
     if (source->source < body->program->source_capacity && body->program->plans[source->source].link_error) {
-        ta_write_byte(&body->writer, TA_OP_UNREACHABLE);
+        ta_start_tree tree;
+        ta_ir *ir = ta_start_begin(&tree, body, function->result_type);
+        if (!ta_start_write(&tree, ta_ir_unreachable(ir, (ta_ir_unreachable_fields){0}))) return false;
         ta_write_byte(&body->writer, TA_OP_END);
-        return !body->writer.failed;
+        return ta_body_written(body);
     }
-    /* A Script's entry is its top level, lowered as a module's is (lower-tree-module.c). */
+    /* A Script's entry is its top level, lowered as a module's is (lower-tree-module.c). Its generic
+     * entry is only the code slot of a direct eval's environment closure there, never called. */
     if (source->script && !body->generic_source) return ta_tree_script(unit, reader, body);
+    if (source->script && !source->evaluator) {
+        ta_start_tree tree;
+        ta_ir *ir = ta_start_begin(&tree, body, function->result_type);
+        if (!ta_start_write(&tree, ta_ir_unreachable(ir, (ta_ir_unreachable_fields){0}))) return false;
+        ta_write_byte(&body->writer, TA_OP_END);
+        return ta_body_written(body);
+    }
     const ta_source_facts *facts = reader->source;
     if (facts->tree_facts == NULL || !ta_tree_hold(unit, source->source))
-        return reader->compilation->status != TA_TINYSCRIPT_OK ? false : ta_error(reader, "not lowered yet: a source the parser refuses");
+        return reader->compilation->status != TA_TINYSCRIPT_OK ? false : ta_error(reader, "internal lowering error: syntax tree unavailable");
     ta_tree_source *held = ta_tree_held(unit);
-    ta_tree_unlowered error = {reader, &held->syntax, NULL, function};
+    ta_tree_bug error = {reader, &held->syntax, NULL, function};
     tinyparse_tree_cursor_storage declaration;
     uint8_t member = ta_tree_class_member(&(ta_tree_class_unit){&held->syntax, reader, lexical}, &declaration);
-    if (!member && !ta_tree_find(&held->syntax, source->text_start, &declaration)) return ta_tree_unlowered_at(&error, &declaration);
+    if (!member && !ta_tree_find(&held->syntax, source->text_start, &declaration)) return ta_tree_bug_at(&error, &declaration);
     error.what = source->script ? "script function used as a value" :
         function->local_count != 0 ? "function with locals before its body" :
         lexical && !member && (lexical->method || lexical->home) ? "method" :
         lexical && !member && (lexical->fields || lexical->initializer || lexical->static_block) ? "class field or static block" :
         lexical && !member && lexical->implicit_derived ? "derived class constructor" :
         body->generic_source && !member && source->callable_kind >= TA_JS_CLASS ? "class used as a value" :
-        body->generic_source && body->library ? "library function used as a value" : NULL;
-    if (error.what) return ta_tree_unlowered_at(&error, &declaration);
+        body->generic_source && body->library && !body->program->builtins ? "library function used as a value" : NULL;
+    if (error.what) return ta_tree_bug_at(&error, &declaration);
     const ta_tree_case *cases[TA_GRAMMAR_SYMBOL_COUNT];
     ta_tree_case_table(cases);
     tinyparse_tree_cursor_storage uncovered = declaration;
-    if (!ta_tree_covered(&held->syntax, cases, &uncovered)) return ta_tree_unlowered_at(&error, &uncovered);
+    /* An auto-accessor's getter or setter lowers nothing of its field: the compiler makes its body. */
+    if (member != TA_TREE_MEMBER_AUTO_ACCESSOR && !ta_tree_covers(&facts->tree_facts->resolved, cases) &&
+        !ta_tree_covered(&held->syntax, cases, &uncovered))
+        return ta_tree_bug_at(&error, &uncovered);
     ta_compilation *compilation = unit->compilation;
     ta_emission_mark mark = ta_mark_emission(body);
     uint8_t result = function->result_type;
     ta_tree_widening widening = {0}, generic = {0};
     ta_tree_lowering lowering;
     const ta_place entered = *reader;
+    uint32_t self_tries = 0;
+    bool tried_dynamic = false;
     for (bool widened_all = false;;) {
         *reader = entered;
         lowering = (ta_tree_lowering){.compilation = compilation, .program = body->program, .body = body, .place = reader,
             .syntax = &held->syntax, .resolved = &facts->tree_facts->resolved, .text = {compilation->sources[source->source].text.data,
-            compilation->sources[source->source].text.length}, .cases = cases, .frame_capacity = TA_TREE_FRAMES,
+            compilation->sources[source->source].text.length}, .cases = cases,
             .value_capacity = TA_TREE_VALUES, .widening = &widening, .generic = &generic};
         widening.asked = false;
+        widening.self_called = false;
         generic.asked = false;
-        if (ta_tree_attempt(&lowering, &declaration)) return true;
+        if (ta_tree_attempt(&lowering, &declaration)) {
+            /* Direct recursion settles at a fixed point, optimistically: when the calls of itself
+             * dispatched, it is lowered again with them direct, taken to give a scalar (the result
+             * inferred, else a number). The assumption is kept when the lowering infers that result
+             * again: every return then gives it whenever the calls of itself do. Otherwise the result
+             * it inferred is tried once more, and then the calls dispatch as at first. */
+            uint8_t inferred = function->result_type;
+            bool scalar = inferred == TA_NUMBER || inferred == TA_STRING || inferred == TA_BOOLEAN;
+            if (widening.self_result != 0 ? inferred == widening.self_result : !widening.self_called || self_tries != 0)
+                return true;
+            ++self_tries;
+            widening.self_result = widening.self_result == 0 ? (scalar ? inferred : TA_NUMBER) :
+                scalar && self_tries < 3 ? inferred : 0;
+            ta_restore_emission(body, &mark);
+            function->result_type = widening.result || generic.result ? TA_DYNAMIC : result;
+            function->local_count = 0;
+            continue;
+        }
         if (compilation->status != TA_TINYSCRIPT_OK && compilation->status != TA_TINYSCRIPT_UNSUPPORTED) return false;
         ta_restore_emission(body, &mark);
-        if (lowering.ir.exhausted) return ta_tree_exhausted(reader, &lowering, &declaration);
-        if (lowering.image_full) { /* The image's buffer ran out: a LIMIT too, which compiler.c names. */
-            compilation->status = TA_TINYSCRIPT_LIMIT;
-            return false;
+        ta_tree_outcome outcome = ta_tree_classify_failure(&lowering);
+        if (outcome == TA_TREE_OUTCOME_LIMIT) {
+            if (lowering.ir.exhausted) return ta_tree_exhausted(reader, &lowering, &declaration);
+            if (body->program->output_full) { /* The code ran out of room: a LIMIT too, which compiler.c names. */
+                compilation->status = TA_TINYSCRIPT_LIMIT;
+                return false;
+            }
+            if (lowering.early) {
+                compilation->status = TA_TINYSCRIPT_OK;
+                reader->offset = tinyparse_tree_cursor_start_byte((const tinyparse_tree_cursor *)&lowering.refused);
+                return ta_tree_report(reader, &lowering);
+            }
+            return ta_tree_bug_at(&error, lowering.has_refused ? &lowering.refused : &declaration);
         }
-        if (lowering.early) { /* An early error, or a refusal with its reason, stands whatever the types. */
+        if (outcome == TA_TREE_OUTCOME_EARLY || outcome == TA_TREE_OUTCOME_UNSUPPORTED) {
+            /* An early error, or a refusal with its reason, stands whatever the types. */
             compilation->status = TA_TINYSCRIPT_OK;
             reader->offset = tinyparse_tree_cursor_start_byte((const tinyparse_tree_cursor *)&lowering.refused);
             return ta_tree_report(reader, &lowering);
@@ -1261,7 +1442,7 @@ bool ta_tree_function(const ta_tree_unit *unit, ta_place *reader, ta_body *body)
         function->local_count = 0;
         compilation->status = TA_TINYSCRIPT_OK;
         *compilation->diagnostic = (ta_tinyscript_diagnostic){0};
-        if (widening.asked) continue;
+        if (outcome == TA_TREE_OUTCOME_WIDEN) continue;
         /* An unannotated parameter is tried as a number first; then as any value (d-summaries). */
         if (!widened_all && function->inferred_parameters) {
             for (uint32_t j = 0; j < function->parameter_count; ++j)
@@ -1269,7 +1450,28 @@ bool ta_tree_function(const ta_tree_unit *unit, ta_place *reader, ta_body *body)
             widened_all = true;
             continue;
         }
+        /* A refusal under an assumed result of the function's own calls is tried without it. */
+        if (widening.self_result != 0) {
+            widening.self_result = 0;
+            continue;
+        }
+        /* Last-resort fallback: lower once completely dynamically (all bindings and result tagged,
+         * generic Math, no optimistic self-recursion). Runs only after specialization failed. */
+        if (!tried_dynamic) {
+            tried_dynamic = true;
+            widening.all = true;
+            widening.result = true;
+            widening.generic_math = true;
+            widening.self_result = 0;
+            generic.all = true;
+            generic.result = true;
+            generic.generic_math = true;
+            for (uint32_t j = 0; j < function->parameter_count; ++j)
+                if (function->inferred_parameters & (1u << j)) function->parameter_types[j] = TA_DYNAMIC;
+            function->result_type = TA_DYNAMIC;
+            continue;
+        }
         break;
     }
-    return ta_tree_unlowered_at(&error, lowering.has_refused ? &lowering.refused : &declaration);
+    return ta_tree_bug_at(&error, lowering.has_refused ? &lowering.refused : &declaration);
 }

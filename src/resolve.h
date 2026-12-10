@@ -53,6 +53,7 @@ typedef struct {
     uint32_t start, end;
     uint16_t symbol;
     uint8_t kind; /* ta_scope_kind */
+    bool sees_eval; /* A block at the top level around a direct eval: its bindings stay in their cells. */
     uint32_t parent; /* TA_RESOLVE_NONE for the module's. */
     uint32_t function; /* The function whose frame holds the scope's bindings; TA_RESOLVE_NONE at the top level. */
     uint32_t first_binding; /* The scope's bindings are a list through ta_resolved_binding.next. */
@@ -77,6 +78,9 @@ typedef struct {
     bool captured; /* A function other than its own refers to it. */
     bool enumeration; /* A TypeScript enum's name (lower-tree-enum.c); merged declarations share it. */
     bool assigned; /* Written by name: an assignment's left side, an update's operand, a for-in or for-of head. */
+    /* A function declaration at a function's top level that a call by its name may reach as a
+     * definition of the program (ta_resolve_lift): one past its declaration's start; 0 otherwise. */
+    uint32_t lifted;
 } ta_resolved_binding;
 
 /* An identifier that reads or writes a name: the binding it finds, or TA_RESOLVE_NONE for a name the
@@ -98,6 +102,8 @@ typedef struct {
     bool computed_name;     /* or a key evaluated at run time; neither: no inferred name. */
     bool has_inferred_name;
     bool sees_eval; /* It or a function inside it makes a direct eval: its closure captures every name in scope. */
+    bool reaches_out; /* It or a function inside it refers to a binding of neither, nor the module's (ta_resolve_lift). */
+    bool nests; /* A function or a class is inside it (ta_resolve_lift). */
     uint32_t parent; /* The enclosing function; TA_RESOLVE_NONE at the top level. */
     uint32_t scope;
 } ta_resolved_function;
@@ -161,6 +167,17 @@ typedef struct {
     ta_resolved_member *members;
     uint32_t scope_count, binding_count, reference_count, function_count, class_count, element_count,
         call_count, shape_count, member_count;
+    /* The symbols of the nodes the walks enter (an erased type's own, not its contents'), a bit
+     * each, and whether one of them is a node the parser inserted: what the lowering's coverage
+     * check asks of every function in one look (ta_tree_covers). */
+    uint64_t symbols[(TA_GRAMMAR_SYMBOL_COUNT + 63) / 64];
+    bool missing;
+    /* The first declaration where a statement stands alone, the body of a loop, an if, an else or a
+     * label (an early error, 14.6.1, 14.7.1.1, 14.13.1): its start + 1, or 0. */
+    uint32_t lone;
+    /* At least the source's leaves (binding.c's ta_read_leaves): its nodes the walks enter, and the
+     * bytes of the erased ones, whose contents they do not. */
+    uint32_t leaf_bound;
 } ta_resolved_source;
 
 typedef struct {
@@ -173,6 +190,11 @@ typedef struct {
  * (the compilation's status says so). */
 bool ta_resolve(const ta_resolve_request *request, ta_resolved_source *out);
 
+/* Whether a compilation's source is module code, whose top level is [+Await] and reserves await
+ * (16.2.1.1): every source but a Script entry that is not a module instance's, and code compiled at
+ * run time (eval, Function: its source 0), which is a Script's. */
+bool ta_source_module(const ta_compilation *compilation, uint32_t source);
+
 /* A table to search: its entries (each beginning with its uint32_t start), their count and size. */
 typedef struct {
     const void *entries;
@@ -184,15 +206,38 @@ typedef struct {
  * start; the first entry at start is found. */
 uint32_t ta_resolve_find(ta_resolve_table table, uint32_t start);
 
+/* The function whose source text is start to end (a ta_function's text_start and text_end): the
+ * entry at start, or else the one that ends at end and starts before start, at a class element's
+ * static and the comments after it, which a method's source text leaves out (binding.c).
+ * TA_RESOLVE_NONE when none. */
+uint32_t ta_resolve_function_of(const ta_resolved_source *resolved, uint32_t start, uint32_t end);
+
+/* The last function to start at or before offset (the table is in document order), or TA_RESOLVE_NONE. */
+uint32_t ta_resolve_function_before(const ta_resolved_source *resolved, uint32_t offset);
+
 /* Whether two identifiers' texts are the same name: the same code points once their escapes are
  * read (ECMA-262 12.7.1), so b\u{63} is bc. Text without a backslash is compared as bytes. */
 bool ta_resolve_same_name(ta_bytes left, ta_bytes right);
+
+/* Whether the node is a TypeScript namespace of types only (namespace T { export type X = ... }),
+ * which declares no value and is erased whole: an internal_module or module_declaration whose body
+ * holds only type aliases, interfaces, such namespaces, and exports of them. A namespace with a
+ * value is no type namespace: it compiles to an object in tsc's emit, outside erasable TypeScript. */
+bool ta_type_namespace(const ta_syntax *syntax, const tinyparse_tree_cursor_storage *node);
 
 /* The first redeclaration early error of a resolved source: two declarations of a name in one
  * scope where one is lexical, or a var under a block that declares its name lexically (ECMA-262
  * 14.2.1, Annex B.3.4). The start of the declaring identifier at fault, with *message set; or
  * TA_RESOLVE_NONE. */
 uint32_t ta_resolve_redeclared(const ta_resolved_source *resolved, const char **message);
+
+/* Marks the function declarations a call may reach as definitions of the program, as a module's
+ * own are (ta_resolved_binding.lifted): one directly in a function's body, the only binding of its
+ * name in that scope, never written, whose code and the functions in it refer to no binding of an
+ * enclosing function and make no direct eval; or, as well, the arrow or anonymous function
+ * expression named by a const or a let never written. Its closure stays for every other use of the name.
+ * Call after the eval zones are marked (sees_eval). */
+void ta_resolve_lift(ta_resolved_source *resolved);
 
 
 #endif

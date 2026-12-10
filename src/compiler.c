@@ -134,9 +134,77 @@ static uint32_t ta_definition_function(const ta_program *program, const ta_funct
         function->text_start);
 }
 
+static bool ta_name_byte(uint8_t byte)
+{
+    return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') ||
+        byte == '_' || byte == '$' || byte >= 0x80;
+}
+
+static bool ta_space_byte(uint8_t byte)
+{
+    return byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r';
+}
+
+/* A reference in a function's text: the source's text, the function, and the reference's extent. */
+typedef struct {
+    ta_bytes text;
+    const ta_program *program;
+    const ta_function *function;
+} ta_parameter_site;
+
+/* Whether the parameter whose reference spans [start, end) is passed on as it is: called (b(...)), or
+ * a whole argument of a call or a construction (new Int32Array(b), new Map(b), o.m(b), g(b)) whose
+ * callee is not a function of the program, whose own parameters say what it takes. Read from the
+ * text: the argument's neighbours, and the callee before the parenthesis that opens its list. */
+static bool ta_passed_on(const ta_parameter_site *site, size_t start, size_t end)
+{
+    ta_bytes text = site->text;
+    size_t after = end;
+    while (after < text.length && ta_space_byte(text.data[after])) ++after;
+    if (after < text.length && text.data[after] == '(') return true;
+    if (after + 2 < text.length && text.data[after] == '?' && text.data[after + 1] == '.' && text.data[after + 2] == '(') return true;
+    if (after >= text.length || (text.data[after] != ')' && text.data[after] != ',')) return false;
+    size_t before = start;
+    while (before > 0 && ta_space_byte(text.data[before - 1])) --before;
+    if (before == 0 || (text.data[before - 1] != '(' && text.data[before - 1] != ',')) return false;
+    /* The parenthesis that opens the list: brackets the arguments before it open and close are skipped. */
+    uint32_t depth = 0;
+    size_t open = before;
+    while (open > site->function->body) {
+        uint8_t byte = text.data[--open];
+        if (byte == ')' || byte == ']' || byte == '}') ++depth;
+        else if ((byte == '(' || byte == '[' || byte == '{') && depth-- == 0) break;
+    }
+    if (open <= site->function->body || text.data[open] != '(') return false;
+    size_t callee_end = open;
+    while (callee_end > 0 && ta_space_byte(text.data[callee_end - 1])) --callee_end;
+    if (callee_end == 0) return false;
+    uint8_t last = text.data[callee_end - 1];
+    if (last == ')' || last == ']') return true; /* f()(b), a[i](b): a callee the program computes. */
+    if (!ta_name_byte(last)) return false; /* (b), a parenthesized expression. */
+    size_t callee_start = callee_end;
+    while (callee_start > 0 && ta_name_byte(text.data[callee_start - 1])) --callee_start;
+    ta_bytes callee = {text.data + callee_start, callee_end - callee_start};
+    static const char *const keywords[] = {"if", "while", "for", "switch", "return", "typeof", "void", "delete",
+        "await", "yield", "in", "of", "instanceof", "case", "do", "else", "throw", "catch", "with", "function"};
+    for (size_t k = 0; k < sizeof keywords / sizeof *keywords; ++k)
+        if (ta_equal(callee, ta_text(keywords[k]))) return false;
+    size_t mark = callee_start;
+    while (mark > 0 && ta_space_byte(text.data[mark - 1])) --mark;
+    bool member = mark > 0 && text.data[mark - 1] == '.';
+    /* Math's functions and Number convert their argument to a number, as the parameter's type does. */
+    if (!member && ta_equal(callee, ta_text("Number"))) return false;
+    if (member && mark >= 5 && ta_equal((ta_bytes){text.data + mark - 5, 4}, ta_text("Math")) &&
+        (mark == 5 || !ta_name_byte(text.data[mark - 6]))) return false;
+    bool construct = mark >= 3 && ta_equal((ta_bytes){text.data + mark - 3, 3}, ta_text("new")) &&
+        (mark == 3 || !ta_name_byte(text.data[mark - 4]));
+    return member || construct || ta_callable(site->program, site->function->source, callee) == UINT32_MAX;
+}
+
 /* A property access accepts an arbitrary receiver. Inferring a numeric export ABI from a parameter
  * the function's own code reads a member of (p.x, p[i]) would reject records at the host boundary
- * just because Number also has prototype methods: such a parameter is dynamic. */
+ * just because Number also has prototype methods: such a parameter is dynamic. So is one the code
+ * passes on to what takes any value (ta_passed_on). */
 static void ta_widen_parameters(const ta_compilation *compilation, const ta_program *program, ta_function *function)
 {
     const ta_resolved_source *resolved;
@@ -153,7 +221,11 @@ static void ta_widen_parameters(const ta_compilation *compilation, const ta_prog
                 !ta_equal((ta_bytes){text.data + reference->start, name.length}, name)) continue;
             while (after < text.length && (text.data[after] == ' ' || text.data[after] == '\t' ||
                                            text.data[after] == '\n' || text.data[after] == '\r')) ++after;
-            if (after < text.length && (text.data[after] == '.' || text.data[after] == '['))
+            bool start_ok = reference->start == 0 || !ta_name_byte(text.data[reference->start - 1]);
+            bool end_ok = (size_t)reference->start + name.length >= text.length || !ta_name_byte(text.data[reference->start + name.length]);
+            if (!start_ok || !end_ok) continue;
+            if ((after < text.length && (text.data[after] == '.' || text.data[after] == '[')) ||
+                (function->exported && ta_passed_on(&(ta_parameter_site){text, program, function}, reference->start, (size_t)reference->start + name.length)))
                 function->parameter_types[j] = TA_DYNAMIC;
         }
     }
@@ -175,7 +247,9 @@ static uint32_t ta_next_callee(const ta_program *program, const ta_function *fun
             call->reference >= resolved->reference_count) continue;
         uint32_t binding = resolved->references[call->reference].binding;
         if (binding == TA_RESOLVE_NONE) continue;
-        uint32_t target = ta_callable(program, function->source, resolved->bindings[binding].name);
+        uint32_t target = resolved->bindings[binding].lifted ?
+            ta_lifted_definition(program, function->source, &resolved->bindings[binding]) :
+            ta_callable(program, function->source, resolved->bindings[binding].name);
         const ta_function *callee = target == UINT32_MAX ? NULL : &program->functions[target];
         if (callee && (callee->infer_result || callee->inferred_parameters ||
                        (callee->result_type != TA_DYNAMIC && callee->result_type != TA_VOID)) &&
@@ -211,10 +285,10 @@ static bool ta_compile_functions(ta_compilation *compilation, ta_program *progra
             }
             ta_widen_parameters(compilation, program, function);
             ta_place reader = {compilation, program->sources[function->source], function->source, function->body};
-            ta_body body = {.function = function, .owner = entry->index, .program = program, .writer = {&program->code, false}};
+            ta_body body = {.function = function, .owner = entry->index, .program = program, .library = program->builtins, .writer = {&program->code, false}};
             size_t start = program->code.length;
             if (function->generator && function->result_type == TA_VOID) {
-                /* A host generator's return at a yield completes with the number it resumed with. */
+                /* A host generator's return at a yield completes with the value a RETURN resume sends, of any type. */
                 function->result_type = TA_DYNAMIC;
                 function->infer_result = false;
             }
@@ -232,46 +306,160 @@ static bool ta_compile_functions(ta_compilation *compilation, ta_program *progra
 /* promise_operation's codes the start uses (promise.c): the body's settlement, the driver's run mode. */
 enum { TA_PROMISE_SETTLED = 10, TA_PROMISE_RUN_JOBS = 16 };
 
-static void ta_promise_code(ta_body *body, unsigned operation)
+ta_ir *ta_start_begin(ta_start_tree *tree, ta_body *body, uint8_t result)
 {
-    ta_write_byte(&body->writer, TA_OP_F64_CONST);
-    ta_write_double(&body->writer, operation);
-    ta_box_value(body, TA_NUMBER);
+    tree->body = body;
+    ta_ir_begin(&tree->ir, body->program->scratch);
+    tree->ir.result = result;
+    return &tree->ir;
+}
+
+bool ta_start_write(ta_start_tree *tree, uint32_t root)
+{
+    ta_ir *ir = &tree->ir;
+    bool written = root != 0 && !ir->failed && ta_ir_represent(ir) && ta_ir_emit(ir, tree->body, root);
+    (void)ta_ir_emit_bc(ir, tree->body, written ? root : 0);
+    ta_ir_end(ir);
+    return ta_body_written(tree->body) && written;
+}
+
+static uint32_t ta_start_undefined(ta_ir *ir)
+{
+    return ta_ir_i64_const(ir, (ta_ir_i64_const_fields){.i64 = ta_tag_prefix(TA_VOID), .type = TA_DYNAMIC});
+}
+
+static uint32_t ta_start_word(ta_ir *ir, int32_t value)
+{
+    return ta_ir_i32_const(ir, (ta_ir_i32_const_fields){.i32 = value, .type = TA_BOOLEAN});
+}
+
+/* promise_operation(code, the two values), as the start calls it. */
+static uint32_t ta_start_promise(ta_ir *ir, unsigned operation, const uint32_t values[2])
+{
+    uint32_t code = ta_ir_box(ir, ta_ir_f64_const(ir, (ta_ir_f64_const_fields){.f64 = operation}), 0);
+    uint32_t arguments[3] = {code, values[0], values[1]};
+    return ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_PROMISE_OPERATION,
+        .type = TA_DYNAMIC, .arguments = {arguments, 3}});
+}
+
+/* The rebound module functions' bindings, set before any module runs, as InitializeEnvironment
+ * makes function declarations (16.2.1.6.4): an importer in a cycle may call one early. */
+static bool ta_start_bindings(ta_body *body)
+{
+    ta_program *p = body->program;
+    ta_start_tree tree;
+    ta_ir *ir = ta_start_begin(&tree, body, TA_VOID);
+    uint32_t root = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_VOID});
+    bool any = false;
+    for (const ta_module_binding *b = p->bindings; b; b = b->next) {
+        if (!b->function || !ta_address_definition(p, b->function - 1)) {
+            if (b->function) {
+                ta_ir_end(ir);
+                return false;
+            }
+            continue;
+        }
+        int32_t slot = (int32_t)(TA_FIRST_GUEST_SLOT + b->function - 1);
+        uint32_t value = !p->linked ? ta_ir_i32_const(ir, (ta_ir_i32_const_fields){.i32 = slot, .type = TA_FUNCTION}) :
+            ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_CLOSURE_NEW, .type = TA_FUNCTION,
+                .arguments = {(uint32_t[]){ta_start_word(ir, slot), ta_start_word(ir, 0)}, 2}});
+        ta_ir_attach(ir, root, ta_ir_global_set(ir, (ta_ir_global_set_fields){.global = b->index, .variable = TA_DYNAMIC,
+            .value = ta_ir_box(ir, value, 0)}));
+        any = true;
+    }
+    if (!any) {
+        ta_ir_end(ir);
+        return true;
+    }
+    return ta_start_write(&tree, root);
+}
+
+/* One await of undefined, its value dropped: what a module's importers wait for after a module
+ * with a top-level await (ta_tree_await's tree). */
+uint32_t ta_start_awaited(ta_ir *ir, const ta_body *body, uint32_t awaited)
+{
+    uint32_t self = body->generator - 1, value = self + 1;
+    uint32_t arguments[2] = {ta_ir_local_get(ir, (ta_ir_local_get_fields){.local = self, .type = TA_BOOLEAN}), awaited};
+    uint32_t yielded = ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_GENERATOR_YIELD,
+        .type = TA_DYNAMIC, .arguments = {arguments, 2}});
+    body->program->exception_tag = true;
+    uint32_t thrown = ta_ir_local_get(ir, (ta_ir_local_get_fields){.local = value, .type = TA_DYNAMIC});
+    uint32_t throw = ta_ir_throw(ir, (ta_ir_throw_fields){.tag = 0, .values = {&thrown, 1}});
+    uint32_t resume = ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_RESUME_KIND, .type = TA_BOOLEAN});
+    uint32_t is_throw = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_I32_EQ, .type = TA_BOOLEAN,
+        .left = resume, .right = ta_start_word(ir, TA_TINYSCRIPT_THROW)});
+    uint32_t steps[3] = {ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = value, .variable = TA_DYNAMIC, .value = yielded}),
+                         ta_ir_if(ir, (ta_ir_if_fields){.type = TA_VOID, .condition = is_throw,
+                             .consequent = ta_ir_then(ir, (ta_ir_then_fields){.body = {&throw, 1}})}),
+                         ta_ir_local_get(ir, (ta_ir_local_get_fields){.local = value, .type = TA_DYNAMIC})};
+    return ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_DYNAMIC, .body = {steps, 3}});
+}
+
+static bool ta_start_await(ta_body *body)
+{
+    ta_start_tree tree;
+    ta_ir *ir = ta_start_begin(&tree, body, TA_VOID);
+    return ta_start_write(&tree, ta_ir_drop(ir, (ta_ir_drop_fields){.value = ta_start_awaited(ir, body, ta_start_undefined(ir))}));
+}
+
+/* The module's evaluation ends with the jobs it queued run (9.5, HostEnqueuePromiseJob: the
+ * queue empties once no code runs), before the export the host called: the driver's run mode. */
+static uint32_t ta_start_run_jobs(ta_ir *ir)
+{
+    return ta_ir_drop(ir, (ta_ir_drop_fields){.value = ta_start_promise(ir, TA_PROMISE_RUN_JOBS, (uint32_t[]){ta_start_undefined(ir), ta_start_undefined(ir)})});
+}
+
+/* A module's flag set to true, when it has the flag (ta_module_plan's entered and finished). */
+static bool ta_start_flag(ta_body *body, uint32_t global)
+{
+    if (!global) return true;
+    ta_start_tree tree;
+    ta_ir *ir = ta_start_begin(&tree, body, TA_VOID);
+    return ta_start_write(&tree, ta_ir_global_set(ir, (ta_ir_global_set_fields){.global = global - 1, .variable = TA_BOOLEAN,
+        .value = ta_start_word(ir, 1)}));
+}
+
+/* asyncEvaluate(the evaluator), its promise dropped, or awaited (the root's, which the start's body
+ * settles on). */
+static bool ta_start_evaluate(ta_body *body, uint32_t evaluator, bool awaited)
+{
+    ta_program *p = body->program;
+    uint32_t helper = p->evaluate_helper ? ta_find_function(p, p->evaluate_helper - 1, ta_text("asyncEvaluate")) : UINT32_MAX;
+    ta_start_tree tree;
+    ta_ir *ir = ta_start_begin(&tree, body, TA_VOID);
+    uint32_t argument = ta_tree_evaluator_value(ir, p, evaluator - 1);
+    if (helper == UINT32_MAX || argument == 0) return false;
+    uint32_t promise = ta_ir_call_definition(ir, (ta_ir_call_definition_fields){.definition = helper, .type = TA_DYNAMIC,
+        .arguments = {&argument, 1}});
+    if (awaited) promise = ta_start_awaited(ir, body, promise);
+    return ta_start_write(&tree, ta_ir_drop(ir, (ta_ir_drop_fields){.value = promise}));
 }
 
 /* Evaluate dependencies in source import order. Visiting an active module
  * closes a cycle without executing its declarations twice. All expressions
- * share a single start frame, irrespective of how many modules are linked. */
+ * share a single start frame, irrespective of how many modules are linked.
+ * Each piece is a tree written as WebAssembly and appended to the function's bytecode. */
 static bool ta_compile_initializers(ta_compilation *compilation, ta_program *p, const ta_tree_unit *unit)
 {
     if (!p->start_function) return true;
     ta_function *fn = &p->functions[ta_module_steps(p) - 1];
-    ta_body body = {.function = fn, .owner = ta_module_steps(p) - 1, .program = p, .writer = {&p->code, false}};
+    ta_body body = {.function = fn, .owner = ta_module_steps(p) - 1, .program = p, .library = p->builtins, .writer = {&p->code, false}};
     size_t start = p->code.length;
+    if (!ta_bc_series_open(&body, &compilation->arena)) return false;
     if (p->module_body) {
         /* An async function's start (27.7.5.1), whose callee operand async_start drops. */
         uint32_t self = ta_frame_local(p->scratch, fn, TA_BOOLEAN);
         if (ta_frame_local(p->scratch, fn, TA_DYNAMIC) != self + 1 || ta_frame_local(p->scratch, fn, TA_BOOLEAN) != self + 2) return false;
         body.generator = self + 1;
-        ta_box_value(&body, TA_VOID);
-        ta_call_intrinsic(&body, TA_INTRINSIC_ASYNC_START);
-        ta_index_instruction(&body.writer, TA_OP_LOCAL_SET, self);
+        ta_start_tree tree;
+        ta_ir *ir = ta_start_begin(&tree, &body, TA_VOID);
+        uint32_t argument = ta_start_undefined(ir);
+        uint32_t started = ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_ASYNC_START,
+            .type = TA_BOOLEAN, .arguments = {&argument, 1}});
+        if (!ta_start_write(&tree, ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = self, .variable = TA_BOOLEAN, .value = started})))
+            return false;
     }
-    /* The rebound module functions' bindings, set before any module runs, as InitializeEnvironment
-     * makes function declarations (16.2.1.6.4): an importer in a cycle may call one early. */
-    for (const ta_module_binding *b = p->bindings; b; b = b->next) {
-        if (!b->function || !ta_address_definition(p, b->function - 1)) {
-            if (b->function) return false;
-            continue;
-        }
-        ta_integer(&body.writer, TA_FIRST_GUEST_SLOT + b->function - 1);
-        if (p->linked) {
-            ta_integer(&body.writer, 0);
-            ta_call_intrinsic(&body, TA_INTRINSIC_CLOSURE_NEW);
-        }
-        ta_box_value(&body, TA_FUNCTION);
-        ta_index_instruction(&body.writer, TA_OP_GLOBAL_SET, b->index);
-    }
+    if (!ta_start_bindings(&body)) return false;
     uint32_t root = compilation->request->entry_source, sources = compilation->source_count;
     struct ta_visit { uint32_t source; const ta_dependency *next; };
     bool *visited = ta_allocate(&compilation->arena, sources, _Alignof(bool));
@@ -280,6 +468,8 @@ static bool ta_compile_initializers(ta_compilation *compilation, ta_program *p, 
     ta_zero(visited, sources);
     stack[0] = (struct ta_visit){root, p->plans[root].dependency};
     visited[root] = true;
+    /* A module in an import defer's graph is evaluating from here until its steps end. */
+    if (!ta_start_flag(&body, p->plans[root].entered)) return false;
     uint32_t depth = 1;
     while (depth) {
         struct ta_visit *top = &stack[depth - 1];
@@ -289,51 +479,67 @@ static bool ta_compile_initializers(ta_compilation *compilation, ta_program *p, 
             if (!visited[target]) {
                 visited[target] = true;
                 stack[depth++] = (struct ta_visit){target, p->plans[target].dependency};
+                if (!ta_start_flag(&body, p->plans[target].entered)) return false;
             }
             continue;
         }
         /* The module's statements and its bindings' initializers, lowered from its tree. */
         ta_place r = {compilation, p->sources[top->source], top->source, 0};
-        if (p->plans[top->source].first && !ta_tree_module(unit, &r, &body)) return false;
-        if (p->plans[top->source].awaits && depth > 1) {
-            /* Its importers run from the reaction job its fulfilled evaluation queues
-             * (AsyncModuleExecutionFulfilled, 16.2.1.5.3.4), after the jobs it queued: one await. */
-            ta_box_value(&body, TA_VOID);
-            ta_await_value(&body);
-            ta_write_byte(&body.writer, TA_OP_DROP);
-        }
+        const ta_module_plan *plan = &p->plans[top->source];
+        if (plan->eager) {
+            /* A module with a top-level await, or one waiting for such a module (ta_plan_async_start):
+             * its evaluation is started, and runs on while the start goes on to its siblings; what
+             * imports it awaits it in its own evaluator. */
+            if (!ta_start_evaluate(&body, plan->evaluator, false)) return false;
+        } else if (plan->evaluated && plan->evaluator) {
+            /* One an import defer may evaluate first (ta_plan_dynamic_imports): its evaluator, once. */
+            ta_start_tree tree;
+            ta_ir *ir = ta_start_begin(&tree, &body, TA_VOID);
+            uint32_t call = ta_ir_call_definition(ir, (ta_ir_call_definition_fields){.definition = plan->evaluator - 1, .type = TA_DYNAMIC});
+            if (!ta_start_write(&tree, ta_ir_drop(ir, (ta_ir_drop_fields){.value = call}))) return false;
+        } else if ((plan->first && !ta_tree_module(unit, &r, &body)) || !ta_start_flag(&body, plan->finished)) return false;
+        /* Its importers run from the reaction job its fulfilled evaluation queues
+         * (AsyncModuleExecutionFulfilled, 16.2.1.5.3.4), after the jobs it queued: one await. */
+        if (p->plans[top->source].awaits && !plan->eager && depth > 1 && !ta_start_await(&body)) return false;
         --depth;
     }
+    if (p->plans[root].eager && !ta_start_evaluate(&body, p->plans[root].evaluator, true)) return false;
     if (p->module_body) {
-        ta_box_value(&body, TA_VOID);
-        ta_generator_completion(&body);
+        ta_start_tree tree;
+        ta_ir *ir = ta_start_begin(&tree, &body, TA_DYNAMIC);
+        uint32_t generator = body.generator;
+        uint32_t arguments[2] = {ta_ir_local_get(ir, (ta_ir_local_get_fields){.local = generator - 1, .type = TA_BOOLEAN}),
+                                 ta_ir_local_get(ir, (ta_ir_local_get_fields){.local = generator, .type = TA_DYNAMIC})};
+        uint32_t steps[2] = {ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = generator, .variable = TA_DYNAMIC, .value = ta_start_undefined(ir)}),
+                             ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_GENERATOR_RETURN,
+                                 .type = TA_DYNAMIC, .arguments = {arguments, 2}})};
+        if (!ta_start_write(&tree, ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_DYNAMIC, .body = {steps, 2}}))) return false;
         ta_write_byte(&body.writer, TA_OP_END);
         fn->code = (ta_bytes){p->code.data + start, p->code.length - start};
+        (void)ta_bc_series_close(&body);
         fn = &p->functions[p->start_function - 1];
-        body = (ta_body){.function = fn, .owner = p->start_function - 1, .program = p, .writer = {&p->code, body.writer.failed}};
+        body = (ta_body){.function = fn, .owner = p->start_function - 1, .program = p, .library = p->builtins, .writer = {&p->code, body.writer.failed}};
         start = p->code.length;
         /* The start calls the body, runs the jobs, then settles on the body's promise (d-tla-settle). */
-        ta_promise_code(&body, TA_PROMISE_SETTLED);
-        ta_call_definition(&body, p->module_body - 1);
         p->exception_tag = true;
-    }
-    if (p->uses_promise) {
-        /* The module's evaluation ends with the jobs it queued run (9.5, HostEnqueuePromiseJob: the
-         * queue empties once no code runs), before the export the host called: the driver's run mode. */
-        ta_promise_code(&body, TA_PROMISE_RUN_JOBS);
-        ta_dynamic_constant(&body.writer, TA_VOID);
-        ta_dynamic_constant(&body.writer, TA_VOID);
-        ta_call_intrinsic(&body, TA_INTRINSIC_PROMISE_OPERATION);
-        ta_write_byte(&body.writer, TA_OP_DROP);
-    }
-    if (p->module_body) {
-        ta_dynamic_constant(&body.writer, TA_VOID);
-        ta_call_intrinsic(&body, TA_INTRINSIC_PROMISE_OPERATION);
-        ta_write_byte(&body.writer, TA_OP_DROP);
+        ir = ta_start_begin(&tree, &body, TA_VOID);
+        uint32_t settled = ta_start_undefined(ir);
+        if (p->uses_promise) {
+            uint32_t then[2] = {ta_start_run_jobs(ir), settled};
+            settled = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_DYNAMIC, .body = {then, 2}});
+        }
+        uint32_t evaluated = ta_ir_call_definition(ir, (ta_ir_call_definition_fields){.definition = p->module_body - 1, .type = TA_DYNAMIC});
+        uint32_t settle = ta_ir_drop(ir, (ta_ir_drop_fields){.value = ta_start_promise(ir, TA_PROMISE_SETTLED, (uint32_t[]){evaluated, settled})});
+        if (!ta_bc_series_open(&body, &compilation->arena) || !ta_start_write(&tree, settle)) return false;
+    } else if (p->uses_promise) {
+        ta_start_tree tree;
+        ta_ir *ir = ta_start_begin(&tree, &body, TA_VOID);
+        if (!ta_start_write(&tree, ta_start_run_jobs(ir))) return false;
     }
     ta_write_byte(&body.writer, TA_OP_END);
     fn->code = (ta_bytes){p->code.data + start, p->code.length - start};
-    return !body.writer.failed;
+    (void)ta_bc_series_close(&body);
+    return ta_body_written(&body);
 }
 
 static bool ta_valid_layout_name(ta_bytes name)
@@ -546,30 +752,75 @@ static bool ta_collect_positions(const ta_compilation *compilation, ta_program *
     return true;
 }
 
-/* Where a refusal inside library code the compilation linked is reported: the library is no source of the
- * program's, so the program's token that caused the link takes the library's message, as outside the
- * supported profile. visitors: the token that first asked for the visitors, which start at visitor_source. */
-typedef struct {
-    ta_tinyscript_diagnostic visitors;
-    uint32_t visitor_source;
-} ta_library_causes;
-
-static ta_tinyscript_status ta_library_refusal(ta_compilation *compilation, const ta_program *program, const ta_library_causes *causes)
+/* tinyscript.bc-positions: same delta format as tinyscript.positions, keyed by register PC. */
+static bool ta_collect_bc_positions(const ta_compilation *compilation, ta_program *program)
 {
-    if (compilation->status == TA_TINYSCRIPT_OK) return TA_TINYSCRIPT_LIMIT;
-    ta_tinyscript_diagnostic *diagnostic = compilation->diagnostic;
-    const ta_tinyscript_diagnostic *cause = NULL;
-    if (program->uses_promise && (diagnostic->source + 1 == program->promise_source ||
-                                  diagnostic->source + 1 == program->async_generator_source))
-        cause = &program->promise_cause;
-    else if (diagnostic->source >= causes->visitor_source && causes->visitors.source != UINT32_MAX)
-        cause = &causes->visitors;
-    if (!cause) return compilation->status;
-    diagnostic->source = cause->source;
-    diagnostic->offset = cause->offset;
-    /* A limit stays one: a larger workspace meets it, where a refusal is outside the profile. */
-    if (compilation->status != TA_TINYSCRIPT_LIMIT) compilation->status = TA_TINYSCRIPT_UNSUPPORTED;
-    return compilation->status;
+    uint32_t count = 0;
+    for (const ta_bc_position_site *site = program->bc_positions; site != NULL; site = site->previous)
+        if (site->owner < program->function_count && program->functions[site->owner].bc_code.length != 0)
+            ++count;
+    if (count == 0) return true;
+    size_t names = 5;
+    for (uint32_t source = 0; source < compilation->source_count; ++source)
+        names += 5 + compilation->sources[source].name.length;
+    const ta_bc_position_site **sites = ta_allocate(program->scratch, count * sizeof *sites, _Alignof(ta_bc_position_site *));
+    uint8_t *entry_bytes = ta_allocate(program->scratch, (size_t)count * 25, 1);
+    uint8_t *section_bytes = ta_allocate(program->scratch, names + 5 + (size_t)count * 25, 1);
+    if (sites == NULL || entry_bytes == NULL || section_bytes == NULL) return false;
+    uint32_t index = count;
+    for (const ta_bc_position_site *site = program->bc_positions; site != NULL; site = site->previous)
+        if (site->owner < program->function_count && program->functions[site->owner].bc_code.length != 0)
+            sites[--index] = site;
+    ta_buffer entry_buffer = {entry_bytes, (size_t)count * 25, 0};
+    ta_writer entries = {&entry_buffer, false};
+    ta_line_starts *lines = ta_allocate(program->scratch, compilation->source_count * sizeof *lines, _Alignof(ta_line_starts));
+    if (lines == NULL) return false;
+    for (uint32_t source = 0; source < compilation->source_count; ++source) lines[source] = (ta_line_starts){0};
+    ta_source_cursor cursor = {compilation->sources, program->scratch, lines, 0, 0};
+    uint32_t entry_count = 0, written_function = 0;
+    for (uint32_t function = 0; function < program->function_count; ++function) {
+        if (program->functions[function].bc_code.length == 0) continue;
+        bool first = true;
+        uint32_t written_ordinal = 0, line = 0, column = 0, source = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const ta_bc_position_site *site = sites[i];
+            if (site->owner != function) continue;
+            if (!ta_locate(&cursor, site->source, site->offset)) return false;
+            uint32_t at_column = cursor.column;
+            if (cursor.line == 1) {
+                uint32_t shift = ta_source_shift_of(compilation, site->source);
+                at_column = at_column > shift ? at_column - shift : 1;
+            }
+            if (first || site->source != source || cursor.line != line || at_column != column) {
+                uint32_t wasm = program->intrinsic_count + function;
+                ta_write_unsigned(&entries, wasm - written_function);
+                ta_write_unsigned(&entries, first ? site->rpc : site->rpc - written_ordinal);
+                ta_write_unsigned(&entries, site->source);
+                ta_write_unsigned(&entries, cursor.line);
+                ta_write_unsigned(&entries, at_column);
+                written_function = wasm;
+                written_ordinal = site->rpc;
+                source = site->source;
+                line = cursor.line;
+                column = at_column;
+                first = false;
+                ++entry_count;
+            }
+        }
+    }
+    if (entries.failed || entry_count == 0) return !entries.failed;
+    ta_buffer section_buffer = {section_bytes, names + 5 + entry_buffer.length, 0};
+    ta_writer section = {&section_buffer, false};
+    ta_write_unsigned(&section, compilation->source_count);
+    for (uint32_t source = 0; source < compilation->source_count; ++source) {
+        ta_write_unsigned(&section, (uint32_t)compilation->sources[source].name.length);
+        ta_write(&section, compilation->sources[source].name);
+    }
+    ta_write_unsigned(&section, entry_count);
+    ta_write(&section, (ta_bytes){entry_buffer.data, entry_buffer.length});
+    if (section.failed) return false;
+    program->bc_position_section = (ta_bytes){section_buffer.data, section_buffer.length};
+    return true;
 }
 
 /* A request the API refuses before compiling anything: INVALID, with what is wrong with it. */
@@ -579,9 +830,13 @@ static ta_tinyscript_status ta_invalid_request(ta_tinyscript_compile_result *res
     return TA_TINYSCRIPT_INVALID;
 }
 
+/* The LIMIT a host meets with a larger image buffer, not a larger workspace. */
+static const char ta_image_full[] = "the image exceeds its output buffer";
+
+static ta_tinyscript_status ta_compile_lowered(const ta_compile_call *compile, ta_program **made, ta_compilation *compilation);
+
 static ta_tinyscript_status ta_compile_parsed(const ta_compile_call *compile, ta_program **made, ta_tree_trees *trees)
 {
-    ta_tinyscript_compiler *compiler = compile->compiler;
     const ta_tinyscript_compile_request *request = compile->request;
     ta_tinyscript_compile_result *result = compile->result;
     if (request == NULL || result == NULL || request->source_count == 0 ||
@@ -589,8 +844,8 @@ static ta_tinyscript_status ta_compile_parsed(const ta_compile_call *compile, ta
         request->sources == NULL || request->workspace.data == NULL || result->image.data == NULL)
         return ta_invalid_request(result, "a compile request without sources, an entry among them, a workspace or an image buffer");
     if (request->script_count > request->source_count || (request->script_count && !request->scripts) || !ta_valid_layouts(request) ||
-        !ta_valid_session_variables(request))
-        return ta_invalid_request(result, "a compile request whose scripts, layouts or session variables are not valid");
+        !ta_valid_session_variables(request) || request->target > TA_TINYSCRIPT_TARGET_WASM)
+        return ta_invalid_request(result, "a compile request whose scripts, layouts, target or session variables are not valid");
     for (uint32_t i = 0; i < request->script_count; ++i) {
         ta_tinyscript_script unit = request->scripts[i];
         if (unit.source >= request->source_count || !unit.export_name.data || !unit.export_name.length ||
@@ -609,98 +864,111 @@ static ta_tinyscript_status ta_compile_parsed(const ta_compile_call *compile, ta
     ta_compilation compilation = {
         .request = request, .trees = trees, .source_count = request->source_count, .diagnostic = &result->diagnostic,
         .arena = {.data = request->workspace.data, .capacity = request->workspace.capacity},
-        .wrapped = compile->wrapped,
+        .wrapped = compile->wrapped, .lookup = compile->lookup,
     };
-    ta_program *program = ta_allocate(&compilation.arena, sizeof *program, _Alignof(ta_program));
+    ta_tinyscript_status status = ta_compile_lowered(compile, made, &compilation);
+    ta_program *program = *made;
+    /* An early error in a module only an import() reaches rejects that import() when it runs, which is
+     * not built: the program is refused, not reported invalid. Asked here, while the arena the
+     * program's scratch names, a local of this call, is alive. */
+    ta_tinyscript_diagnostic *diagnostic = &result->diagnostic;
+    if (status == TA_TINYSCRIPT_INVALID && program && program->dynamic_imports && diagnostic->source < program->source_capacity &&
+        !ta_statically_reached(program, request, diagnostic->source)) {
+        diagnostic->message = "an import()ed module with an early error rejects its import(), which is not supported";
+        status = TA_TINYSCRIPT_UNSUPPORTED;
+    }
+    if (program) program->scratch = NULL;
+    return status;
+}
+
+/* The compile of a valid request into `compilation`, whose arena the program takes its scratch
+ * from: the program is the caller's in *made even when the compile fails. */
+static ta_tinyscript_status ta_compile_lowered(const ta_compile_call *compile, ta_program **made, ta_compilation *compilation)
+{
+    ta_tinyscript_compiler *compiler = compile->compiler;
+    const ta_tinyscript_compile_request *request = compile->request;
+    ta_tinyscript_compile_result *result = compile->result;
+    ta_program *program = ta_allocate(&compilation->arena, sizeof *program, _Alignof(ta_program));
     if (program == NULL) return TA_TINYSCRIPT_LIMIT;
     ta_zero(program, sizeof *program);
     *made = program;
-    program->scratch = &compilation.arena;
+    program->scratch = &compilation->arena;
     program->literal_base = compile->literal_base;
     program->linked = compile->linked;
+    program->builtins = compile->builtins;
     program->exception_tag = compile->linked;
+    program->target = request->target;
     /* The host module, namespace modules and resolved imports join the
      * request's sources as the table grows. */
-    if (!ta_reserve_sources(&compilation, program, request->source_count + 1)) return TA_TINYSCRIPT_LIMIT;
+    if (!ta_reserve_sources(compilation, program, request->source_count + 1)) return TA_TINYSCRIPT_LIMIT;
     for (uint32_t index = 0; index < request->source_count; ++index) {
         ta_tinyscript_source source = request->sources[index];
         if (source.name.length == 0 || source.name.data == NULL || source.name.length > UINT32_MAX ||
             (source.text.length != 0 && source.text.data == NULL) || source.text.length > UINT32_MAX)
             return ta_invalid_request(result, "a source of the request without a name, or with text it does not point to");
-        compilation.sources[index] = source;
+        compilation->sources[index] = source;
     }
     for (uint32_t index = 0; index < request->source_count; ++index)
-        if (!ta_commonjs_supplied(&compilation, program, index))
-            return compilation.status != TA_TINYSCRIPT_OK ? compilation.status : TA_TINYSCRIPT_LIMIT;
-    if (!compiler) compiler = ta_scanner_open(&compilation.arena, (compilation.arena.capacity - compilation.arena.used) / 2);
-    if (!compiler || !ta_inventory(&compilation, program, compiler))
-        return compilation.status != TA_TINYSCRIPT_OK ? compilation.status : TA_TINYSCRIPT_LIMIT;
-    if (program->phase_import_at) {
-        ta_place phase = {&compilation, program->sources[program->phase_import_source], program->phase_import_source,
-            program->phase_import_at - 1};
-        ta_error(&phase, "import defer and import source are not supported");
-        return compilation.status;
-    }
-    size_t available = compilation.arena.capacity - compilation.arena.used;
+        if (!ta_commonjs_supplied(compilation, program, index))
+            return compilation->status != TA_TINYSCRIPT_OK ? compilation->status : TA_TINYSCRIPT_LIMIT;
+    /* The compile's own scanner takes what its parses need from the workspace while the scan runs
+     * (nothing gives the workspace back below it then), and nothing more once lowering, which gives
+     * back what it took, starts. */
+    bool own_scanner = compiler == NULL;
+    if (own_scanner) compiler = ta_scanner_open(&compilation->arena, 0);
+    if (!compiler)
+        ta_fail(compilation, TA_TINYSCRIPT_LIMIT, (ta_tinyscript_diagnostic){"parser workspace exhausted", request->entry_source, 0, {0}});
+    if (!compiler || !ta_inventory(compilation, program, compiler))
+        return compilation->status != TA_TINYSCRIPT_OK ? compilation->status : TA_TINYSCRIPT_LIMIT;
+    if (own_scanner) ta_scanner_stop_growing(compiler);
+    size_t available = compilation->arena.capacity - compilation->arena.used;
     size_t capacity = available / 4;
     if (capacity > result->image.capacity) capacity = result->image.capacity;
     if (capacity > INT32_MAX) capacity = INT32_MAX;
-    program->code = (ta_buffer){ta_allocate(&compilation.arena, capacity, 1), capacity, 0};
-    program->data = (ta_buffer){ta_allocate(&compilation.arena, capacity, 1), capacity, 0};
-    program->arity = compilation.supplied_arguments < TA_SOURCE_PARAMETERS ?
-        compilation.supplied_arguments : TA_SOURCE_PARAMETERS;
+    program->code = (ta_buffer){ta_allocate(&compilation->arena, capacity, 1), capacity, 0};
+    program->data = (ta_buffer){ta_allocate(&compilation->arena, capacity, 1), capacity, 0};
+    program->arity = compilation->supplied_arguments < TA_SOURCE_PARAMETERS ?
+        compilation->supplied_arguments : TA_SOURCE_PARAMETERS;
     if (!program->arity) program->arity = 1;
     if (program->arity < program->scan_arity) program->arity = program->scan_arity;
     if (program->calls_number && program->names_conversion) program->dynamic_visitors = true;
-    /* The visitors' bodies call guest callbacks with up to four arguments (a replacer's match, one
+    /* The built-ins' bytecode calls guest callbacks with up to four arguments (a replacer's match, one
      * capture, position and string; flatMap's value, index and array), within the program's width. */
     if ((program->dynamic_visitors || program->extended_visitors) && program->arity < 4) program->arity = 4;
-    /* Where the program first asks for the visitors, which a visitor's refusal is reported at (the
-     * visitor is library code, no source of the program's). */
-    ta_tinyscript_diagnostic asked = {.source = UINT32_MAX};
-    for (uint32_t i = 0; i < compilation.source_count && asked.source == UINT32_MAX; ++i)
-        if (program->sources[i]->asked && i + 1 != program->promise_source && i + 1 != program->async_generator_source)
-            asked = (ta_tinyscript_diagnostic){.source = i, .offset = program->sources[i]->asked - 1};
     for (uint32_t i = 0; i < program->function_count; ++i)
         if (program->functions[i].parameter_count > program->arity) program->arity = program->functions[i].parameter_count;
     if (program->arity < compile->arity) program->arity = compile->arity;
     if (!program->data.data) return TA_TINYSCRIPT_LIMIT;
-    for (uint32_t i = 0; i < compilation.source_count; ++i) { /* A Script's this can be the global object. */
+    for (uint32_t i = 0; i < compilation->source_count; ++i) { /* A Script's this can be the global object. */
         const ta_source_facts *source = program->sources[i];
         program->families |= source->families;
         if (source->this_value && (program->script_entries || ta_script_source(program, i))) program->families = TA_FAMILY_ALL;
     }
-    ta_note_proxy_names(program);
     bool names_proxy = false;
-    for (uint32_t i = 0; i < compilation.source_count; ++i) names_proxy = names_proxy || program->sources[i]->names_proxy;
+    for (uint32_t i = 0; i < compilation->source_count; ++i) names_proxy = names_proxy || program->sources[i]->names_proxy;
     if (names_proxy && program->arity < 4) program->arity = 4; /* A trap's frame takes up to four arguments. */
     if ((program->dynamic_visitors || program->extended_visitors) && program->arity < 4) program->arity = 4;
-    if (!ta_collect_regexes(&compilation, program)) return compilation.status ? compilation.status : TA_TINYSCRIPT_LIMIT;
-    if (!ta_collect_namespaces(&compilation, program)) return compilation.status ? compilation.status : TA_TINYSCRIPT_LIMIT;
+    if (!ta_collect_regexes(compilation, program)) return compilation->status ? compilation->status : TA_TINYSCRIPT_LIMIT;
+    if (!ta_collect_namespaces(compilation, program)) return compilation->status ? compilation->status : TA_TINYSCRIPT_LIMIT;
     for (ta_module_binding *b = program->bindings; b; b = b->next) {
         if (program->evaluate_modules || b->literal.kind != TA_LITERAL_STRING) continue;
-        ta_place at = {&compilation, program->sources[b->source], b->source, 0};
+        ta_place at = {compilation, program->sources[b->source], b->source, 0};
         ta_body literals = {.program = program};
         uint32_t offset;
-        if (!ta_intern_string((ta_emitter){&at, &literals}, (ta_string_request){.literal = b->literal}, &offset)) return compilation.status;
+        if (!ta_intern_string((ta_emitter){&at, &literals}, (ta_string_request){.literal = b->literal}, &offset)) return compilation->status;
         b->bits |= offset;
     }
-    const ta_tree_unit unit = {&compilation, compiler};
-    bool lowered = ta_inventory_closures(&compilation, program) && ta_size_definitions(program) &&
-        ta_compile_functions(&compilation, program, &unit) && ta_compile_initializers(&compilation, program, &unit) &&
-        ta_build_dispatch(&compilation, &unit, program);
-    ta_library_causes causes = {asked, UINT32_MAX};
-    if (!lowered) return ta_library_refusal(&compilation, program, &causes);
-    if ((program->dispatch && (!ta_build_descriptor_driver(program) || !ta_build_own_value_driver(program) || !ta_build_iterable_driver(program))) ||
-        !ta_reserve_sources(&compilation, program, compilation.source_count + 1))
-        return compilation.status != TA_TINYSCRIPT_OK ? compilation.status : TA_TINYSCRIPT_LIMIT;
-    causes.visitor_source = compilation.source_count;
-    if (!ta_build_visitors(&unit, program) || (program->dispatch && !ta_build_coercion_driver(&compilation, program)))
-        return ta_library_refusal(&compilation, program, &causes);
+    const ta_tree_unit unit = {compilation, compiler};
+    bool lowered = ta_inventory_closures(compilation, program) && ta_size_definitions(program) &&
+        ta_compile_functions(compilation, program, &unit) && ta_compile_initializers(compilation, program, &unit) &&
+        ta_build_dispatch(compilation, &unit, program);
+    if (!lowered || (program->dispatch && (!ta_build_descriptor_driver(program) || !ta_build_own_value_driver(program) ||
+            !ta_build_iterable_driver(program) || !ta_build_coercion_driver(compilation, program))))
+        return compilation->status != TA_TINYSCRIPT_OK ? compilation->status : TA_TINYSCRIPT_LIMIT;
     /* A call names its target in a two-byte LEB operand, intrinsics first:
      * the image format's limit. */
     if (program->function_count + program->intrinsic_count >= (1u << 14)) {
-        ta_fail(&compilation, TA_TINYSCRIPT_LIMIT, (ta_tinyscript_diagnostic){
+        ta_fail(compilation, TA_TINYSCRIPT_LIMIT, (ta_tinyscript_diagnostic){
             "functions and intrinsics exceed the image's 16384 call targets", request->entry_source, 0, {0}});
         return TA_TINYSCRIPT_LIMIT;
     }
@@ -718,37 +986,49 @@ static ta_tinyscript_status ta_compile_parsed(const ta_compile_call *compile, ta
         call->operand[0] = (uint8_t)((target & 127) | 128);
         call->operand[1] = (uint8_t)(target >> 7);
     }
-    if (!ta_collect_positions(&compilation, program)) return TA_TINYSCRIPT_LIMIT;
+    if (!ta_bc_link(program)) {
+        ta_fail(compilation, TA_TINYSCRIPT_UNSUPPORTED, (ta_tinyscript_diagnostic){
+            "a function's register code calls what the image does not define", request->entry_source, 0, {0}});
+        return TA_TINYSCRIPT_UNSUPPORTED;
+    }
+    if (!ta_collect_positions(compilation, program)) return TA_TINYSCRIPT_LIMIT;
+    if (!ta_collect_bc_positions(compilation, program)) return TA_TINYSCRIPT_LIMIT;
     ta_image image = {
         .bindings = program->bindings, .binding_count = program->binding_count,
-        .flag_count = program->flag_count, .start_function = program->start_function,
+        .flag_count = program->flag_count, .start_function = program->start_function, .module_body = program->module_body,
         .functions = program->functions, .count = program->function_count, .entry_source = request->entry_source,
         .data = {program->data.data, program->data.length}, .debug = request->debug != 0,
-        .sources = compilation.sources, .source_count = compilation.source_count,
+        .sources = compilation->sources, .source_count = compilation->source_count, .read = program->wanted,
         .exception_tag = program->exception_tag, .input_memory = program->input_memory, .export_memory = program->export_memory || program->input_memory,
         .own_value_driver = program->own_value_driver ? program->own_value_driver + program->intrinsic_count : 0,
         .iterable_driver = program->iterable_driver ? program->iterable_driver + program->intrinsic_count : 0,
         .coercions = program->coercions,
         .definition_driver = program->definition_driver ? program->definition_driver + program->intrinsic_count : 0,
         .dispatch = program->dispatch ? program->dispatch + program->intrinsic_count + 1u : 0,
-        .array_visitor = program->array_visitor, .promise_driver = program->promise_driver, .async_generator_driver = program->async_generator_driver, .wide_visitor = program->array_visitor && program->extended_visitors,
         .table_functions = program->table_functions, .table_count = program->table_count, .call_arity = program->arity + 3,
         .imports = program->intrinsics, .import_count = program->intrinsic_count, .layouts = program->layouts,
         .families = program->families, .regexps = program->regexps, .namespaces = program->namespace_section,
-        .positions = program->position_section, .literal_base = program->literal_base,
+        .positions = program->position_section, .bc_positions = program->bc_position_section,
+        .literal_base = program->literal_base, .target = program->target,
         .session_variables = request->session_variables, .session_variable_count = request->session_variable_count,
     };
     if (image.input_memory && image.data.length > TA_INPUT_ADDRESS) return TA_TINYSCRIPT_LIMIT;
-    if (!ta_emit(&image, &result->image, &compilation.arena)) {
-        result->image.length = 0;
-        return TA_TINYSCRIPT_LIMIT;
+    /* A matcher compiled to loads (a regular expression's table) reads fixed addresses of its own
+     * memory, which a module sharing the runtime's memory does not own. */
+    if (image.input_memory && image.target == TA_TINYSCRIPT_TARGET_WASM) {
+        ta_fail(compilation, TA_TINYSCRIPT_UNSUPPORTED, (ta_tinyscript_diagnostic){
+            "a regular expression matched by a table needs the image's own memory, which a --target wasm module does not have",
+            request->entry_source, 0, {0}});
+        return TA_TINYSCRIPT_UNSUPPORTED;
     }
-    return TA_TINYSCRIPT_OK;
+    ta_emit_outcome emitted = ta_emit(&image, &result->image, &compilation->arena);
+    if (emitted == TA_EMITTED) return TA_TINYSCRIPT_OK;
+    result->image.length = 0;
+    if (emitted == TA_EMIT_IMAGE_FULL)
+        ta_fail(compilation, TA_TINYSCRIPT_LIMIT, (ta_tinyscript_diagnostic){ta_image_full, request->entry_source, 0, {0}});
+    return TA_TINYSCRIPT_LIMIT;
 }
 
-
-/* An early error in a module only an import() reaches rejects that import() when it runs, which is
- * not built: the program is refused, not reported invalid. */
 /* A compile, with the trees its scans and its lowering keep parsed (lower-tree.h) freed once it ends. */
 static ta_tinyscript_status ta_compile_program(const ta_compile_call *compile, ta_program **made)
 {
@@ -763,17 +1043,12 @@ static ta_tinyscript_status ta_compile_module(const ta_compile_call *compile)
     ta_program *program = NULL;
     ta_tinyscript_status status = ta_compile_program(compile, &program);
     ta_tinyscript_diagnostic *diagnostic = &compile->result->diagnostic;
-    /* A limit names what ran out (d-no-arbitrary-limits): the image's buffer when it bounded the
-     * code and data the program is written into, else the compilation's workspace. */
+    /* A limit names what ran out (d-no-arbitrary-limits): the image's buffer when a write into the
+     * code or data found them full and that buffer bounded them, else the compilation's workspace. */
     if (status == TA_TINYSCRIPT_LIMIT && diagnostic->message == NULL) {
-        bool image = program != NULL && program->code.data != NULL && program->code.capacity == compile->result->image.capacity;
-        *diagnostic = (ta_tinyscript_diagnostic){image ? "the image exceeds its output buffer" : "compilation workspace exhausted",
+        bool image = program != NULL && program->output_full && program->code.capacity == compile->result->image.capacity;
+        *diagnostic = (ta_tinyscript_diagnostic){image ? ta_image_full : "compilation workspace exhausted",
             compile->request->entry_source, 0, {0}};
-    }
-    if (status == TA_TINYSCRIPT_INVALID && program && program->dynamic_imports && diagnostic->source < program->source_capacity &&
-        !ta_statically_reached(program, compile->request->entry_source, diagnostic->source)) {
-        diagnostic->message = "an import()ed module with an early error rejects its import(), which is not supported";
-        status = TA_TINYSCRIPT_UNSUPPORTED;
     }
     return status;
 }
@@ -781,20 +1056,26 @@ static ta_tinyscript_status ta_compile_module(const ta_compile_call *compile)
 ta_tinyscript_status ta_tinyscript_compile(const ta_tinyscript_compile_request *request,
                                           ta_tinyscript_compile_result *result)
 {
-    return ta_compile_module(&(ta_compile_call){.request = request, .result = result});
+    return ta_compile_module(&(ta_compile_call){.compiler = request ? request->compiler : NULL, .request = request,
+        .result = result});
 }
 
-ta_tinyscript_status ta_compile_linked(const ta_compile_call *compile)
+ta_tinyscript_status ta_compile_resolved(const ta_compile_call *compile)
 {
     return ta_compile_module(compile);
 }
 
-ta_tinyscript_status ta_tinyscript_compile_with(ta_tinyscript_compiler *compiler,
-                                                const ta_tinyscript_compile_request *request,
-                                                ta_tinyscript_compile_result *result)
+/* The runtime's one way into the compiler (tools/wasm-runtime/no-compiler.c replaces it). */
+ta_tinyscript_status ta_compile_linked(const ta_compile_call *compile)
 {
-    if (compiler == NULL) return TA_TINYSCRIPT_INVALID;
-    return ta_compile_module(&(ta_compile_call){.compiler = compiler, .request = request, .result = result});
+    if (compile->cached == NULL) return ta_compile_module(compile);
+    if (*compile->cached == NULL && ta_tinyscript_compiler_init(compile->cached_space, compile->cached) != TA_TINYSCRIPT_OK) {
+        *compile->cached = NULL;
+        return TA_TINYSCRIPT_LIMIT;
+    }
+    ta_compile_call call = *compile;
+    call.compiler = *compile->cached;
+    return ta_compile_module(&call);
 }
 
 bool ta_address_definition(ta_program *program, uint32_t definition)

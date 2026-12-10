@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "number.h"
 
 #include "instructions.inc"
 
@@ -102,16 +103,23 @@ ta_tinyscript_status ta_tinyscript_decode_utf8(ta_bytes text, ta_buffer *output)
 {
     if (!output || (output->capacity && !output->data) || (text.length && !text.data))
         return TA_TINYSCRIPT_INVALID;
-    ta_buffer result = {output->data, output->capacity, 0};
+    /* Into the output, then, when it is short, counted: malformed UTF-8 past its end is INVALID too. */
+    ta_buffer result = {output->data, output->capacity, 0}, counted = ta_counting_buffer();
     ta_writer writer = {&result, false};
     for (size_t position = 0; position < text.length;) {
         uint32_t point;
         if (!ta_source_point(text, &position, &point)) return TA_TINYSCRIPT_INVALID;
+        size_t before = writer.output->length;
         ta_write_point(&writer, point);
-        if (writer.failed) return TA_TINYSCRIPT_LIMIT;
+        if (ta_writer_full(&writer)) {
+            /* The count goes on from the bytes before this point, which may have half fit. */
+            counted.length = counted.capacity = before;
+            writer = (ta_writer){&counted, true};
+            ta_write_point(&writer, point);
+        }
     }
-    output->length = result.length;
-    return TA_TINYSCRIPT_OK;
+    output->length = ta_counting(writer.output) ? ta_counted(&counted) : result.length;
+    return ta_counting(writer.output) ? TA_TINYSCRIPT_LIMIT : TA_TINYSCRIPT_OK;
 }
 
 bool ta_identifier_point(ta_bytes text, size_t *position, uint32_t *point)
@@ -397,14 +405,73 @@ ta_tinyscript_status ta_string_legacy_escape(ta_escape_operation operation, ta_b
     return out.failed ? TA_TINYSCRIPT_LIMIT : TA_TINYSCRIPT_OK;
 }
 
+static void ta_write_escape_hex(ta_writer *out, uint32_t value, unsigned digits)
+{
+    static const uint8_t hex[] = "0123456789abcdef";
+    ta_write_unit(out, '\\');
+    ta_write_unit(out, digits == 4 ? 'u' : 'x');
+    while (digits > 0) {
+        --digits;
+        ta_write_unit(out, hex[(value >> (4 * digits)) & 15u]);
+    }
+}
+
+/* RegExp.escape (22.2.5.1): EncodeForRegExpEscape of each code point, after \x escapes of a leading
+ * ASCII letter or digit. Syntax characters and / take a backslash; the other punctuators, white
+ * space, line terminators and lone surrogates become \xHH at most 0xFF, else \uHHHH per code unit;
+ * the control escapes 9 to 13 their letters. A string that needs none leaves output empty. */
+ta_tinyscript_status ta_string_regexp_escape(ta_bytes input, ta_buffer *output)
+{
+    static const char control[] = "tnvfr";
+    size_t copied = 0;
+    ta_writer out = {output, false};
+    for (size_t cursor = 0; cursor < input.length;) {
+        size_t start = cursor;
+        uint32_t point = ta_next_codepoint(input, &cursor);
+        bool alphanumeric = (point >= '0' && point <= '9') || ((point | 32u) >= 'a' && (point | 32u) <= 'z');
+        bool syntax = false, punctuator = false;
+        switch (point) {
+            case '^': case '$': case '\\': case '.': case '*': case '+': case '?': case '(': case ')':
+            case '[': case ']': case '{': case '}': case '|': case '/': syntax = true; break;
+            case ',': case '-': case '=': case '<': case '>': case '#': case '&': case '!': case '%':
+            case ':': case ';': case '@': case '~': case '\'': case '`': case '"': punctuator = true; break;
+            default: break;
+        }
+        bool surrogate = point >= 0xd800 && point <= 0xdfff;
+        if (!(start == 0 && alphanumeric) && !syntax && !punctuator && !surrogate && !ta_js_space(point)) continue;
+        ta_write(&out, (ta_bytes){input.data + copied, start - copied});
+        if (syntax) {
+            ta_write_unit(&out, '\\');
+            ta_write_unit(&out, point);
+        } else if (point >= 9 && point <= 13) {
+            ta_write_unit(&out, '\\');
+            ta_write_unit(&out, (uint8_t)control[point - 9]);
+        } else if (point <= 0xff) ta_write_escape_hex(&out, point, 2);
+        else for (size_t unit = start; unit < cursor; unit += 2) ta_write_escape_hex(&out, ta_unit_at(input, unit), 4);
+        if (out.failed) return TA_TINYSCRIPT_LIMIT;
+        copied = cursor;
+    }
+    if (copied) ta_write(&out, (ta_bytes){input.data + copied, input.length - copied});
+    return out.failed ? TA_TINYSCRIPT_LIMIT : TA_TINYSCRIPT_OK;
+}
+
 ta_tinyscript_status ta_tinyscript_encode_utf8(ta_bytes units, ta_buffer *output)
 {
     if (!output || (output->capacity && !output->data) || (units.length && !units.data) || (units.length & 1u))
         return TA_TINYSCRIPT_INVALID;
     ta_buffer result = {output->data, output->capacity, 0};
-    if (!ta_string_utf8(units, &result)) return TA_TINYSCRIPT_LIMIT;
-    output->length = result.length;
-    return TA_TINYSCRIPT_OK;
+    if (ta_string_utf8(units, &result)) {
+        output->length = result.length;
+        return TA_TINYSCRIPT_OK;
+    }
+    /* Short: the bytes it needs, each unpaired surrogate U+FFFD's three. */
+    size_t needed = 0;
+    for (size_t position = 0; position < units.length;) {
+        uint32_t point = ta_next_codepoint(units, &position);
+        needed += point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+    }
+    output->length = needed;
+    return TA_TINYSCRIPT_LIMIT;
 }
 
 bool ta_equals_ascii(ta_bytes utf16, ta_bytes ascii)

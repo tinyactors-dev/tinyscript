@@ -3,140 +3,42 @@
 #include "regexp.h"
 
 
-/* A literal .test can bake each address into WASM. The protocol wrapper
- * accepts an image descriptor in a local and runs the same transition loop
- * for any compiled pattern. A real automaton has at least one column. */
-static void ta_match_field(ta_writer *writer, const ta_regex_table *table, unsigned field)
+/* A slot whose record a restored emission took back: it keeps its place in its probe sequence and
+ * matches nothing, and a growth drops it. */
+static const uint32_t ta_literal_gone = UINT32_MAX;
+
+void ta_drop_literals_after(ta_program *program, size_t data_length)
 {
-    if (table->width) {
-        uint32_t values[] = {table->classes, table->transitions, table->accepting, table->width, table->end_only};
-        ta_integer(writer, values[field]);
-    } else {
-        ta_index_instruction(writer, TA_OP_LOCAL_GET, table->classes);
-        ta_write_byte(writer, TA_OP_I32_LOAD);
-        ta_write_byte(writer, 0);
-        ta_write_unsigned(writer, (field + 2u) * 4u); /* source, flags, then five DFA fields */
-    }
+    for (uint32_t i = 0; i < program->literal_capacity; ++i)
+        if (program->literals[i].offset != ta_literal_gone && program->literals[i].offset > data_length)
+            program->literals[i].offset = ta_literal_gone;
 }
 
-static void ta_match_accept(ta_writer *writer, const ta_regex_table *table, uint32_t state)
+/* The literal table made (128 slots or more) or grown by doubling, every slot rehashed from its kept
+ * hash, sized for a function of source_bytes. Called before a function's lowering takes its stacks, never inside an emission: an emission
+ * gives back the arena's top when it ends, which would take a table grown inside it. When the arena
+ * has no room the table stays as it is; a table too full to take a literal leaves it undeduplicated. */
+void ta_reserve_literals(ta_program *program, uint32_t source_bytes)
 {
-    ta_match_field(writer, table, 2);
-    ta_index_instruction(writer, TA_OP_LOCAL_GET, state);
-    ta_write_byte(writer, TA_OP_I32_ADD);
-    ta_load(writer, TA_OP_I32_LOAD8_U);
-}
-
-bool ta_emit_matcher(ta_emitter at, const ta_regex_table *table, bool cli)
-{
-    ta_body *body = at.body;
-    ta_function *function = body->function;
-    uint32_t position = function->parameter_count + function->local_count;
-    uint32_t state = position + 1, length = position + 2, string = position + 3;
-    uint32_t unit = position + 4, best = position + 5;
-    unsigned slots = cli ? 3u : (table->reverse ? 6u : 5u);
-    if (position > TA_MAX_LOCALS - slots) return ta_error(at.place, "regexp exceeds local workspace");
-    for (unsigned i = 0; i < slots; ++i)
-        if (!ta_append_local_type(at.body->program->scratch, function, TA_BOOLEAN)) return ta_error(at.place, "regexp exceeds local workspace");
-    ta_writer *writer = &body->writer;
-    if (cli) {
-        ta_integer(writer, TA_INPUT_ADDRESS);
-        ta_load(writer, TA_OP_I32_LOAD);
-    } else {
-        ta_index_instruction(writer, TA_OP_LOCAL_TEE, string);
-        ta_call_intrinsic(body, TA_INTRINSIC_STRING_LENGTH);
+    /* The function may intern about one literal per 32 bytes of its source, and the table stays at
+     * most half full with them. */
+    uint64_t wanted = 2 * ((uint64_t)program->literal_count + source_bytes / 32 + 1);
+    if (wanted <= program->literal_capacity || wanted > UINT32_MAX / 2) return;
+    uint32_t capacity = program->literal_capacity ? program->literal_capacity : 128;
+    while (capacity < wanted) capacity *= 2;
+    ta_literal_slot *grown = ta_grow_table(program->scratch, (ta_bytes){0}, (size_t)capacity * sizeof *grown);
+    if (grown == NULL) return;
+    for (uint32_t i = 0; i < program->literal_capacity; ++i) {
+        ta_literal_slot slot = program->literals[i];
+        if (slot.offset == 0 || slot.offset == ta_literal_gone) continue;
+        uint32_t at = slot.hash & (capacity - 1);
+        while (grown[at].offset != 0) at = (at + 1) & (capacity - 1);
+        grown[at] = slot;
     }
-    ta_index_instruction(writer, TA_OP_LOCAL_SET, length);
-    if (table->reverse) {
-        ta_integer(writer, UINT32_MAX);
-        ta_index_instruction(writer, TA_OP_LOCAL_SET, best);
-        ta_index_instruction(writer, TA_OP_LOCAL_GET, length);
-    } else ta_integer(writer, 0);
-    ta_index_instruction(writer, TA_OP_LOCAL_SET, position);
-    ta_integer(writer, 0);
-    ta_index_instruction(writer, TA_OP_LOCAL_SET, state);
-    ta_empty_block(writer, TA_OP_BLOCK);
-    ta_empty_block(writer, TA_OP_LOOP);
-    if (table->reverse) {
-        /* Each acceptance is the start of a complete forward match. Retain
-         * it and continue towards the beginning to find the leftmost start. */
-        ta_match_accept(writer, table, state);
-        if (table->end_only || !table->width) {
-            ta_index_instruction(writer, TA_OP_LOCAL_GET, position);
-            ta_write_byte(writer, TA_OP_I32_EQZ);
-            if (!table->width) {
-                ta_match_field(writer, table, 4);
-                ta_write_byte(writer, TA_OP_I32_EQZ);
-                ta_write_byte(writer, TA_OP_I32_OR);
-            }
-            ta_write_byte(writer, TA_OP_I32_AND);
-        }
-        ta_empty_block(writer, TA_OP_IF);
-        ta_index_instruction(writer, TA_OP_LOCAL_GET, position);
-        ta_index_instruction(writer, TA_OP_LOCAL_SET, best);
-        ta_write_byte(writer, TA_OP_END);
-        ta_index_instruction(writer, TA_OP_LOCAL_GET, position);
-        ta_write_byte(writer, TA_OP_I32_EQZ);
-        ta_index_instruction(writer, TA_OP_BR_IF, 1);
-        ta_index_instruction(writer, TA_OP_LOCAL_GET, position);
-        ta_integer(writer, 1);
-        ta_write_byte(writer, TA_OP_I32_SUB);
-        ta_index_instruction(writer, TA_OP_LOCAL_SET, position);
-    } else {
-        if (!table->end_only) {
-            ta_match_accept(writer, table, state);
-            ta_index_instruction(writer, TA_OP_BR_IF, 1);
-        }
-        ta_index_instruction(writer, TA_OP_LOCAL_GET, position);
-        ta_index_instruction(writer, TA_OP_LOCAL_GET, length);
-        ta_write_byte(writer, TA_OP_I32_GE_U);
-        ta_index_instruction(writer, TA_OP_BR_IF, 1);
-    }
-    ta_index_instruction(writer, TA_OP_LOCAL_GET, state);
-    ta_match_field(writer, table, 3);
-    ta_write_byte(writer, TA_OP_I32_MUL);
-    if (cli) {
-        ta_integer(writer, TA_INPUT_ADDRESS + 4);
-        ta_index_instruction(writer, TA_OP_LOCAL_GET, position);
-        ta_write_byte(writer, TA_OP_I32_ADD);
-        ta_load(writer, TA_OP_I32_LOAD8_U);
-    } else {
-        ta_index_instruction(writer, TA_OP_LOCAL_GET, string);
-        ta_index_instruction(writer, TA_OP_LOCAL_GET, position);
-        ta_call_intrinsic(body, TA_INTRINSIC_STRING_CODE_UNIT);
-        /* Values above byte range share character class zero. */
-        ta_index_instruction(writer, TA_OP_LOCAL_TEE, unit);
-        ta_integer(writer, 256);
-        ta_write_byte(writer, TA_OP_I32_LT_U);
-        ta_write_byte(writer, TA_OP_IF);
-        ta_write_byte(writer, TA_BOOLEAN);
-        ta_index_instruction(writer, TA_OP_LOCAL_GET, unit);
-        ta_write_byte(writer, TA_OP_ELSE);
-        ta_integer(writer, 128);
-        ta_write_byte(writer, TA_OP_END);
-    }
-    ta_match_field(writer, table, 0);
-    ta_write_byte(writer, TA_OP_I32_ADD);
-    ta_load(writer, TA_OP_I32_LOAD8_U);
-    ta_write_byte(writer, TA_OP_I32_ADD);
-    ta_match_field(writer, table, 1);
-    ta_write_byte(writer, TA_OP_I32_ADD);
-    ta_load(writer, TA_OP_I32_LOAD8_U);
-    ta_index_instruction(writer, TA_OP_LOCAL_SET, state);
-    if (!table->reverse) {
-        ta_index_instruction(writer, TA_OP_LOCAL_GET, position);
-        ta_integer(writer, 1);
-        ta_write_byte(writer, TA_OP_I32_ADD);
-        ta_index_instruction(writer, TA_OP_LOCAL_SET, position);
-    }
-    ta_index_instruction(writer, TA_OP_BR, 0);
-    ta_write_byte(writer, TA_OP_END);
-    ta_write_byte(writer, TA_OP_END);
-    if (table->reverse) {
-        ta_index_instruction(writer, TA_OP_LOCAL_GET, best);
-        ta_write_byte(writer, TA_OP_F64_CONVERT_I32_S);
-    } else ta_match_accept(writer, table, state);
-    return !writer->failed;
+    program->literals = grown;
+    program->literal_capacity = capacity;
+    program->literal_count = 0;
+    for (uint32_t i = 0; i < capacity; ++i) program->literal_count += grown[i].offset != 0;
 }
 
 /* An image owns its literals. Reading length or choosing a literal through
@@ -148,18 +50,30 @@ bool ta_intern_string(ta_emitter at, ta_string_request request, uint32_t *offset
     ta_bytes *decoded_units = request.decoded_units;
     ta_buffer *data = &body->program->data;
     size_t start = data->length;
-    if (data->capacity - start < 4) return ta_error(at.place, "literal data workspace exhausted");
-    data->length += 4;
-    bool decoded = literal.kind == TA_LITERAL_REGEX ?
-        true : literal.kind == TA_WORD ? ta_identifier_string(literal.text, data) :
-        literal.kind == TA_TEMPLATE_CHUNK ? ta_template_decode(literal.text, data) :
-        literal.kind == TA_TEMPLATE_RAW ? ta_template_raw(literal.text, data) : ta_string_decode(literal.text, data);
-    if (literal.kind == TA_LITERAL_REGEX) {
-        ta_buffer raw = {data->data + data->length, data->capacity - data->length, 0};
-        decoded = ta_tinyscript_decode_utf8(literal.text, &raw) == TA_TINYSCRIPT_OK;
-        data->length += raw.length;
+    size_t room = data->capacity - start;
+    bool decoded = false;
+    if (room >= 4) {
+        data->length += 4;
+        decoded = literal.kind == TA_LITERAL_REGEX ?
+            true : literal.kind == TA_WORD ? ta_identifier_string(literal.text, data) :
+            literal.kind == TA_TEMPLATE_CHUNK ? ta_template_decode(literal.text, data) :
+            literal.kind == TA_TEMPLATE_RAW ? ta_template_raw(literal.text, data) : ta_string_decode(literal.text, data);
+        if (literal.kind == TA_LITERAL_REGEX) {
+            ta_buffer raw = {data->data + data->length, data->capacity - data->length, 0};
+            decoded = ta_tinyscript_decode_utf8(literal.text, &raw) == TA_TINYSCRIPT_OK;
+            data->length += raw.length;
+        }
     }
-    if (!decoded) return ta_error(at.place, "invalid string or literal data workspace exhausted");
+    if (!decoded) {
+        data->length = start;
+        /* Each byte of the literal's text gives at most one code unit: with room for that, the text
+         * is what failed. Without, the data is full: a LIMIT, the program's output full, which the
+         * compile names (the image's buffer, or the workspace when that bounds the data) and a host
+         * meets with more room. */
+        if (room >= 4 && (room - 4) / 2 >= literal.text.length) return ta_error(at.place, "invalid string literal");
+        body->program->output_full = true;
+        return ta_limit(at.place, NULL);
+    }
     uint32_t units = (uint32_t)((data->length - start - 4) / 2);
     for (unsigned index = 0; index < 4; ++index)
         data->data[start + index] = (uint8_t)(units >> (8 * index));
@@ -167,13 +81,25 @@ bool ta_intern_string(ta_emitter at, ta_string_request request, uint32_t *offset
     ta_bytes entry = {data->data + start, data->length - start};
     uint32_t hash = 2166136261u;
     for (size_t i = 4; i < entry.length; ++i) hash = (hash ^ entry.data[i]) * 16777619u;
-    uint32_t *slot = &body->program->literal_offsets[hash % 256];
-    if (*slot && entry.length <= start - (*slot - 1) &&
-        ta_equal(entry, (ta_bytes){data->data + (*slot - 1), entry.length})) {
-        data->length = start;
-        start = *slot - 1;
-    } else {
-        *slot = (uint32_t)start + 1;
+    ta_program *program = body->program;
+    uint32_t mask = program->literal_capacity - 1u;
+    ta_literal_slot *empty = NULL;
+    for (uint32_t probe = 0; program->literal_capacity && probe <= mask; ++probe) {
+        ta_literal_slot *slot = &program->literals[(hash + probe) & mask];
+        if (slot->offset == 0) {
+            empty = slot;
+            break;
+        }
+        if (slot->offset != ta_literal_gone && slot->hash == hash && entry.length <= start - (slot->offset - 1) &&
+            ta_equal(entry, (ta_bytes){data->data + (slot->offset - 1), entry.length})) {
+            data->length = start;
+            start = slot->offset - 1;
+            break;
+        }
+    }
+    if (empty && (program->literal_count + 1) * 8 <= program->literal_capacity * 7) {
+        *empty = (ta_literal_slot){(uint32_t)start + 1, hash};
+        ++program->literal_count;
     }
     if (decoded_units) *decoded_units = (ta_bytes){data->data + start + 4, entry.length - 4};
     *offset = (uint32_t)start + body->program->literal_base;
@@ -229,22 +155,28 @@ static ta_regexp_status ta_build_program(ta_arena *arena, ta_pattern_build *buil
 
 /* Whether a literal's `.test(` call can run its DFA without a RegExp object: flags i at most, a
  * pattern the DFA takes, and one the engine takes too (else its error is the literal's). */
-static bool ta_dfa_literal(ta_program *program, ta_literal literal)
+bool ta_regex_dfa_fits(ta_arena *scratch, ta_bytes text)
 {
     ta_regex_request request;
-    if (!ta_regex_literal(literal.text, &request) || (request.flags & ~(uint32_t)TA_REGEXP_IGNORE_CASE)) return false;
-    ta_buffer *data = &program->data;
-    size_t data_mark = data->length, arena_mark = program->scratch->used;
-    ta_buffer units = {program->scratch->data + arena_mark, program->scratch->capacity - arena_mark, 0};
+    if (!ta_regex_literal(text, &request) || (request.flags & ~(uint32_t)TA_REGEXP_IGNORE_CASE)) return false;
+    size_t arena_mark = scratch->used;
+    ta_buffer units = {scratch->data + arena_mark, scratch->capacity - arena_mark, 0};
     bool decoded = ta_tinyscript_decode_utf8(request.pattern, &units) == TA_TINYSCRIPT_OK;
-    program->scratch->used += units.length;
+    scratch->used += units.length;
     ta_pattern_build build = {.source = {{units.data, units.length}, request.flags}};
     ta_regex_table table;
-    bool good = decoded && ta_build_program(program->scratch, &build) == TA_REGEXP_OK &&
-                ta_compile_regex((ta_regex_request){request.pattern, request.ignore_case, false, request.flags}, data, &table);
-    data->length = data_mark;
-    program->scratch->used = arena_mark;
+    bool built = decoded && ta_build_program(scratch, &build) == TA_REGEXP_OK;
+    ta_buffer scratch_data = {scratch->data + scratch->used, scratch->capacity - scratch->used, 0};
+    bool good = built &&
+                ta_compile_regex((ta_regex_request){request.pattern, request.ignore_case, false, request.flags}, &scratch_data, &table) &&
+                table.width != 0;
+    scratch->used = arena_mark;
     return good;
+}
+
+static bool ta_dfa_literal(ta_program *program, ta_literal literal)
+{
+    return ta_regex_dfa_fits(program->scratch, literal.text);
 }
 
 static bool ta_collect_pattern(ta_emitter at, ta_literal literal)
@@ -273,7 +205,7 @@ static bool ta_collect_pattern(ta_emitter at, ta_literal literal)
          * pattern the engine refuses to the built-in call. */
         if (text) return true;
         if (status == TA_REGEXP_SYNTAX) return ta_early_error(at.place, build.error);
-        return ta_error(at.place, "regular expression exceeds the compiler workspace");
+        return ta_limit(at.place, "regular expression exceeds the compiler workspace");
     }
     /* The DFA serves test and search when the flags are i at most; others run the engine. */
     ta_buffer *data = &body->program->data;
@@ -301,6 +233,7 @@ static bool ta_collect_pattern(ta_emitter at, ta_literal literal)
     for (unsigned i = 0; i < sizeof fields / sizeof fields[0]; ++i)
         for (unsigned shift = 0; shift < 32; shift += 8)
             ta_write_byte(&writer, (uint8_t)(fields[i] >> shift));
+    if (writer.failed) body->program->output_full = true;
     return !writer.failed && data->length <= TA_INPUT_ADDRESS;
 }
 
@@ -353,12 +286,12 @@ bool ta_collect_namespaces(ta_compilation *compilation, ta_program *program)
         ta_place at = {compilation, program->sources[plan->module], plan->module, 0};
         ta_body literals = {.program = program};
         plan->exports = ta_allocate(program->scratch, (size_t)plan->count * sizeof *plan->exports + 1, _Alignof(ta_namespace_export));
-        if (!plan->exports) return ta_error(&at, "module namespace exceeds workspace");
+        if (!plan->exports) return ta_limit(&at, "module namespace exceeds workspace");
         total += ta_leb_size(plan->count);
         for (uint32_t i = 0; i < plan->count; ++i) {
             ta_bytes name = plan->names[i];
             uint8_t *quoted = ta_allocate(program->scratch, name.length + 2, 1);
-            if (!quoted) return ta_error(&at, "module namespace exceeds workspace");
+            if (!quoted) return ta_limit(&at, "module namespace exceeds workspace");
             quoted[0] = quoted[name.length + 1] = '"';
             ta_copy(quoted + 1, name.data, name.length);
             ta_namespace_export *item = &plan->exports[i];
@@ -395,30 +328,41 @@ bool ta_collect_namespaces(ta_compilation *compilation, ta_program *program)
     return true;
 }
 
-/* Whether name is an arguments main's parameter: a literal's .test(name[0]) matches with its DFA over
- * the command line's input (lower-tree-expression.c). */
-static bool ta_input_argument(const ta_program *program, ta_bytes name)
+/* Whether site is inside an arguments main and tests its parameter[0]: a literal's .test(name[0])
+ * matches with its DFA over the command line's input (lower-tree-expression.c). */
+static bool ta_input_argument(const ta_program *program, uint32_t source, const ta_literal_site *site)
 {
-    for (uint32_t i = 0; i < program->function_count; ++i)
-        if (program->functions[i].arguments_main && ta_equal(program->functions[i].parameters[0], name)) return true;
+    for (uint32_t i = 0; i < program->function_count; ++i) {
+        const ta_function *function = &program->functions[i];
+        if (function->arguments_main && function->source == source &&
+            site->offset >= function->text_start && site->offset < function->text_end &&
+            ta_equal(function->parameters[0], site->input))
+            return true;
+    }
     return false;
 }
 
 bool ta_collect_regexes(ta_compilation *compilation, ta_program *program)
 {
-    bool search = false;
+    bool search = false, literals_made = false;
     for (unsigned i = 0; i < compilation->source_count; ++i) {
         const ta_source_facts *source = program->sources[i];
         search = search || source->names_search;
-        if (source->names_regexp) program->regex_objects = true;
+        /* Naming RegExp asks for the search protocol in the dispatch, which a linked image's calls
+         * do not take: they take the program's (TA_INTRINSIC_LINKED_CALL_FRAME). */
+        if (source->names_regexp && !program->linked) program->regex_objects = true;
         for (const ta_literal_site *site = source->literals; site; site = site->next)
-            if (site->literal.kind == TA_LITERAL_REGEX && !(site->input.length && ta_input_argument(program, site->input) &&
+            if (site->literal.kind == TA_LITERAL_REGEX && !(site->input.length && ta_input_argument(program, i, site) &&
                                                              ta_dfa_literal(program, site->literal)))
-                program->regex_objects = true;
+                literals_made = true;
     }
-    program->regex_objects |= search;
-    if (!program->regex_objects) return true;
+    /* A linked image makes a literal's RegExp at run time (ta_tree_regex), with no pattern of the
+     * image's: its patterns are compiled only for their early errors. */
+    program->regex_objects |= search || (literals_made && !program->linked);
+    if (!program->regex_objects && !literals_made) return true;
     if (!program->arity) program->arity = 1;
+    /* It calls RegExp(source, flags) for each literal. */
+    if (program->linked && program->arity < 2) program->arity = 2;
     ta_body literals = {.program = program};
     for (unsigned i = 0; i < compilation->source_count; ++i) {
         ta_place place = {compilation, program->sources[i], i, 0};
@@ -429,13 +373,6 @@ bool ta_collect_regexes(ta_compilation *compilation, ta_program *program)
             if (!ta_collect_pattern((ta_emitter){&place, &literals}, site->literal)) return false;
         }
     }
-    return ta_regexp_section(program);
+    return program->linked || ta_regexp_section(program);
 }
 
-bool ta_emit_string(ta_emitter at, ta_literal literal)
-{
-    uint32_t offset;
-    if (!ta_intern_string(at, (ta_string_request){.literal = literal}, &offset)) return false;
-    ta_integer(&at.body->writer, offset);
-    return true;
-}

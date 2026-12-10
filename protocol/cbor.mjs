@@ -1,4 +1,4 @@
-// Strict definite-length minimal CBOR codec for tinyscript's host protocol v1.
+// Strict definite-length minimal CBOR codec for tinyscript's host protocol (version 1).
 // Zero dependencies; implements every framing and value rule in spec/host-protocol.xml.
 
 import { frames } from "./generated.mjs";
@@ -303,33 +303,11 @@ export function decodeCBOR(bytes, options = {}) {
   return value;
 }
 
-export function decodeRequestFrame(bytes) {
-  const frame = decodeCBOR(bytes, { allowBytes: true });
-  if (!Array.isArray(frame) || frame.length !== 4) {
-    throw new CBORError("request frame must be a 4-element array");
-  }
-  const [version, requestID, method, args] = frame;
-  if (version !== 1) throw new CBORError(`unsupported protocol version: ${version}`);
-  if (typeof requestID !== "number" && typeof requestID !== "bigint") {
-    throw new CBORError("the request ID must be an unsigned integer");
-  }
-  if (BigInt(requestID) < 1n) throw new CBORError("the request ID must be >= 1");
-  if (typeof method !== "string" || method.length === 0) {
-    throw new CBORError("method must be a non-empty UTF-8 text string");
-  }
-  if (!Array.isArray(args)) throw new CBORError("arguments must be an array");
-  if (method !== "console.write") {
-    // Re-validate arguments strictly without raw byte strings for structured methods.
-    assertNoRawBytes(args);
-  }
-  return { version, requestID, method, args };
-}
-
-// A version 2 frame, checked against the frame rules generated from spec/host-protocol-v2.xml
+// A host protocol frame, checked against the frame rules generated from spec/host-protocol.xml
 // (generated.mjs): its kind, its arity and each field's item and least value. direction is
 // "engine-to-host" or "host-to-engine". Gives { kind, requestID (0 for a notification), method,
 // args, value }.
-export function decodeV2Frame(bytes, direction) {
+export function decodeFrame(bytes, direction) {
   const frame = decodeCBOR(bytes, { allowBytes: true });
   if (!Array.isArray(frame) || frame.length === 0) throw new CBORError("a frame is a non-empty array");
   const rule = frames.find((candidate) => candidate.kind === frame[0]);
@@ -359,17 +337,6 @@ export function decodeV2Frame(bytes, direction) {
   return out;
 }
 
-export function decodeV2EngineFrame(bytes) {
-  return decodeV2Frame(bytes, "engine-to-host");
-}
-
-function assertNoRawBytes(value) {
-  if (value instanceof Uint8Array) {
-    throw new CBORError("byte strings are only valid in console.write");
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) assertNoRawBytes(item);
-  } else if (value && typeof value === "object") {
-    for (const key of Object.keys(value)) assertNoRawBytes(value[key]);
-  }
+export function decodeEngineFrame(bytes) {
+  return decodeFrame(bytes, "engine-to-host");
 }

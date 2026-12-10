@@ -1,4 +1,4 @@
-// Functions compiled at run time (tests/embedding.c, runtime_compiler).
+// Functions compiled at run time (tests/embedding/compiler.c, runtime_compiler).
 import { compile } from "tinyscript:compiler";
 
 // The collector treats every number as a possible handle, and the program's initialized flags are
@@ -70,8 +70,8 @@ export function invalid(seed: number): number {
 }
 
 // A body that needs what a linked image cannot have ends the run with UNSUPPORTED.
-export function bigint(seed: number): number {
-    compile("", "return 10n;");
+export function imports(seed: number): number {
+    compile("", "return import('./orders.js');");
     return seed;
 }
 
@@ -82,10 +82,10 @@ export function paced(seed: number): number {
     return triple(seed);
 }
 
-// A source above the cap (256 KiB of UTF-16) is not compiled.
+// A source above 256 KiB of UTF-16 compiles in a workspace sized for it.
 export function huge(seed: number): number {
-    compile("", " ".repeat(140000));
-    return seed;
+    const five = compile(" ".repeat(140000), "return 5;") as () => number;
+    return five();
 }
 
 // A library body that constructs (JSON.stringify's TypeError) prepares, and reads the program's
@@ -108,5 +108,13 @@ export function throwing(seed: number): number {
 // Past the end of the literal range (the test moves the cache's next base there), a compile is refused.
 export function spent(seed: number): number {
     compile("", "return 'range spent';");
+    return seed;
+}
+
+// A function past the calling convention's parameters: a limit no larger workspace lifts.
+export function wide(seed: number): number {
+    const names: string[] = [];
+    for (let i = 0; i < 40; i++) names.push("p" + i);
+    compile(names.join(", "), "return p0;");
     return seed;
 }

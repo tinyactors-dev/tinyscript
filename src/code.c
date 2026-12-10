@@ -15,23 +15,27 @@ void ta_integer(ta_writer *writer, uint32_t number)
 
 /* The instruction emitted next is a throw site, at byte offset of the body's source. A site at the
  * same byte as the one before says nothing new and is not kept. */
-void ta_mark_token(ta_body *body, uint32_t offset)
+bool ta_mark_token(ta_body *body, uint32_t offset)
 {
     const ta_place *place = body->place;
-    if (place == NULL || body->library || body->writer.failed) return;
+    if (place == NULL || body->library || body->writer.failed) return true;
     ta_program *program = body->program;
     ta_buffer *output = body->writer.output;
     const ta_position_site *last = program->positions;
     /* The first site at an instruction stands: a call's callee, marked before its operands. */
     if (last != NULL && ((last->source == place->source_index && last->offset == offset) ||
-                         last->at == output->data + output->length)) return;
+                         last->at == output->data + output->length)) return true;
     ta_position_site *site = ta_allocate(program->scratch, sizeof *site, _Alignof(ta_position_site));
-    if (site == NULL) {
-        body->writer.failed = true;
-        return;
-    }
+    if (site == NULL) return false;
     *site = (ta_position_site){program->positions, output->data + output->length, place->source_index, offset};
     program->positions = site;
+    return true;
+}
+
+bool ta_body_written(ta_body *body)
+{
+    if (body->writer.failed) body->program->output_full = true;
+    return !body->writer.failed;
 }
 
 /* The call of an intrinsic, its import slot given at its first use; no throw-site mark. */
@@ -43,7 +47,7 @@ void ta_intrinsic_call(ta_body *body, uint32_t intrinsic)
         program->intrinsics[program->intrinsic_count++] = (uint16_t)intrinsic;
         program->intrinsic_slots[intrinsic] = (uint16_t)program->intrinsic_count;
     }
-    ta_index_instruction(&body->writer, TA_OP_CALL, program->intrinsic_slots[intrinsic] - 1u);
+    if (!body->calls_only) ta_index_instruction(&body->writer, TA_OP_CALL, program->intrinsic_slots[intrinsic] - 1u);
 }
 
 void ta_call_intrinsic(ta_body *body, uint32_t intrinsic)
@@ -54,13 +58,17 @@ void ta_call_intrinsic(ta_body *body, uint32_t intrinsic)
 /* WASM numbers imports before definitions. Reserve two LEB bytes for a
  * direct call so discovering a later import never moves instruction spans.
  * No throw-site mark. */
-void ta_definition_call(ta_body *body, uint32_t function)
+bool ta_definition_call(ta_body *body, uint32_t function)
 {
     /* The kernel proof checks the surviving call list after inlining. */
     ta_call_site *call = ta_allocate(body->program->scratch, sizeof *call, _Alignof(ta_call_site));
-    if (call == NULL) {
-        body->writer.failed = true;
-        return;
+    if (call == NULL) return false;
+    if (body->calls_only) { /* The operand the linker patches, written nowhere. */
+        uint8_t *operand = ta_allocate(body->program->scratch, 2, 1);
+        if (operand == NULL) return false;
+        *call = (ta_call_site){body->program->calls, operand, function};
+        body->program->calls = call;
+        return true;
     }
     ta_write_byte(&body->writer, TA_OP_CALL);
     ta_buffer *output = body->writer.output;
@@ -68,18 +76,12 @@ void ta_definition_call(ta_body *body, uint32_t function)
     body->program->calls = call;
     ta_write_byte(&body->writer, 128);
     ta_write_byte(&body->writer, 0);
+    return true;
 }
 
 void ta_call_definition(ta_body *body, uint32_t function)
 {
-    ta_definition_call(body, function);
-}
-
-void ta_load(ta_writer *writer, uint8_t opcode)
-{
-    ta_write_byte(writer, opcode);
-    ta_write_byte(writer, 0); /* alignment hint */
-    ta_write_byte(writer, 0); /* static offset */
+    (void)ta_definition_call(body, function);
 }
 
 void ta_box_value(ta_body *body, uint8_t type)
@@ -101,7 +103,9 @@ ta_emission_mark ta_mark_emission(const ta_body *body)
     const ta_program *program = body->program;
     ta_emission_mark mark = {
         .arena_used = program->scratch->used, .code_length = program->code.length, .data_length = program->data.length,
-        .calls = program->calls, .positions = program->positions, .intrinsic_count = program->intrinsic_count, .layouts = program->layouts,
+        .calls = program->calls, .positions = program->positions,
+        .bc_calls = program->bc_calls, .bc_positions = program->bc_positions, .bc_code = body->function->bc_code,
+        .intrinsic_count = program->intrinsic_count, .layouts = program->layouts,
         .argument_slot_count = body->argument_slot_count,
         .local_count = body->function->local_count,
         .temporary_slots = {body->temporary_slots[0], body->temporary_slots[1], body->temporary_slots[2], body->temporary_slots[3]},
@@ -119,12 +123,14 @@ void ta_restore_emission(ta_body *body, const ta_emission_mark *mark)
     }
     program->code.length = mark->code_length;
     if (program->data.length != mark->data_length) {
-        for (size_t i = 0; i < 256; ++i)
-            if (program->literal_offsets[i] > mark->data_length) program->literal_offsets[i] = 0;
+        ta_drop_literals_after(program, mark->data_length);
         program->data.length = mark->data_length;
     }
     program->calls = mark->calls;
     program->positions = mark->positions;
+    program->bc_calls = mark->bc_calls;
+    program->bc_positions = mark->bc_positions;
+    body->function->bc_code = mark->bc_code;
     program->input_memory = mark->input_memory;
     program->export_memory = mark->export_memory;
     body->function->local_count = mark->local_count;
@@ -139,41 +145,6 @@ void ta_restore_emission(ta_body *body, const ta_emission_mark *mark)
         program->layouts = retired->previous;
     }
     program->scratch->used = mark->arena_used;
-}
-
-void ta_emit_type_name(ta_writer *writer, unsigned name)
-{
-    ta_write_byte(writer, TA_OP_I32_CONST);
-    ta_write_signed(writer, TA_NAME_REFERENCE + (int32_t)name);
-}
-
-/* Await (27.7.5.3) of the boxed value on the stack, for a statement of an async body (for await):
- * the generator's yield, resumed with the fulfilled value or thrown into with the reason; the
- * driver never resumes an await with return. */
-void ta_await_value(ta_body *body)
-{
-    ta_writer *w = &body->writer;
-    uint32_t self = body->generator - 1, value = self + 1;
-    ta_index_instruction(w, TA_OP_LOCAL_SET, value);
-    ta_index_instruction(w, TA_OP_LOCAL_GET, self);
-    ta_index_instruction(w, TA_OP_LOCAL_GET, value);
-    ta_call_intrinsic(body, TA_INTRINSIC_GENERATOR_YIELD);
-    ta_index_instruction(w, TA_OP_LOCAL_SET, value);
-    ta_call_intrinsic(body, TA_INTRINSIC_RESUME_KIND);
-    ta_integer(w, TA_TINYSCRIPT_THROW);
-    ta_write_byte(w, TA_OP_I32_EQ);
-    ta_empty_block(w, TA_OP_IF);
-    ta_index_instruction(w, TA_OP_LOCAL_GET, value);
-    body->program->exception_tag = true;
-    ta_index_instruction(w, TA_OP_THROW, 0);
-    ta_write_byte(w, TA_OP_END);
-    ta_index_instruction(w, TA_OP_LOCAL_GET, value);
-}
-
-void ta_number_constant(ta_writer *writer, double value)
-{
-    ta_write_byte(writer, TA_OP_F64_CONST);
-    ta_write_double(writer, value);
 }
 
 
@@ -193,21 +164,6 @@ bool ta_logical_opcode(uint8_t opcode)
 uint32_t ta_module_steps(const ta_program *program)
 {
     return program->module_body ? program->module_body : program->start_function;
-}
-
-
-bool ta_throw_error(ta_emitter at, uint32_t kind, ta_bytes message)
-{
-    ta_body *body = at.body;
-    ta_integer(&body->writer, kind);
-    if (!ta_emit_string(at, (ta_literal){.kind = TA_WORD, .text = message})) return false;
-    ta_box_value(body, TA_STRING);
-    ta_box_value(body, TA_VOID);
-    ta_call_intrinsic(body, TA_INTRINSIC_ERROR_NEW);
-    ta_box_value(body, TA_RECORD);
-    body->program->exception_tag = true;
-    ta_index_instruction(&body->writer, TA_OP_THROW, 0);
-    return true;
 }
 
 /* Generic entries share a WASM signature. Arguments live in the WASM frame,
@@ -267,16 +223,6 @@ uint32_t ta_frame_local(ta_arena *arena, ta_function *fn, uint8_t type)
 }
 
 
-/* A generator's body completes with the value on the stack (27.5.3.2): generator_return gives the
- * caller of next { value, done: true }, or gives the embedder's body the value to return. */
-void ta_generator_completion(ta_body *body)
-{
-    ta_index_instruction(&body->writer, TA_OP_LOCAL_SET, body->generator);
-    ta_index_instruction(&body->writer, TA_OP_LOCAL_GET, body->generator - 1);
-    ta_index_instruction(&body->writer, TA_OP_LOCAL_GET, body->generator);
-    ta_call_intrinsic(body, TA_INTRINSIC_GENERATOR_RETURN);
-}
-
 void ta_empty_block(ta_writer *writer, uint8_t opcode)
 {
     ta_write_byte(writer, opcode);
@@ -295,12 +241,6 @@ void ta_close_label(ta_body *body)
     --body->labels;
 }
 
-
-void ta_dynamic_constant(ta_writer *writer, uint8_t kind)
-{
-    ta_write_byte(writer, TA_OP_I64_CONST);
-    ta_write_signed64(writer, ta_tag_prefix(kind));
-}
 
 /* Whether every parameter is a plain name, so a call may pass them directly. */
 bool ta_plain_parameters(const ta_function *function)

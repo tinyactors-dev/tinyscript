@@ -1,0 +1,4 @@
+<group name="modules">
+  <test function="module_evaluation"/>
+  <test function="module_namespace"/>
+</group>

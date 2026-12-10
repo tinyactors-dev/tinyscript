@@ -46,7 +46,13 @@ uint32_t ta_regexp_canonicalize(uint32_t point, bool unicode)
 {
     if (point < 128) return unicode ? (point >= 'A' && point <= 'Z' ? point + 32 : point) :
         (point >= 'a' && point <= 'z' ? point - 32 : point);
-    if (unicode) return ta_unicode_simple_case(ta_unicode_simple_case(point, true), false);
+    if (unicode) {
+        /* The simple foldings (CaseFolding.txt status S) that no simple case mapping joins. */
+        if (point == 0x1FD3) return 0x0390;
+        if (point == 0x1FE3) return 0x03B0;
+        if (point == 0xFB05) return 0xFB06;
+        return ta_unicode_simple_case(ta_unicode_simple_case(point, true), false);
+    }
     if (point > 0xFFFF || ta_unicode_special_upper(point)) return point;
     uint32_t upper = ta_unicode_simple_case(point, true);
     return upper < 128 || upper > 0xFFFF ? point : upper;
@@ -635,6 +641,45 @@ typedef struct {
 } ta_ucd_string_property;
 #define TA_UNICODE_PROPERTIES
 #include "unicode.inc"
+/* And the identifier classes (ta_ucd_id_start, ta_ucd_id_continue), searchable as the properties
+ * above are not. */
+#undef TA_UNICODE_PROPERTIES
+#include "unicode.inc"
+
+enum { TA_ID_START = 1, TA_ID_CONTINUE, TA_OTHER };
+
+static bool ta_in_unicode_property(const uint32_t *bounds, size_t count, uint32_t point)
+{
+    size_t low = 0;
+    while (low < count) {
+        size_t mid = low + (count - low) / 2;
+        if (bounds[mid] <= point) low = mid + 1;
+        else count = mid;
+    }
+    return low % 2 != 0;
+}
+
+static uint8_t ta_identifier_class(uint32_t point)
+{
+    if (point < 0x80) {
+        if ((point >= 'a' && point <= 'z') || (point >= 'A' && point <= 'Z') ||
+            point == '_' || point == '$') return TA_ID_START;
+        return point >= '0' && point <= '9' ? TA_ID_CONTINUE : TA_OTHER;
+    }
+    if (ta_in_unicode_property(ta_ucd_id_start, sizeof ta_ucd_id_start / sizeof(uint32_t), point))
+        return TA_ID_START;
+    if (ta_in_unicode_property(ta_ucd_id_continue, sizeof ta_ucd_id_continue / sizeof(uint32_t), point))
+        return TA_ID_CONTINUE;
+    return TA_OTHER;
+}
+
+/* ID_Start, or with start false ID_Start or ID_Continue: for the group names of regular expressions
+ * and for the identifiers the compiler checks (source.c). */
+bool ta_unicode_identifier(uint32_t point, bool start)
+{
+    uint8_t kind = ta_identifier_class(point);
+    return kind == TA_ID_START || (!start && kind == TA_ID_CONTINUE);
+}
 
 enum { TA_STRING_PROPERTIES = sizeof ta_ucd_string_properties / sizeof *ta_ucd_string_properties };
 
@@ -1992,9 +2037,16 @@ ta_regexp_status ta_regexp_compile(const ta_regexp_source *source, ta_regexp_out
         output->error = "pattern too complex";
         return TA_REGEXP_SYNTAX;
     }
+    size_t code_end = code->length;
+    if (code->capacity - code_end < TA_REGEXP_FIRST_BYTES) {
+        code->length = program_start;
+        return TA_REGEXP_SHORT;
+    }
+    ta_regexp_first_write((ta_bytes){code->data + code_start, code_end - code_start}, source->flags, code->data + code_end);
+    code->length += TA_REGEXP_FIRST_BYTES;
     uint8_t *header = code->data + program_start;
     uint32_t fields[] = {source->flags, parser.captures | (parser.registers << 16), parser.name_count,
-                         (uint32_t)(code_start - parser.names_start), (uint32_t)(code->length - code_start)};
+                         (uint32_t)(code_start - parser.names_start), (uint32_t)(code_end - code_start)};
     for (size_t index = 0; index < sizeof fields / sizeof *fields; ++index)
         for (unsigned byte = 0; byte < 4; ++byte) header[4 * index + byte] = (uint8_t)(fields[index] >> (8 * byte));
     return TA_REGEXP_OK;
@@ -2012,5 +2064,7 @@ bool ta_regexp_program_read(ta_bytes bytes, ta_regexp_program *program)
         .name_table = {bytes.data + TA_REGEXP_HEADER_BYTES, names},
         .code = {bytes.data + TA_REGEXP_HEADER_BYTES + names, code},
     };
+    size_t end = TA_REGEXP_HEADER_BYTES + (size_t)names + code;
+    if (bytes.length - end >= TA_REGEXP_FIRST_BYTES) program->first = (ta_bytes){bytes.data + end, TA_REGEXP_FIRST_BYTES};
     return true;
 }

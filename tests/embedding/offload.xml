@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<group name="offload">
+  <test function="sha256_vectors"/>
+  <test function="hmac_vectors"/>
+  <test function="program_fingerprints"/>
+  <test function="offload_at_rest"/>
+  <test function="offload_refusals"/>
+  <test function="offload_limit_rollback"/>
+  <test function="offload_moving_checkout"/>
+  <test function="offload_moving_waits"/>
+  <test function="offload_fresh_arguments"/>
+  <test function="offload_thrown_and_trapped"/>
+  <test function="offload_linked_rollback"/>
+  <test function="offload_sizes"/>
+  <test function="offload_relocated_literals"/>
+  <test function="offload_guest_realms"/>
+  <test function="offload_shared_memory"/>
+  <test function="offload_fixed_workspace"/>
+  <test function="offload_cache_rollback"/>
+  <test function="offload_v4_compact_edges"/>
+</group>
+

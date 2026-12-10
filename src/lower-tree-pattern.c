@@ -10,7 +10,7 @@
  * a target throws (IteratorClose, 7.4.11: the throw wins over whatever the close does). */
 #include "lower-tree.h"
 
-enum { TA_PATTERN_DEPTH = 32, TA_PATTERN_KEYS = 64 };
+enum { TA_PATTERN_INITIAL_DEPTH = 32, TA_PATTERN_INITIAL_KEYS = 64 };
 
 typedef struct {
     tinyparse_tree_cursor_storage child; /* The next of the pattern's children. */
@@ -29,11 +29,12 @@ typedef struct {
     ta_ir *ir;
     uint8_t kind; /* ta_tree_binding_kind */
     uint32_t site;
-    ta_pattern_frame frames[TA_PATTERN_DEPTH];
-    uint32_t keys[TA_PATTERN_KEYS];
-    uint32_t depth, key_count;
-    uint32_t taken[TA_TREE_SPARE]; /* The temporaries it took, given back when it is done. */
-    uint32_t taken_count;
+    ta_pattern_frame *frames;
+    uint32_t *keys;
+    uint32_t depth, frame_capacity, key_count, key_capacity;
+    ta_pattern_frame inline_frames[TA_PATTERN_INITIAL_DEPTH];
+    uint32_t inline_keys[TA_PATTERN_INITIAL_KEYS];
+    ta_tree_slots taken; /* The temporaries it took, given back when it is done. */
     bool shared;          /* A collection's construction: its locals are the function's collection slots. */
     uint32_t shared_used; /* Those it took, by index. */
 } ta_pattern_walk;
@@ -50,6 +51,8 @@ typedef struct {
 typedef struct {
     uint32_t object, key, present;
     bool member;
+    bool super; /* super.name or super[key]: this, its key and its base kept in place's locals. */
+    ta_tree_super_place place;
 } ta_pattern_reference;
 
 static ta_grammar_symbol ta_pattern_symbol(const ta_pattern_walk *walk, const tinyparse_tree_cursor_storage *node)
@@ -88,17 +91,8 @@ static uint32_t ta_pattern_local(ta_pattern_walk *walk, uint8_t type)
         lowering->collection_slots[lowering->collection_slot_count++] = slot;
         return slot;
     }
-    for (uint32_t i = 0; i < lowering->spare_count && slot == UINT32_MAX; ++i)
-        if (ta_local_type(function, lowering->spare[i] - function->parameter_count) == type) {
-            slot = lowering->spare[i];
-            lowering->spare[i] = lowering->spare[--lowering->spare_count];
-        }
-    if (slot == UINT32_MAX) {
-        if (function->parameter_count + function->local_count >= TA_MAX_LOCALS) return ta_tree_frame_full(lowering);
-        slot = function->parameter_count + function->local_count;
-        if (!ta_append_local_type(lowering->program->scratch, function, type)) return ta_tree_frame_full(lowering);
-    }
-    if (walk->taken_count < TA_TREE_SPARE) walk->taken[walk->taken_count++] = slot;
+    slot = ta_tree_slot(lowering, type);
+    if (slot != UINT32_MAX && !ta_tree_keep_slot(lowering, &walk->taken, slot)) return UINT32_MAX;
     return slot;
 }
 
@@ -106,8 +100,7 @@ static uint32_t ta_pattern_local(ta_pattern_walk *walk, uint8_t type)
 static bool ta_pattern_done(ta_pattern_walk *walk, bool built)
 {
     ta_tree_lowering *lowering = walk->lowering;
-    for (uint32_t i = 0; built && i < walk->taken_count && lowering->spare_count < TA_TREE_SPARE; ++i)
-        lowering->spare[lowering->spare_count++] = walk->taken[i];
+    for (uint32_t i = 0; built && i < walk->taken.count; ++i) ta_tree_keep_slot(lowering, &lowering->spare, walk->taken.slots[i]);
     return built;
 }
 
@@ -221,8 +214,8 @@ static bool ta_pattern_mark(ta_pattern_walk *walk, const tinyparse_tree_cursor_s
         ta_pattern_frame *frame = &walk->frames[i];
         if (!frame->array) continue;
         if (frame->cleanup == 0 && (frame->cleanup = ta_tree_open_cleanup(lowering)) == 0) return false;
-        if (lowering->frame_count == lowering->frame_capacity) return false;
-        lowering->frames[lowering->frame_count++] = (ta_tree_frame){.node = *node, .values = lowering->value_count,
+        if (!ta_tree_frame_room(lowering)) return false;
+        (*ta_tree_frame_at(lowering, lowering->frame_count++)) = (ta_tree_frame){.node = *node, .values = lowering->value_count,
             .state = {0, 0, frame->cleanup}, .symbol = TA_GRAMMAR_array_pattern, .leaving = true};
         ++*pushed;
     }
@@ -328,8 +321,15 @@ static uint32_t ta_pattern_bind_name(ta_pattern_walk *walk, const ta_pattern_nam
     if (ta_tree_module_binding(walk->lowering, global)) {
         if (assigning) {
             uint8_t kind = walk->lowering->resolved->bindings[global].kind;
-            /* A script's const is the realm's, whose write throws the TypeError itself. */
-            if (kind == TA_BIND_CONST && !ta_tree_script_binding(walk->lowering, global)) return 0;
+            /* A module's const: the value, then the const read (a ReferenceError in its dead zone, as
+             * PutValue's), then the TypeError. A script's const is the realm's, whose write throws the
+             * TypeError itself. */
+            if (kind == TA_BIND_CONST && !ta_tree_script_binding(walk->lowering, global)) {
+                uint32_t read = ta_tree_read(walk->lowering, &bind->name);
+                return read == 0 ? 0 : ta_pattern_const_write(walk, ta_ir_sequence(ir, (ta_ir_sequence_fields){
+                    .type = ir->nodes[read].type, .body = {(uint32_t[]){ta_ir_drop(ir, (ta_ir_drop_fields){.value = bind->value}),
+                    read}, 2}}));
+            }
         }
         return ta_tree_module_write(walk->lowering, &(ta_tree_module_store){global, bind->value,
             ta_tree_site(walk->lowering, &bind->name), !assigning});
@@ -339,6 +339,13 @@ static uint32_t ta_pattern_bind_name(ta_pattern_walk *walk, const ta_pattern_nam
         if (binding == TA_RESOLVE_NONE || ta_tree_session_var(walk->lowering, binding)) return ta_pattern_undeclared_write(walk, bind);
         uint8_t kind = walk->lowering->resolved->bindings[binding].kind;
         const ta_tree_local *local = ta_pattern_find_local(walk, binding);
+        /* A name in its dead zone ([y] = [] in let y = ...): the value is computed, then the write
+         * throws a ReferenceError (9.1.1.1.5, SetMutableBinding of an uninitialized binding). */
+        if (ta_tree_dead_name(walk->lowering, &bind->name)) {
+            uint32_t thrown = ta_tree_dead_zone_throw(walk->lowering, &bind->name);
+            return thrown == 0 ? 0 : ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_VOID, .body = {(uint32_t[]){
+                ta_ir_drop(ir, (ta_ir_drop_fields){.value = bind->value}), ta_ir_drop(ir, (ta_ir_drop_fields){.value = thrown})}, 2}});
+        }
         /* A const already initialized in this function (its local exists, as a read's does): the
          * value is computed, then the write throws (13.15.5.3, SetMutableBinding). */
         if (kind == TA_BIND_CONST && local != NULL) return ta_pattern_const_write(walk, bind->value);
@@ -362,10 +369,15 @@ static uint32_t ta_pattern_bind_name(ta_pattern_walk *walk, const ta_pattern_nam
         const ta_tree_local *local = ta_pattern_find_local(walk, binding);
         if (local != NULL && local->cell)
             return ta_tree_name_write(walk->lowering, &(ta_tree_name){TA_TREE_NAME_CELL, TA_DYNAMIC, local->slot, 0}, bind->value);
-        uint32_t slot = local != NULL ? local->slot : ta_tree_declare(walk->lowering, &bind->name, TA_DYNAMIC);
+        /* A var its declarator initializes before anything names it (ta_tree_hoist) is declared here,
+         * of its value's type: a write of another type widens it. */
+        bool definite = false;
+        for (uint32_t i = 0; local == NULL && i < walk->lowering->definite_count; ++i)
+            definite = definite || walk->lowering->definite[i] == binding;
+        uint32_t slot = local != NULL ? local->slot : ta_tree_declare(walk->lowering, &bind->name, definite && type != TA_NULL ? type : TA_DYNAMIC);
         if (slot == UINT32_MAX) return 0;
         if (local != NULL && local->type != TA_DYNAMIC && local->type != type) return (void)ta_tree_widen(walk->lowering, binding), 0;
-        uint8_t variable = local != NULL ? local->type : TA_DYNAMIC;
+        uint8_t variable = local != NULL ? local->type : walk->lowering->locals[walk->lowering->local_count - 1].type;
         return ta_pattern_set(walk, (ta_pattern_store){slot, variable, bind->value});
     }
     /* A name a nested function captures is a cell (lower-tree-function.c). */
@@ -404,6 +416,18 @@ static bool ta_pattern_prepare(ta_pattern_walk *walk, const tinyparse_tree_curso
     ta_tree_reference member;
     uint32_t pushed;
     if (!ta_pattern_mark(walk, target, &pushed)) return false;
+    /* [super.x] = v and for (super[k] of e): this, the key and the base, as super's reference has them
+     * (13.3.7.3 MakeSuperPropertyReference), written with this as the receiver. */
+    tinyparse_tree_cursor_storage head = *target;
+    if (ta_tree_child(walk->lowering, TA_GRAMMAR_FIELD_head, &head) && ta_pattern_symbol(walk, &head) == TA_GRAMMAR_kw_super) {
+        reference->place = (ta_tree_super_place){.read = false};
+        uint32_t setup = ta_tree_super_place_setup(walk->lowering, target, &reference->place);
+        walk->lowering->frame_count -= pushed;
+        if (setup == 0) return false;
+        ta_ir_attach(walk->ir, walk->frames[walk->depth - 1].list, setup);
+        reference->super = true;
+        return true;
+    }
     bool referenced = ta_tree_member_reference(walk->lowering, target, &member);
     walk->lowering->frame_count -= pushed;
     if (!referenced) return false;
@@ -647,7 +671,7 @@ static uint32_t ta_pattern_put(ta_pattern_walk *walk, const ta_pattern_frame *fr
     uint32_t target = ta_pattern_get(walk, sink->local, sink->kind);
     if (sink->kind == TA_ARRAY || sink->kind == TA_SET || sink->kind == TA_WEAK_SET) {
         uint32_t value = ta_pattern_get(walk, frame->step, TA_DYNAMIC);
-        uint8_t intrinsic = sink->kind == TA_ARRAY ? TA_INTRINSIC_ARRAY_APPEND : sink->kind == TA_SET ? TA_INTRINSIC_SET_ADD_VALUE :
+        uint16_t intrinsic = sink->kind == TA_ARRAY ? TA_INTRINSIC_ARRAY_APPEND : sink->kind == TA_SET ? TA_INTRINSIC_SET_ADD_VALUE :
             TA_INTRINSIC_WEAK_SET_ADD;
         uint8_t result = sink->kind == TA_ARRAY ? TA_BOOLEAN : sink->kind;
         return ta_ir_drop(ir, (ta_ir_drop_fields){.value = ta_pattern_intrinsic(walk, (ta_pattern_call_fields){intrinsic, result,
@@ -663,7 +687,7 @@ static uint32_t ta_pattern_put(ta_pattern_walk *walk, const ta_pattern_frame *fr
             ta_ir_box(ir, ta_ir_f64_const(ir, (ta_ir_f64_const_fields){.f64 = (double)index}), walk->site)};
         keys[index] = ta_pattern_intrinsic(walk, (ta_pattern_call_fields){TA_INTRINSIC_PROPERTY_READ, TA_DYNAMIC, (ta_ir_children){read, 2}});
     }
-    uint8_t intrinsic = sink->kind == TA_MAP ? TA_INTRINSIC_MAP_SET : TA_INTRINSIC_WEAK_MAP_SET;
+    uint16_t intrinsic = sink->kind == TA_MAP ? TA_INTRINSIC_MAP_SET : TA_INTRINSIC_WEAK_MAP_SET;
     uint32_t set = ta_ir_drop(ir, (ta_ir_drop_fields){.value = ta_pattern_intrinsic(walk, (ta_pattern_call_fields){intrinsic, sink->kind,
         (ta_ir_children){(uint32_t[]){target, keys[0], keys[1]}, 3}})});
     return ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_VOID, .body = {(uint32_t[]){checked, set}, 2}});
@@ -706,7 +730,12 @@ static uint32_t ta_pattern_drain(ta_pattern_walk *walk, const ta_pattern_frame *
 
 static bool ta_pattern_push(ta_pattern_walk *walk, const tinyparse_tree_cursor_storage *node, uint32_t source)
 {
-    if (walk->depth == TA_PATTERN_DEPTH) return false;
+    if (walk->depth == walk->frame_capacity) {
+        ta_pattern_frame *grown = ta_tree_grow_table(walk->lowering,
+            (ta_tree_growth){walk->frames, walk->depth, &walk->frame_capacity, sizeof *grown});
+        if (grown == NULL) return false;
+        walk->frames = grown;
+    }
     ta_ir *ir = walk->ir;
     ta_grammar_symbol symbol = ta_pattern_symbol(walk, node);
     ta_pattern_frame *frame = &walk->frames[walk->depth++];
@@ -899,7 +928,12 @@ static uint32_t ta_pattern_key(ta_pattern_walk *walk, ta_pattern_frame *frame, c
         value = ta_pattern_get(walk, slot, TA_DYNAMIC);
     } else return 0;
     if (value == 0 || !frame->rest_keys) return value;
-    if (walk->key_count == TA_PATTERN_KEYS) return 0;
+    if (walk->key_count == walk->key_capacity) {
+        uint32_t *grown = ta_tree_grow_table(walk->lowering,
+            (ta_tree_growth){walk->keys, walk->key_count, &walk->key_capacity, sizeof *grown});
+        if (grown == NULL) return 0;
+        walk->keys = grown;
+    }
     uint32_t slot = ta_pattern_local(walk, TA_DYNAMIC);
     if (slot == UINT32_MAX) return 0;
     ta_ir_attach(ir, frame->list, ta_pattern_set(walk, (ta_pattern_store){slot, TA_DYNAMIC, value}));
@@ -1044,7 +1078,8 @@ static bool ta_pattern_advance(ta_pattern_walk *walk)
     if (!ta_pattern_default(walk, slot, &element)) return false;
     if (nested) return ta_pattern_push(walk, &element.target, slot);
     uint32_t value = ta_pattern_get(walk, slot, TA_DYNAMIC), statement;
-    if (reference.member) {
+    if (reference.super) statement = ta_tree_super_set(walk->lowering, &reference.place, value);
+    else if (reference.member) {
         uint32_t written[] = {ta_pattern_get(walk, reference.object, TA_DYNAMIC), ta_pattern_get(walk, reference.key, TA_DYNAMIC), value};
         statement = ta_ir_drop(ir, (ta_ir_drop_fields){.value =
             ta_pattern_intrinsic(walk, (ta_pattern_call_fields){TA_INTRINSIC_PROPERTY_WRITE, TA_DYNAMIC, (ta_ir_children){written, 3}})});
@@ -1059,8 +1094,20 @@ static bool ta_pattern_advance(ta_pattern_walk *walk)
 
 bool ta_tree_bind(ta_tree_lowering *lowering, const ta_tree_bind_request *binding)
 {
-    ta_pattern_walk walk = {.lowering = lowering, .ir = &lowering->ir, .kind = binding->kind,
-        .site = ta_tree_site(lowering, &binding->target)};
+    /* Not cleared: every declaration binds through here, and its arrays are written below depth,
+     * key_count and taken before they are read. */
+    ta_pattern_walk walk;
+    walk.lowering = lowering;
+    walk.ir = &lowering->ir;
+    walk.kind = binding->kind;
+    walk.site = ta_tree_site(lowering, &binding->target);
+    walk.frames = walk.inline_frames;
+    walk.frame_capacity = TA_PATTERN_INITIAL_DEPTH;
+    walk.keys = walk.inline_keys;
+    walk.key_capacity = TA_PATTERN_INITIAL_KEYS;
+    walk.depth = walk.key_count = walk.shared_used = 0;
+    walk.taken = (ta_tree_slots){0};
+    walk.shared = false;
     ta_ir *ir = &lowering->ir;
     ta_pattern_element element;
     if (!ta_pattern_read_element(&walk, &binding->target, &element)) return false;
@@ -1091,7 +1138,8 @@ bool ta_tree_bind(ta_tree_lowering *lowering, const ta_tree_bind_request *bindin
         ta_pattern_reference reference;
         if (!ta_pattern_prepare(&walk, &element.target, &reference)) return false;
         uint32_t statement;
-        if (reference.member) {
+        if (reference.super) statement = ta_tree_super_set(lowering, &reference.place, ta_pattern_get(&walk, slot, TA_DYNAMIC));
+        else if (reference.member) {
             uint32_t written[] = {ta_pattern_get(&walk, reference.object, TA_DYNAMIC), ta_pattern_get(&walk, reference.key, TA_DYNAMIC),
                 ta_pattern_get(&walk, slot, TA_DYNAMIC)};
             statement = ta_ir_drop(ir, (ta_ir_drop_fields){.value =
@@ -1146,55 +1194,4 @@ uint32_t ta_tree_spread(ta_tree_lowering *lowering, const ta_tree_spread_request
     if (opened == 0) return 0;
     uint32_t statements[] = {kept, opened, ta_pattern_drain(&walk, &frame, &(ta_pattern_sink){request->array, TA_ARRAY})};
     return ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_VOID, .body = {statements, 3}});
-}
-
-uint32_t ta_tree_collection_from(ta_tree_lowering *lowering, const ta_tree_collection_request *request)
-{
-    ta_pattern_walk walk = {.lowering = lowering, .ir = &lowering->ir, .site = request->site, .shared = true};
-    ta_ir *ir = walk.ir;
-    uint8_t kind = request->kind;
-    uint32_t source = request->source;
-    /* The native constructor's own sources: nothing, an array or a collection of the kind, a string for a Set. */
-    uint32_t fast = ta_ir_nullish_local(ir, (ta_ir_nullish_local_parameters){.slot = source, .site = walk.site});
-    uint8_t kinds[3], count = 0;
-    if (kind == TA_MAP || kind == TA_SET) { kinds[count++] = TA_ARRAY; kinds[count++] = kind; }
-    if (kind == TA_SET) kinds[count++] = TA_STRING;
-    for (uint8_t at = 0; at < count; ++at) {
-        uint32_t shifted = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_I64_SHR_U, .type = TA_DYNAMIC,
-            .left = ta_pattern_get(&walk, source, TA_DYNAMIC),
-            .right = ta_ir_i64_const(ir, (ta_ir_i64_const_fields){.i64 = 32, .type = TA_DYNAMIC})});
-        uint32_t is = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_I64_EQ, .type = TA_BOOLEAN, .left = shifted,
-            .right = ta_ir_i64_const(ir, (ta_ir_i64_const_fields){.i64 = ta_tag_prefix(kinds[at]) >> 32, .type = TA_DYNAMIC})});
-        fast = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_I32_OR, .type = TA_BOOLEAN, .left = fast, .right = is});
-    }
-    /* Any other iterable: a new collection, each value the iterator protocol gives added to it. */
-    uint8_t make = kind == TA_MAP ? TA_INTRINSIC_MAP_NEW : kind == TA_SET ? TA_INTRINSIC_SET_NEW :
-        kind == TA_WEAK_MAP ? TA_INTRINSIC_WEAK_MAP_NEW : TA_INTRINSIC_WEAK_SET_NEW;
-    ta_pattern_sink sink = {ta_pattern_local(&walk, kind), kind};
-    ta_pattern_frame frame = {.source = source};
-    if (sink.local == UINT32_MAX) return 0;
-    uint32_t made = ta_pattern_set(&walk, (ta_pattern_store){sink.local, kind,
-        ta_pattern_intrinsic(&walk, (ta_pattern_call_fields){make, kind, (ta_ir_children){NULL, 0}})});
-    uint32_t opened = ta_pattern_open(&walk, &frame);
-    if (opened == 0) return 0;
-    frame.list = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_VOID});
-    ta_ir_attach(ir, frame.list, ta_pattern_drain(&walk, &frame, &sink));
-    uint32_t guarded = ta_pattern_guard(&walk, &frame);
-    if (guarded == 0) return 0;
-    uint32_t built = ta_ir_box(ir, ta_pattern_get(&walk, sink.local, kind), walk.site);
-    uint32_t slow = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_DYNAMIC, .body = {(uint32_t[]){made, opened, guarded, built}, 4}});
-    return ta_ir_if(ir, (ta_ir_if_fields){.type = TA_DYNAMIC, .condition = fast,
-        .consequent = ta_ir_then(ir, (ta_ir_then_fields){.body = {&request->fast, 1}}),
-        .alternative = ta_ir_else(ir, (ta_ir_else_fields){.body = {&slow, 1}})});
-}
-
-uint32_t ta_tree_collection_source(ta_tree_lowering *lowering)
-{
-    if (lowering->collection_source) return lowering->collection_source - 1;
-    ta_function *function = lowering->body->function;
-    if (function->parameter_count + function->local_count >= TA_MAX_LOCALS) return ta_tree_frame_full(lowering);
-    uint32_t slot = function->parameter_count + function->local_count;
-    if (!ta_append_local_type(lowering->program->scratch, function, TA_DYNAMIC)) return ta_tree_frame_full(lowering);
-    lowering->collection_source = slot + 1;
-    return slot;
 }

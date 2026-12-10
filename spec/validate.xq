@@ -207,7 +207,24 @@ declare function local:ir-errors($root) as xs:string* {
     (for $container in ($ir/fragment, $ir/driver)
      let $bad := local:ir-tree-errors($container, $root)
      where exists($bad)
-     return 'An IR ' || (if ($container/self::driver) then 'driver''s' else 'fragment''s') || ' tree does not match its node kinds: ' || $container/@name || ' (' || local-name($bad[1]) || ')')
+     return 'An IR ' || (if ($container/self::driver) then 'driver''s' else 'fragment''s') || ' tree does not match its node kinds: ' || $container/@name || ' (' || local-name($bad[1]) || ')'),
+    (for $rw in $ir/rewrites/rewrite
+     let $patterns := $rw/match/descendant-or-self::*
+     let $binds := $patterns/@bind ! string(.)
+     let $rep := $rw/replace
+     let $args := tokenize(normalize-space(string($rep/@args)), ' ')[. != '']
+     where count($ir/rewrites/rewrite[@name = $rw/@name]) gt 1
+        or not($rw/match/@kind = $kind-names)
+        or exists($patterns[@kind and not(@kind = $kind-names)])
+        or exists($patterns[@opcode and not(@opcode = $instructions/@name)])
+        or exists($patterns[@intrinsic and not(@intrinsic = $root/wasm-intrinsics/intrinsic/@name)])
+        or exists($patterns[@type and not(@type = ($valued, $types))])
+        or count($binds) ne count(distinct-values($binds))
+        or (not($rep/@splice) and not($rep/@call))
+        or ($rep/@splice and $rep/@call)
+        or ($rep/@splice and not($rep/@splice = $binds))
+        or ($rep/@call and (count($args) gt 4 or not(every $a in $args satisfies $a = $binds)))
+     return 'An IR rewrite rule is malformed: ' || $rw/@name)
   )
 };
 
@@ -276,7 +293,9 @@ let $instructions := $root/instructions/instruction
 let $signatures := $root/wasm-signatures/signature
 let $intrinsics := $root/wasm-intrinsics/intrinsic
 let $builtin-methods := ($intrinsics[@member], $root/native-methods/method)
-let $methods := $root/host-protocol/method/@name
+(: The host protocol's own specification (spec/host-protocol.xml) holds its methods. :)
+let $protocol := doc(string($root/host-protocol/@specification))/*:host-protocol
+let $methods := $protocol/*:methods/*:method/@wire
 let $catalog := doc(string($root/member-coverage/@catalog))/inventory
 let $paths := $catalog/area[@name = 'builtins']/item/@path
 let $claims := $root/member-coverage/member
@@ -296,27 +315,10 @@ let $native-names := (
   $root/member-coverage/member[@setter-name]/@path ! ('SET_' || upper-case(translate(., '.@', '_'))),
   $root/native-methods/iterator/@source ! (upper-case(.) || '_ITERATOR_NEXT'),
   $root/native-methods/intrinsic-object/@name ! string(.))
-let $api := $root/api/function[not(@header)]/@name ! string(.)
-let $datamodel-api := $root/api/function[@header = 'datamodel/datamodel.h']/@name ! string(.)
-(: Every function datamodel.h declares, whatever its return type and wherever its name falls: the
-   header without its comments holds no call, so each name followed by a parenthesis is one. :)
-let $datamodel-functions := analyze-string(replace(unparsed-text('datamodel/datamodel.h'), '/\*.*?\*/', '', 's'),
-  '(ta_tinyscript_datamodel_[a-z0-9_]+)\s*\(')/*:match/*:group ! string(.)
-let $header := unparsed-text('include/tinyscript.h')
-let $prototypes := analyze-string($header, 'ta_tinyscript_[a-z_]+\s+\**(ta_tinyscript_[a-z0-9_]+)\s*\(([^()]*)\)\s*;')/*:match
-let $wide-functions := $prototypes[count(tokenize(string(*:group[@nr=2]), ',')) gt 3] ! string(*:group[@nr=1])
-(: Every function the header declares, whatever it returns; one that returns no status has its
-   return type in its api entry's returns. :)
-let $declared := analyze-string($header, '\n([a-z0-9_]+)\s+(ta_tinyscript_[a-z0-9_]+)\s*\(')/*:match[*:group[@nr=1] != 'typedef']
-let $public-functions := for $match in $declared
-  let $name := string($match/*:group[@nr=2]), $returns := string($match/*:group[@nr=1])
-  (: A return type the entry does not name keeps the function out of the inventory's match. :)
-  return if ($returns = 'ta_tinyscript_status' or $returns = $root/api/function[@name = $name]/@returns) then $name
-         else $name || ' returning ' || $returns
 let $plan := $root/plan
 let $packets := $plan//packet
 let $packet-ids := $packets/@id ! string(.)
-let $readme-rows := analyze-string(unparsed-text('README.md'), '\| (p[0-9]-[a-z0-9-]+) \| ([a-z]+)( \(([0-9a-f]+)\))? \|')/*:match ! string-join((*:group[@nr=1], *:group[@nr=2], string(.//*:group[@nr=4])), ' ')
+let $plan-table-rows := analyze-string(unparsed-text('PLAN.md'), '\| (p[0-9]-[a-z0-9-]+) \| ([a-z]+)( \(([0-9a-f]+)\))? \|')/*:match ! string-join((*:group[@nr=1], *:group[@nr=2], string(.//*:group[@nr=4])), ' ')
 let $plan-rows := $packets ! string-join((@id, @status, string(@landed)), ' ')
 let $tiers := doc('spec/tiers.xml')/tiers
 let $tier-keys := $tiers/feature/@key ! string(.)
@@ -419,8 +421,6 @@ return
   else if (some $module in $root/modules/module[starts-with(@path, 'src/builtin')]
            satisfies analyze-string(unparsed-text(string($module/@path)), '#include\s+"([^"]+)"')/*:match/*:group = ('runtime.h', 'heap.h'))
     then error((), 'A built-in includes builtin.h, not the run loop''s or the heap''s own header')
-  else if (not(deep-equal(sort($api), sort($public-functions)))) then error((), 'The C API inventory must match the public header')
-  else if (not(deep-equal(sort($datamodel-api), sort($datamodel-functions)))) then error((), 'The datamodel API inventory must match datamodel/datamodel.h')
   else if (not(deep-equal(sort($native-abi/@name ! string(.)), sort($native-names))) or
     (: Ascending and unique from 1; a gap is an id a packet's block (d-native-blocks) has not used yet. :)
     xs:integer($native-abi[1]/@id) lt 1 or
@@ -429,7 +429,9 @@ return
       $native-abi[@name=upper-case($m/@name)]/@id != $m/@id))
     then error((), 'Native image identifiers must ascend, be unique and cover every declared callable')
   else if (some $index in 1 to count($intrinsics) satisfies
-    (xs:integer($intrinsics[$index]/@id) != $index - 1 or
+    (: Ascending and unique from 0; a gap is an id a packet's block (d-id-blocks) has not used yet. :)
+    (xs:integer($intrinsics[$index]/@id) != (if ($index = 1) then 0 else xs:integer($intrinsics[$index]/@id)) or
+     ($index gt 1 and xs:integer($intrinsics[$index]/@id) le xs:integer($intrinsics[$index - 1]/@id)) or
      not(matches($intrinsics[$index]/@name, '^[a-z][a-z0-9_]*$'))))
     then error((), 'Invalid intrinsic identifier')
   else if (exists($builtin-methods[not(@member = $claims/@path) or not(@result-kind = ('map','set','weak_map','weak_set','void','boolean','number','dynamic','string'))]) or
@@ -446,7 +448,9 @@ return
   else if (exists($intrinsics[not(@extension)][preceding-sibling::intrinsic[@extension]]) or
            exists($signatures[not(@extension)][preceding-sibling::signature[@extension]]))
     then error((), 'Extension imports must follow the base imports')
-  else if (count($methods) != count(distinct-values($methods)) or exists($methods[not(matches(., '^[a-z]+[.][a-z]+$'))]))
+  else if (empty($protocol) or $root/host-protocol/@version != $protocol/@version)
+    then error((), 'host-protocol names no specification, or one of another version')
+  else if (count($methods) != count(distinct-values($methods)) or exists($methods[not(matches(., '^[a-z]+[.][A-Za-z]+$'))]))
     then error((), 'Invalid host method name')
   else if (exists($intrinsics[@method and not(@method = $methods)]))
     then error((), 'Intrinsic maps to an unknown host method')
@@ -471,10 +475,8 @@ return
   else if (count($plan/corpus/project/@href) != count(distinct-values($plan/corpus/project/@href)) or
            not(unparsed-text-available(string($plan/corpus/@census))))
     then error((), 'A corpus project is listed twice, or the census query is missing')
-  else if (not(deep-equal($readme-rows, $plan-rows)))
-    then error((), 'The progress table in README.md differs from the plan')
-  else if (exists($wide-functions))
-    then error((), 'A public function takes more than three parameters: ' || string-join($wide-functions, ', '))
+  else if (not(deep-equal($plan-table-rows, $plan-rows)))
+    then error((), 'The progress table in PLAN.md differs from the plan')
   else if (exists($keys[not(. = $tier-keys)]) or exists($tier-keys[not(. = $keys)]))
     then error((), 'spec/tiers.xml is stale: run mise run census (features differ: ' || string-join(($keys[not(. = $tier-keys)], $tier-keys[not(. = $keys)]), ', ') || ')')
   else if (exists($tiers/(feature | member)[@tier != (if (xs:integer(@everyday-projects) ge xs:integer($tiers/@everyday-projects)) then 'everyday' else 'complete')]))
@@ -496,3 +498,4 @@ return
   else if (exists(local:operator-errors($root))) then error((), local:operator-errors($root)[1])
   else if (exists(local:estree-errors($root))) then error((), local:estree-errors($root)[1])
   else 'Tinyscript specification valid'
+

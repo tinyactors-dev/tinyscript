@@ -338,6 +338,33 @@ static bool ta_date_read_iso(ta_date_cursor *cursor, ta_date_reading *reading)
     return cursor->at == cursor->length && ta_date_valid_day(reading);
 }
 
+/* A date and a local time joined by a space, YYYY-M-D H:m[:s[.sss]], whose month, day, hour, minute
+ * and second have one or two digits, as V8 and SpiderMonkey read it: local time. The year is the
+ * ISO form's; there is no offset, and the fraction has three digits, as in the ISO form. */
+static bool ta_date_read_spaced(ta_date_cursor *cursor, ta_date_reading *reading)
+{
+    int64_t year, month, day, hour, minute, second = 0, fraction = 0;
+    static const ta_digit_count part = {1, 2};
+    if (cursor->at < cursor->length && (cursor->characters[cursor->at] == '+' || cursor->characters[cursor->at] == '-')) {
+        bool negative = cursor->characters[cursor->at++] == '-';
+        if (!ta_date_digits(cursor, (ta_digit_count){6, 6}, &year) || (negative && !year)) return false;
+        if (negative) year = -year;
+    } else if (!ta_date_digits(cursor, (ta_digit_count){4, 4}, &year)) return false;
+    if (!ta_date_take(cursor, '-') || !ta_date_digits(cursor, part, &month) || !ta_date_take(cursor, '-') ||
+        !ta_date_digits(cursor, part, &day) || !ta_date_take(cursor, ' ') || !ta_date_digits(cursor, part, &hour) ||
+        !ta_date_take(cursor, ':') || !ta_date_digits(cursor, part, &minute)) return false;
+    if (ta_date_take(cursor, ':')) {
+        if (!ta_date_digits(cursor, part, &second)) return false;
+        if (ta_date_take(cursor, '.') && !ta_date_digits(cursor, (ta_digit_count){3, 3}, &fraction)) return false;
+    }
+    if (cursor->at != cursor->length || minute > 59 || second > 59 || hour > 24 || (hour == 24 && (minute || second || fraction)))
+        return false;
+    reading->parts = (ta_date_parts){{(double)year, (double)(month - 1), (double)day, (double)hour, (double)minute, (double)second,
+        (double)fraction}};
+    reading->local = true;
+    return ta_date_valid_day(reading);
+}
+
 /* A year as toString and toUTCString write it: an optional minus sign and at least four digits. */
 static bool ta_date_read_year(ta_date_cursor *cursor, double *year)
 {
@@ -433,21 +460,18 @@ static bool ta_date_parse(ta_tinyscript_executor *state, double *time)
         if (unit > 0x7e) return true;
         characters[index] = (char)unit;
     }
-    ta_date_cursor cursor = {characters, length, 0};
-    ta_date_reading reading = {.offset = 0};
-    if (!ta_date_read_iso(&cursor, &reading)) {
-        cursor.at = 0;
+    /* Each form in turn, from the string's start: the ISO form first. */
+    static bool (*const readers[])(ta_date_cursor *, ta_date_reading *) = {
+        ta_date_read_iso, ta_date_read_spaced, ta_date_read_text, ta_date_read_day, ta_date_read_number};
+    ta_date_cursor cursor;
+    ta_date_reading reading;
+    bool read = false;
+    for (size_t index = 0; !read && index < sizeof readers / sizeof readers[0]; ++index) {
+        cursor = (ta_date_cursor){characters, length, 0};
         reading = (ta_date_reading){.offset = 0};
-        if (!ta_date_read_text(&cursor, &reading)) {
-            cursor.at = 0;
-            reading = (ta_date_reading){.offset = 0};
-            if (!ta_date_read_day(&cursor, &reading)) {
-                cursor.at = 0;
-                reading = (ta_date_reading){.offset = 0};
-                if (!ta_date_read_number(&cursor, &reading)) return true;
-            }
-        }
+        read = readers[index](&cursor, &reading);
     }
+    if (!read) return true;
     double local = ta_make_date(&reading.parts);
     ta_tinyscript_time_zone zone = ta_realm_time_zone(state);
     *time = ta_time_clip(reading.local ? ta_utc_time(&zone, local) : local - reading.offset * (double)TA_MS_PER_MINUTE);
@@ -491,12 +515,14 @@ static bool ta_new_date(ta_tinyscript_executor *state, double time, ta_binary64 
 
 bool ta_date_from_clock(ta_tinyscript_executor *state, enum ta_date_form form)
 {
+    if (form == TA_DATE_TEMPORAL) return ta_temporal_from_clock(state);
     double now = ta_pop(state);
     if (form == TA_DATE_TEXT) {
         if (!ta_date_string(state, now, TA_DATE_PART_DATE | TA_DATE_PART_TIME)) return false;
         return true;
     }
-    return ta_new_date(state, now, ta_pack_value(TA_VOID, 0));
+    ta_binary64 prototype = form == TA_DATE_SUBCLASS ? ta_pop_slot(state) : ta_pack_value(TA_VOID, 0);
+    return ta_new_date(state, now, prototype);
 }
 
 /* The parts of Date.UTC's and the constructor's arguments, a two-digit year made 1900 plus it. */
@@ -519,8 +545,12 @@ bool ta_date_construct(ta_tinyscript_executor *state, ta_binary64 new_target, ta
 {
     bool own = new_target.bits == ta_pack_value(TA_NATIVE, TA_NATIVE_GLOBAL_DATE).bits;
     if (!args.count) {
-        if (!own) return ta_unsupported(state, "a Date subclass constructed with no arguments");
-        return ta_clock_effect(state, TA_DATE_OBJECT);
+        if (own) return ta_clock_effect(state, TA_DATE_OBJECT);
+        /* The new target's prototype, read before the clock (no guest code can see the order: an
+         * accessor or a trap is refused), waits on the stack, where the collector sees it. */
+        ta_binary64 prototype;
+        if (!ta_constructor_prototype(state, new_target, &prototype) || !ta_push_slot(state, prototype)) return false;
+        return ta_clock_effect(state, TA_DATE_SUBCLASS);
     }
     double time;
     if (args.count == 1) {
@@ -612,6 +642,9 @@ static bool ta_date_set(ta_tinyscript_executor *state, const ta_date_call *call,
     ta_binary64 undefined = ta_pack_value(TA_VOID, 0);
     ta_tinyscript_time_zone zone = ta_realm_time_zone(state);
     double first;
+    /* The time value is read before the arguments are converted (21.4.4.20 step 3): a retry after
+     * a conversion that set it uses the one read first. */
+    if (!ta_replay_snapshot(state, &time)) return false;
     if (!ta_date_number(state, call->args.count ? call->args.values[0] : undefined, &first)) return false;
     if (call->id == TA_NATIVE_PROTO_DATE_SETTIME) return ta_date_store(state, call->receiver, ta_time_clip(first));
     if (call->id == TA_NATIVE_PROTO_DATE_SETYEAR) {
@@ -639,27 +672,36 @@ static bool ta_date_set(ta_tinyscript_executor *state, const ta_date_call *call,
 }
 
 /* Date.prototype.toJSON (21.4.4.37): toISOString unless the number conversion is not finite. */
-static bool ta_date_to_json(ta_tinyscript_executor *state, ta_binary64 receiver)
+bool ta_date_to_json_call(ta_tinyscript_executor *state, ta_binary64 receiver, ta_binary64 *invoke_target)
 {
     uint8_t kind = ta_tag_kind(receiver.bits);
     if (kind == TA_NULL || kind == TA_VOID) return ta_language_error(state, TA_ERROR_TYPEERROR, "Date.prototype.toJSON requires an object");
     if (!ta_box_object(state, receiver, TA_BOX_TO_OBJECT)) return false;
     ta_binary64 object = ta_pop_slot(state), primitive = object;
-    if (!ta_push_slot(state, object) || !ta_binary_primitive(state, &primitive, TA_HINT_NUMBER)) return false;
-    if (ta_tag_kind(primitive.bits) == TA_NUMBER && !ta_finite(primitive.number)) {
-        ta_drop(state, 1);
+    if (!ta_binary_primitive(state, &primitive, TA_HINT_NUMBER)) return false;
+    if (ta_tag_kind(primitive.bits) == TA_NUMBER && !ta_finite(primitive.number))
         return ta_push_slot(state, ta_pack_value(TA_NULL, 0));
-    }
-    if (!ta_ascii_value(state, ta_text("toISOString")) || !ta_property_access(state, TA_INTRINSIC_PROPERTY_READ)) return false;
-    ta_binary64 method = ta_pop_slot(state);
-    if (!ta_callable(method)) return ta_language_error(state, TA_ERROR_TYPEERROR, "toISOString is not callable");
-    if (method.bits != ta_pack_value(TA_NATIVE, TA_NATIVE_PROTO_DATE_TOISOSTRING).bits)
-        return ta_unsupported(state, "Date.prototype.toJSON calling a toISOString of the program's");
+    /* Fast path for an unmodified Date whose toISOString is the intrinsic; anything else (guest
+     * method, getter, Proxy, non-Date) delegates to Invoke(O, "toISOString") in builtins/invoke.ts. */
     const ta_boxed_record *date = ta_date_record(state, object);
-    if (!date) return ta_language_error(state, TA_ERROR_TYPEERROR, "this is not a Date object.");
-    double time = date->primitive.number;
-    if (time != time) return ta_language_error(state, TA_ERROR_RANGEERROR, "Invalid time value");
-    return ta_date_string(state, time, TA_DATE_PART_ISO);
+    if (date != NULL) {
+        ta_key key = ta_native_key(TA_NATIVE_PROTO_DATE_TOISOSTRING);
+        uint64_t method = ta_tag_prefix(TA_VOID);
+        if (ta_chain_lookup(state, (ta_key_query){object, &key}, &method) &&
+            method == ta_pack_value(TA_NATIVE, TA_NATIVE_PROTO_DATE_TOISOSTRING).bits) {
+            double time = date->primitive.number;
+            if (time != time) return ta_language_error(state, TA_ERROR_RANGEERROR, "Invalid time value");
+            return ta_date_string(state, time, TA_DATE_PART_ISO);
+        }
+    }
+    if (invoke_target == NULL) return ta_unsupported(state, "Date.prototype.toJSON calling a toISOString of the program's");
+    *invoke_target = object;
+    return ta_push_slot(state, ta_pack_value(TA_VOID, 0));
+}
+
+static bool ta_date_to_json(ta_tinyscript_executor *state, ta_binary64 receiver)
+{
+    return ta_date_to_json_call(state, receiver, NULL);
 }
 
 /* Date.prototype[@@toPrimitive] (21.4.4.45). */

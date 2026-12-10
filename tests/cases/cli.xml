@@ -1,0 +1,325 @@
+<cases xmlns="https://www.tinyactors.dev/ns/tinyscript/cases" area="cli">
+  <case id="cli-help">
+    <description>The help lists the commands a person types, and not the ones they replace, which stay callable.</description>
+    <command args="--help">
+      <matches pattern="^Usage: tinyscript \[flags\] FILE \[ARGS\.\.\.\]$"/>
+      <matches pattern="^  build +Compile a program to an image$"/>
+      <matches pattern="^  check +Check that programs compile$"/>
+      <matches pattern="^  inspect +Disassemble an image"/>
+      <matches pattern="^  completions +Print a shell's tab completion"/>
+      <matches pattern="^ +(run|compile|disassemble) " absent="true"/>
+      <matches pattern="^  -e, --eval CODE "/>
+      <matches pattern="--entrypoint" absent="true"/>
+    </command>
+    <command args="help"><matches pattern="^  build +Compile a program to an image$"/></command>
+    <command args="-h"><matches pattern="^Usage: tinyscript \[flags\] FILE"/></command>
+  </case>
+  <case id="cli-command-help">
+    <description>A command's help is the same from help COMMAND and from COMMAND --help, and names its flags and examples.</description>
+    <file name="expected.txt">
+Usage: tinyscript check [flags] FILE...
+
+Check that programs compile. Compiles each FILE and its imports, reports each
+early error or construct outside the supported profile, and writes nothing. It
+prints nothing when every FILE compiles.
+
+Flags:
+      --script        compile the entry as a Script, not a module
+      --target NAME   the backend: bytecode (the default, for tinyscript's own
+                      runtime) or wasm (WebAssembly for any WebAssembly host,
+                      with tinyscript-runtime.wasm)
+      --max-memory N  cap a compile's buffers and the program's heap at N bytes,
+                      or with a unit: 512k, 64M, 64MiB, 1gb; default: the
+                      machine's memory
+  -h, --help          show this help
+
+Examples:
+  tinyscript check app.ts         check app.ts and what it imports
+  tinyscript check --script *.js  check Scripts
+    </file>
+    <command args="help check"><stdout file="expected.txt"/></command>
+    <command args="check --help"><stdout file="expected.txt"/></command>
+    <command args="build -h"><matches pattern="^  -o, --out PATH "/><matches pattern="^      --no-link "/></command>
+  </case>
+  <case id="cli-help-legacy">
+    <description>A hidden command's help says what replaced it.</description>
+    <command args="help compile"><contains>Replaced by tinyscript build; kept for the callers that use it.</contains></command>
+    <command args="disassemble --help"><contains>Replaced by tinyscript inspect</contains></command>
+    <command args="help run"><contains>Replaced by tinyscript FILE</contains></command>
+  </case>
+  <case id="cli-run-file">
+    <description>tinyscript FILE runs it, the arguments after FILE going to main; a -- right after FILE is skipped, as run skipped it.</description>
+    <command args="examples/cli hello world"><stdout>hello world</stdout></command>
+    <command args="examples/cli -- hello world"><stdout>hello world</stdout></command>
+    <command args="run examples/cli -- hello world"><stdout>hello world</stdout></command>
+  </case>
+  <case id="cli-run-flags-after-file">
+    <description>Flags before FILE are the tool's; after it, they are the program's arguments, as Bun and Node pass them.</description>
+    <command args="examples/cli --raw -e x"><stdout>--raw -e x</stdout></command>
+    <command args="examples/cli -- -- x"><stdout>-- x</stdout></command>
+  </case>
+  <case id="cli-run-flag-forms">
+    <description>A value follows its flag, after = or as the next argument; a short flag takes it attached too.</description>
+    <command args="--target=bytecode tests/conversions.js"><stdout>0</stdout></command>
+    <command args="--target bytecode tests/conversions.js"><stdout>0</stdout></command>
+    <command args="--max-memory=64M tests/conversions.js"><stdout>0</stdout></command>
+    <command><arg>-econsole.log("attached")</arg><stdout>attached</stdout></command>
+  </case>
+  <case id="cli-max-memory-units">
+    <description>--max-memory takes bytes, or a number with a unit in any case: B, K, KB or KiB, M, MB or MiB, G, GB or GiB, each a power of 1024; a cap too small to start the program says so.</description>
+    <command args="--max-memory 64m tests/conversions.js"><stdout>0</stdout></command>
+    <command args="--max-memory 64mb tests/conversions.js"><stdout>0</stdout></command>
+    <command args="--max-memory 64MiB tests/conversions.js"><stdout>0</stdout></command>
+    <command args="--max-memory 65536KB tests/conversions.js"><stdout>0</stdout></command>
+    <command args="--max-memory 1gb tests/conversions.js"><stdout>0</stdout></command>
+    <command args="--max-memory 67108864 tests/conversions.js"><stdout>0</stdout></command>
+    <command args="--max-memory 1024b tests/conversions.js"><exit>failure</exit><contains stream="stderr">could not start the program within the memory cap of 1024 bytes (--max-memory raises it)</contains></command>
+    <command args="--max-memory 64mbs tests/conversions.js"><exit>failure</exit><contains stream="stderr">--max-memory takes bytes, or a number with a unit (512k, 64M, 64MiB, 1gb), not 64mbs</contains></command>
+    <command args="--max-memory 0 tests/conversions.js"><exit>failure</exit><contains stream="stderr">--max-memory takes bytes</contains></command>
+    <command><arg>--max-memory</arg><arg>+64M</arg><arg>tests/conversions.js</arg><exit>failure</exit><contains stream="stderr">--max-memory takes bytes</contains></command>
+  </case>
+  <case id="cli-run-command-name">
+    <description>A file named as a command runs as ./NAME; the bare name is the command.</description>
+    <file name="check/index.js">console.log("the directory");</file>
+    <command args="./check"><stdout>the directory</stdout></command>
+    <command args="check"><exit>failure</exit><stderr>
+tinyscript: check needs a FILE
+tinyscript: see tinyscript help check
+</stderr></command>
+  </case>
+  <case id="cli-eval">
+    <description>-e runs code as a TypeScript module, its imports read from the current directory, and gives it the arguments that follow.</description>
+    <file name="lib.js">export const price = 21;</file>
+    <command><arg>-e</arg><arg>console.log(6 * 7)</arg><stdout>42</stdout></command>
+    <command><arg>-e</arg><arg>const total: number = 40; console.log(total + 2)</arg><stdout>42</stdout></command>
+    <command><arg>--eval</arg><arg>import { price } from "./lib.js"; console.log(price * 2)</arg><stdout>42</stdout></command>
+    <command><arg>-e</arg><arg>export function main(args: string[]) { console.log(args.join("+")) }</arg><arg>order</arg><arg>314</arg><stdout>order+314</stdout></command>
+  </case>
+  <case id="cli-eval-errors">
+    <description>-e's diagnostics point into the code as [eval].ts, and -p's into the expression, its wrapper not counted.</description>
+    <command><arg>-e</arg><arg>let total = ;</arg><exit>failure</exit><matches stream="stderr" pattern="^tinyscript: \[eval\]\.ts:1:11: syntax error: "/></command>
+    <command><arg>-p</arg><arg>1 +</arg><exit>failure</exit><matches stream="stderr" pattern="^tinyscript: \[eval\]\.ts:1:3: syntax error: "/></command>
+    <command><arg>-p</arg><arg>(1, 2</arg><arg>x</arg><exit>failure</exit><matches stream="stderr" pattern="^tinyscript: \[eval\]\.ts:1:6: syntax error: "/></command>
+  </case>
+  <case id="cli-print">
+    <description>-p prints an expression's value as run prints main's result: JSON, or with --raw a string as its text; a trailing semicolon is allowed.</description>
+    <command><arg>-p</arg><arg>[1, 2, 3].map((n) =&gt; n * n)</arg><stdout>[1,4,9]</stdout></command>
+    <command><arg>-p</arg><arg>"order".toUpperCase();</arg><stdout>"ORDER"</stdout></command>
+    <command><arg>--raw</arg><arg>-p</arg><arg>"order".toUpperCase()</arg><stdout>ORDER</stdout></command>
+    <command><arg>--flat</arg><arg>--print</arg><arg>({ id: 7, lines: [2] })</arg><stdout>
+id = 7
+lines.0 = 2
+</stdout></command>
+    <command><arg>-e</arg><arg>1</arg><arg>-p</arg><arg>2</arg><exit>failure</exit><contains stream="stderr">-e and -p are two programs; give one</contains></command>
+  </case>
+  <case id="cli-build">
+    <description>build writes NAME.tsb in the current directory, NAME being the file's name without its extension, or a directory's own name; tinyscript FILE runs it.</description>
+    <command args="build tests/conversions.js"><stdout/></command>
+    <command args="conversions.tsb"><stdout>0</stdout></command>
+    <command args="build examples/cli"/>
+    <command args="cli.tsb hello image"><stdout>hello image</stdout></command>
+  </case>
+  <case id="cli-build-out">
+    <description>-o names the image, or a directory for it; flags may follow FILE; -g names the image's functions.</description>
+    <command args="build -g -o out/ examples/cli"/>
+    <command args="inspect out/cli.tsb"><contains>func 0 log_arguments</contains><contains>func 1 main</contains></command>
+    <command args="build tests/conversions.js -o checkout.wasm"/>
+    <command args="checkout.wasm"><stdout>0</stdout></command>
+  </case>
+  <case id="cli-build-extensions">
+    <description>Bytecode, which only tinyscript runs, is NAME.tsb; WebAssembly, --target wasm, is NAME.wasm.</description>
+    <file name="checkout.js">export function main() { return 6 * 7; }</file>
+    <command args="build -o out/ checkout.js"/>
+    <command args="build --target wasm --no-link -o host/ checkout.js"/>
+    <command args="out/checkout.tsb"><stdout>42</stdout></command>
+    <command args="inspect host/checkout.wasm"><contains line="true">func 0 main</contains></command>
+    <command args="host/checkout.wasm"><stdout>42</stdout></command>
+  </case>
+  <case id="cli-build-stdout">
+    <description>-o - writes the image to standard output, not to a file named -.</description>
+    <file name="checkout.js">export function main() { return 6 * 7; }</file>
+    <command args="build -o - checkout.js"><contains>tinyscript.bc</contains></command>
+    <command args="./-"><exit>failure</exit><stderr>tinyscript: cannot read ./-: No such file or directory</stderr></command>
+    <command args="build -o - checkout.js checkout.js"><exit>failure</exit><contains stream="stderr">build writes an image per FILE; for 2 files --out names a directory (end it in /)</contains></command>
+  </case>
+  <case id="cli-build-many">
+    <description>build takes several files, as check does, each built on its own into the current directory or the --out directory; a failing file is reported and the others are still built.</description>
+    <file name="checkout.js">export function main() { return "checkout"; }</file>
+    <file name="refunds.ts">export function main(): string { return "refunds"; }</file>
+    <file name="broken.js">let total = ;</file>
+    <command args="build checkout.js refunds.ts"/>
+    <command args="checkout.tsb"><stdout>"checkout"</stdout></command>
+    <command args="refunds.tsb"><stdout>"refunds"</stdout></command>
+    <command args="build -o dist checkout.js refunds.ts"><exit>failure</exit><contains stream="stderr">for 2 files --out names a directory (end it in /)</contains></command>
+    <command args="build -o dist/ checkout.js broken.js refunds.ts"><exit>failure</exit><matches stream="stderr" pattern="^tinyscript: broken\.js:1:11: syntax error: "/></command>
+    <command args="dist/checkout.tsb"><stdout>"checkout"</stdout></command>
+    <command args="dist/refunds.tsb"><stdout>"refunds"</stdout></command>
+  </case>
+  <case id="cli-build-matches-compile">
+    <description>build compiles as compile did: the same code, for the default target and for a --target wasm module written alone.</description>
+    <file name="host.js">export function main() { return [1, 2].map((n) =&gt; n * 3).join(","); }</file>
+    <command args="build -o built.wasm host.js"/>
+    <command args="compile --out compiled.wasm host.js"/>
+    <same first="built.wasm" second="compiled.wasm" what="code"/>
+    <command args="build --target wasm --no-link -o module.wasm host.js"/>
+    <command args="compile --target wasm --out legacy.wasm host.js"/>
+    <same first="module.wasm" second="legacy.wasm" what="code"/>
+    <command args="module.wasm"><stdout>"3,6"</stdout></command>
+  </case>
+  <case id="cli-build-wasm-host-links">
+    <description>build --target wasm links with the runtime --runtime names: full (tinyscript-runtime.wasm, the default) or core (tinyscript-runtime-core.wasm), built into the tool, or a file; a tool built without them, or a file it cannot read, says how to choose.</description>
+    <file name="host.js">export function main() { return 6 * 7; }</file>
+    <command args="build --target wasm host.js">
+      <exit>any</exit>
+      <one-of>
+        <expect><exit>success</exit></expect>
+        <expect><exit>failure</exit><contains stream="stderr">this tinyscript was built without tinyscript-runtime.wasm to link with (mise run wasm-host:build builds one with it): --runtime names a file, --no-link writes the module alone</contains></expect>
+      </one-of>
+    </command>
+    <command args="build --target wasm --runtime core host.js">
+      <exit>any</exit>
+      <one-of>
+        <expect><exit>success</exit></expect>
+        <expect><exit>failure</exit><contains stream="stderr">this tinyscript was built without tinyscript-runtime-core.wasm to link with</contains></expect>
+      </one-of>
+    </command>
+    <command args="build --runtime core host.js"><exit>failure</exit><contains stream="stderr">--runtime needs --target wasm</contains></command>
+    <command args="build --target wasm --runtime missing-runtime.wasm host.js"><exit>failure</exit><contains stream="stderr">cannot read the runtime missing-runtime.wasm: No such file or directory</contains></command>
+    <command args="build --target wasm --runtime host.js host.js"><exit>failure</exit><contains stream="stderr">cannot link the module with the runtime</contains></command>
+    <command args="build --target wasm --runtime core --no-link host.js"><exit>failure</exit><contains stream="stderr">--runtime and --no-link both say what to link; give one</contains></command>
+    <command args="build --link tinyscript-runtime.wasm host.js"><exit>failure</exit><contains stream="stderr">--link needs --target wasm</contains></command>
+    <command args="build --target wasm --link missing-runtime.wasm host.js"><exit>failure</exit><contains stream="stderr">cannot read the runtime missing-runtime.wasm</contains></command>
+  </case>
+  <case id="cli-build-refusals">
+    <description>build takes sources: an image, bytecode or WebAssembly, is refused.</description>
+    <command args="build tests/images/native-ids.wasm"><exit>failure</exit><contains stream="stderr">an image is built already; build takes a source</contains></command>
+    <command args="build -o native-ids.tsb tests/conversions.js"/>
+    <command args="build native-ids.tsb"><exit>failure</exit><contains stream="stderr">an image is built already; build takes a source</contains></command>
+  </case>
+  <case id="cli-check">
+    <description>check compiles each file and writes nothing: silent when all compile, every failing file reported when not.</description>
+    <file name="good.ts">export function main(): number { return 1; }</file>
+    <file name="bad.js">let total = ;</file>
+    <file name="worse.js">export function main() { return ) }</file>
+    <command args="check good.ts tests/conversions.js"><output/></command>
+    <command args="check good.ts bad.js worse.js">
+      <exit>failure</exit>
+      <matches stream="stderr" pattern="^tinyscript: bad\.js:1:11: syntax error: "/>
+      <matches stream="stderr" pattern="^tinyscript: worse\.js:1:"/>
+      <stdout/>
+    </command>
+    <file name="script.js">var total = 1; with ({}) {}</file>
+    <command args="check --script script.js"><exit>failure</exit><matches stream="stderr" pattern="^tinyscript: script\.js:1:"/></command>
+    <command args="check --script tests/await-script.js"><output/></command>
+  </case>
+  <case id="cli-inspect">
+    <description>inspect disassembles an image, and a source compiled with its functions named; disassemble stays, and reads a source too.</description>
+    <command args="inspect examples/cli/index.ts"><contains>func 0 log_arguments</contains><contains>func 1 main</contains></command>
+    <command args="disassemble examples/cli/index.ts"><contains>func 1 main</contains></command>
+    <command args="inspect tests/images/native-ids.wasm"><matches pattern="^func "/></command>
+    <command args="inspect --target wasm bench/scalar.js"><contains line="true">func 0 main</contains></command>
+  </case>
+  <case id="cli-stdin">
+    <description>A program on standard input runs with no FILE, or with FILE -, as [stdin].ts, its imports read from the current directory.</description>
+    <file name="lib.js">export const price = 21;</file>
+    <command><stdin>import { price } from "./lib.js"; const total: number = price * 2; console.log(total);</stdin><stdout>42</stdout></command>
+    <command args="- order 314"><stdin>
+export function main(args: string[]) { console.log(args.join("+")); }
+</stdin><stdout>order+314</stdout></command>
+    <command args="--raw -"><stdin>export function main() { return "piped"; }</stdin><stdout>piped</stdout></command>
+    <command><stdin>let total = ;</stdin><exit>failure</exit><matches stream="stderr" pattern="^tinyscript: \[stdin\]\.ts:1:11: syntax error: "/></command>
+  </case>
+  <case id="cli-version">
+    <description>--version and -V print the tool's version, whatever else the command line holds.</description>
+    <command args="--version"><matches pattern="^tinyscript [0-9]+\.[0-9]+[0-9A-Za-z.+\-]*$"/></command>
+    <command args="-V"><matches pattern="^tinyscript [0-9]"/></command>
+    <command args="-V missing.js"><matches pattern="^tinyscript [0-9]"/></command>
+  </case>
+  <case id="cli-completions">
+    <description>completions prints each shell's tab completion: the listed commands and their flags, a choice's values, never a hidden command; another shell is refused.</description>
+    <command args="completions bash">
+      <contains line="true">complete -o filenames -F _tinyscript tinyscript</contains>
+      <contains>compgen -W 'build check inspect help completions'</contains>
+      <contains>build) flags='-o --out -g --debug --target --runtime --no-link</contains>
+      <contains>--target) COMPREPLY=($(compgen -W 'bytecode wasm'</contains>
+      <matches pattern="disassemble|--entrypoint" absent="true"/>
+    </command>
+    <command args="completions zsh">
+      <matches pattern="^#compdef tinyscript$"/>
+      <contains>'check:Check that programs compile'</contains>
+      <contains>'(-o --out)'{-o,--out}'[write the image to PATH</contains>
+      <contains>completions) _arguments -s '(-h --help)'{-h,--help}'[show this help]' '1:value:(bash zsh fish)'</contains>
+    </command>
+    <command args="completions fish">
+      <contains line="true">complete -c tinyscript -n '__fish_use_subcommand' -a inspect -d 'Disassemble an image, or the image a source compiles to'</contains>
+      <contains>-n '__fish_seen_subcommand_from build' -s o -l out -r -F</contains>
+      <contains>-l target -x -a 'bytecode wasm'</contains>
+      <contains>-n '__fish_seen_subcommand_from help' -x -a 'build check inspect help completions'</contains>
+    </command>
+    <command args="completions tcsh"><exit>failure</exit><stderr>tinyscript: completions takes bash, zsh or fish, not tcsh</stderr></command>
+    <command args="completions"><exit>failure</exit><contains stream="stderr">tinyscript: completions needs a SHELL</contains></command>
+  </case>
+  <case id="cli-standalone-module">
+    <description>A standalone module (build --target wasm, linked with the runtime) runs and disassembles as the program it carries; a tool built without its runtimes says so.</description>
+    <file name="host.js">export function main() { return 6 * 7; }</file>
+    <command args="build --target wasm host.js"><exit>any</exit></command>
+    <command args="host.wasm">
+      <exit>any</exit>
+      <one-of>
+        <expect><exit>success</exit><stdout>42</stdout></expect>
+        <expect><exit>failure</exit><stderr>tinyscript: cannot read host.wasm: No such file or directory</stderr></expect>
+      </one-of>
+    </command>
+    <command args="inspect host.wasm">
+      <exit>any</exit>
+      <one-of>
+        <expect><exit>success</exit><contains line="true">func 0 main</contains></expect>
+        <expect><exit>failure</exit><contains stream="stderr">cannot read host.wasm</contains></expect>
+      </one-of>
+    </command>
+  </case>
+  <case id="cli-foreign-module">
+    <description>A WebAssembly module tinyscript did not compile, which the engine cannot run, is named as such, with where to run it.</description>
+    <file name="wasi.wasm" encoding="hex">0061736d010000000105016000017f020a0104776173690178000003020100070801046d61696e00010a06010400412a0b</file>
+    <command args="wasi.wasm"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: this WebAssembly module is not a tinyscript image: run it with Node.js, Wasmtime or another WebAssembly host</contains></command>
+    <command args="tests/images/native-ids.wasm"><exit>failure</exit><contains stream="stderr" absent="true">not a tinyscript image</contains></command>
+  </case>
+  <case id="cli-mistakes">
+    <description>A mistyped command or flag is named, with the nearest one; a flag of another command says which takes it.</description>
+    <command args="biuld tests/var.js"><exit>failure</exit><stderr>tinyscript: no command or file biuld (did you mean build?)</stderr></command>
+    <command args="build --outt x.wasm tests/var.js"><exit>failure</exit><stderr>
+tinyscript: unknown flag --outt (did you mean --out?)
+tinyscript: see tinyscript help build
+</stderr></command>
+    <command args="--out x.wasm tests/var.js"><exit>failure</exit><contains stream="stderr">running a file does not take --out (build does)</contains></command>
+    <command args="build --target wasm-hst tests/var.js"><exit>failure</exit><contains stream="stderr">--target takes bytecode or wasm, not wasm-hst</contains></command>
+    <command args="build --target default tests/var.js"><exit>failure</exit><contains stream="stderr">--target takes bytecode or wasm, not default</contains></command>
+    <command args="--raw=yes tests/var.js"><exit>failure</exit><contains stream="stderr">--raw takes no value</contains></command>
+    <command args="build -o"><exit>failure</exit><contains stream="stderr">--out needs a value</contains></command>
+    <command args="--global x tests/var.js"><exit>failure</exit><contains stream="stderr">--global takes NAME=FILE#EXPORT</contains></command>
+    <command args="--script --global x tests/var.js"><exit>failure</exit><contains stream="stderr">--global takes NAME=FILE#EXPORT</contains></command>
+    <command args="missing.js"><exit>failure</exit><stderr>tinyscript: cannot read missing.js: No such file or directory</stderr></command>
+    <command args="help biuld"><exit>failure</exit><stderr>tinyscript: no command biuld (did you mean build?)</stderr></command>
+  </case>
+  <case id="cli-long-data-paths">
+    <description>A data directory longer than any fixed buffer (a 5,000-byte --time-zone-data, --locale-data or --host-replies) is joined to the name a request asks for in memory as long as it needs, and answers as a directory without the file does: a named zone is a RangeError, a locale falls back to en, a host request gets null. The joined path once overran a 4,096-byte array on the stack, or was cut short.</description>
+    <file name="zone.ts">
+export function main() {
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: "America/New_York" });
+    return "found";
+  } catch (error) {
+    return (error as Error).name;
+  }
+}
+    </file>
+    <file name="locale.ts">export function main() { return new Intl.NumberFormat("de-DE").format(1234.5); }</file>
+    <file name="lookup.js">
+import { request } from "tinyscript:host";
+export function main() { return request("orders.lookup", ["ORD-314"]); }
+    </file>
+    <command><arg>--raw</arg><arg>--time-zone-data</arg><arg>data/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones</arg><arg>zone.ts</arg><stdout>RangeError</stdout></command>
+    <command><arg>--raw</arg><arg>--locale-data</arg><arg>data/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones</arg><arg>locale.ts</arg><stdout>1,234.5</stdout></command>
+    <command><arg>--host-replies</arg><arg>data/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones/payments-ledger-zones</arg><arg>lookup.js</arg><stdout>null</stdout></command>
+  </case>
+</cases>

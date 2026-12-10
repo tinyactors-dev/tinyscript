@@ -9,11 +9,18 @@ void ta_ir_begin(ta_ir *ir, ta_arena *arena)
     *ir = (ta_ir){.arena = arena, .saved = arena->capacity, .top = arena->capacity, .result = TA_VOID};
 }
 
+void ta_ir_fix_global(ta_ir *ir, uint32_t global)
+{
+    for (uint32_t at = 0; at < ir->fixed_count; ++at)
+        if (ir->fixed[at] == global) return;
+    if (ir->fixed_count < TA_IR_FIXED_GLOBALS) ir->fixed[ir->fixed_count++] = global;
+}
+
 void ta_ir_end(ta_ir *ir)
 {
     /* Every block the array took lies between the top it left and the top before it began. */
     if (ir->arena != NULL && ir->arena->capacity == ir->top) ir->arena->capacity = ir->saved;
-    *ir = (ta_ir){.exhausted = ir->exhausted}; /* Kept for the refusal's report (ta_tree_unlowered_at). */
+    *ir = (ta_ir){.exhausted = ir->exhausted}; /* Kept for the refusal's report (ta_tree_bug_at). */
 }
 
 static bool ta_ir_grow(ta_ir *ir)
@@ -75,6 +82,15 @@ uint32_t ta_ir_box(ta_ir *ir, uint32_t value, uint32_t site)
     if (value == 0 || ir->failed) return 0;
     uint8_t type = ir->nodes[value].type;
     if (type == TA_DYNAMIC || type == TA_IR_NEVER) return value;
+    /* An array unwrapped from its tagged word (a module const's, a class's field list): the word. */
+    ta_ir_node *node = &ir->nodes[value];
+    if (type == TA_ARRAY && node->kind == TA_IR_UNARY && node->opcode == TA_OP_I32_WRAP_I64 && node->parent == 0 &&
+        ir->nodes[node->first].type == TA_DYNAMIC) {
+        uint32_t word = node->first;
+        node->first = node->last = 0;
+        ir->nodes[word].parent = ir->nodes[word].next = 0;
+        return word;
+    }
     if (type == TA_NUMBER) return ta_ir_box_number(ir, (ta_ir_box_number_parameters){.value = value, .site = site});
     if (type == TA_VOID) return ta_ir_box_void(ir, (ta_ir_box_void_parameters){.value = value, .site = site});
     return ta_ir_box_handle(ir, (ta_ir_box_handle_parameters){.value = value, .kind = type, .site = site});
@@ -228,7 +244,8 @@ static uint64_t ta_ir_operand_value(const ta_ir_node *node, uint8_t operand)
     }
 }
 
-/* One step of a node's bytes; false when the node is wrong (a label it is not inside). */
+/* One step of a node's bytes; false when the node is wrong (a label it is not inside), or when the
+ * workspace has no room for a call or throw site (exhausted: a LIMIT, not a full image). */
 static bool ta_ir_write_step(ta_ir *ir, ta_body *body, uint32_t at)
 {
     const ta_ir_node *node = &ir->nodes[at];
@@ -245,9 +262,11 @@ static bool ta_ir_write_step(ta_ir *ir, ta_body *body, uint32_t at)
         case TA_IR_STEP_DOUBLE: ta_write_double(writer, ((ta_binary64){.bits = value}).number); return true;
         case TA_IR_STEP_BYTE: ta_write_byte(writer, step->argument); return true;
         case TA_IR_STEP_CALL_INTRINSIC: ta_intrinsic_call(body, node->index); return true;
-        case TA_IR_STEP_CALL_DEFINITION: ta_definition_call(body, node->index); return true;
+        case TA_IR_STEP_CALL_DEFINITION:
+            if (!ta_definition_call(body, node->index)) return ir->exhausted = true, false;
+            return true;
         case TA_IR_STEP_MARK:
-            if (node->site != 0) ta_mark_token(body, node->site - 1u);
+            if (node->site != 0 && !ta_mark_token(body, node->site - 1u)) return ir->exhausted = true, false;
             return true;
         case TA_IR_STEP_DEPTH: {
             uint32_t depth = ta_ir_depth(ir, at, (uint32_t)value);
@@ -263,6 +282,55 @@ static void ta_ir_enter(ta_ir *ir, uint32_t node)
 {
     ir->nodes[node].step = 0;
     ir->nodes[node].cursor = ir->nodes[node].first;
+}
+
+bool ta_ir_record_calls(ta_ir *ir, ta_body *body, uint32_t root)
+{
+    if (ir->failed || root == 0 || root >= ir->count) return false;
+    body->calls_only = true;
+    for (uint32_t at = root; at != 0 && !body->writer.failed;) {
+        const ta_ir_node *node = &ir->nodes[at];
+        const ta_ir_kind *kind = &ta_ir_kinds[node->kind];
+        for (uint32_t step = 0; step < kind->step_count; ++step) {
+            uint8_t action = ta_ir_steps[kind->first_step + step].action;
+            if (action == TA_IR_STEP_CALL_INTRINSIC) ta_intrinsic_call(body, node->index);
+            else if (action == TA_IR_STEP_CALL_DEFINITION && !ta_definition_call(body, node->index)) {
+                body->calls_only = false;
+                return ir->failed = ir->exhausted = true, false;
+            }
+        }
+        if (node->first != 0) {
+            at = node->first;
+            continue;
+        }
+        while (at != root && ir->nodes[at].next == 0) at = ir->nodes[at].parent;
+        at = at == root ? 0 : ir->nodes[at].next;
+    }
+    body->calls_only = false;
+    return !body->writer.failed;
+}
+
+bool ta_ir_emit_code(ta_ir *ir, ta_body *body, uint32_t root)
+{
+    uint32_t target = body->program->target;
+    bool registers = body->bc_series == NULL &&
+        (target == TA_TINYSCRIPT_TARGET_DEFAULT || target == TA_TINYSCRIPT_TARGET_BYTECODE);
+    body->function->bc_only = registers && ta_ir_emit_bc(ir, body, root);
+    if (body->function->bc_only) {
+        if (!ta_ir_record_calls(ir, body, root)) return false;
+        ta_write_byte(&body->writer, TA_OP_UNREACHABLE);
+        return !body->writer.failed;
+    }
+    if (registers) {
+        if (body->place && body->place->compilation->status == TA_TINYSCRIPT_OK)
+            ta_fail(body->place->compilation, TA_TINYSCRIPT_LIMIT,
+                (ta_tinyscript_diagnostic){"function exceeds the register bytecode frame limit",
+                    body->place->source_index, body->place->offset, {0}});
+        return false;
+    }
+    if (!ta_ir_emit(ir, body, root)) return false;
+    if (!registers) (void)ta_ir_emit_bc(ir, body, root);
+    return !body->writer.failed;
 }
 
 bool ta_ir_emit(ta_ir *ir, ta_body *body, uint32_t root)

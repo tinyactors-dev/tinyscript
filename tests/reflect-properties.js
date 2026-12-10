@@ -29,5 +29,49 @@ export function main() {
     if (get.name !== "get" || get.length !== 2 || ownKeys.name !== "ownKeys" || getParent.length !== 1) return 24;
     try { ownKeys(1); return 25; } catch (e) { if (e.name !== "TypeError") return 26; }
     try { Reflect.ownKeys("x"); return 27; } catch (e) { if (e.name !== "TypeError") return 28; }
+    // A key object's toString runs as ToPropertyKey; its throw is the call's.
+    const skuKey = { toString() { return "sku"; } };
+    if (Reflect.get({ sku: 4 }, skuKey) !== 4) return 29;
+    try { Reflect.get({}, { toString() { throw new RangeError("no key"); } }); return 30; } catch (e) { if (e.name !== "RangeError") return 31; }
+    // Reflect.apply and apply take a list that is no array: its length getter, once, then its elements.
+    const reads = [];
+    const lines = (...items) => items.join();
+    const invoice = { get length() { reads.push("length"); return 2; }, 0: "tea", 1: "milk" };
+    const fees = new Number(0);
+    Object.defineProperty(fees, "length", { get() { reads.push("fees"); return 1; } });
+    if (Reflect.apply(lines, null, invoice) !== "tea,milk" || lines.apply(null, fees) !== "" || reads.join() !== "length,fees") return 32;
+    try { Reflect.apply(lines, null, { get length() { throw new RangeError("no lines"); } }); return 33; } catch (e) { if (e.name !== "RangeError") return 34; }
+    // An array's new length converts twice, ToUint32 then ToNumber; the second may lock the length,
+    // which the definition then meets; two answers that differ are a RangeError.
+    let basket = ["b1", "b2"], conversions = 0;
+    const shrinking = { valueOf() { if (++conversions === 2) Object.defineProperty(basket, "length", { writable: false }); return 1; } };
+    try { Object.defineProperty(basket, "length", { value: shrinking, writable: true }); return 35; } catch (e) { if (e.name !== "TypeError" || conversions !== 2 || basket.length !== 2) return 36; }
+    basket = ["b1", "b2"]; conversions = 0;
+    if (Reflect.defineProperty(basket, "length", { value: shrinking }) !== false || conversions !== 2) return 37;
+    let drifts = 0;
+    const drifting = { valueOf() { return ++drifts; } };
+    try { Reflect.defineProperty([], "length", { value: drifting }); return 38; } catch (e) { if (e.name !== "RangeError" || drifts !== 2) return 39; }
+    // An assignment and Reflect.set convert it the same way, on guest frames; a length the first
+    // conversion locks fails the set, a TypeError for the assignment.
+    basket = ["b1", "b2", "b3"]; conversions = 0;
+    try { basket.length = shrinking; return 40; } catch (e) { if (e.name !== "TypeError" || conversions !== 2 || basket.length !== 3) return 41; }
+    basket = ["b1", "b2", "b3"]; conversions = 0;
+    if (Reflect.set(basket, "length", shrinking) !== false || conversions !== 2 || basket.length !== 3) return 42;
+    const cartLines = ["tea", "milk", "bread"];
+    if ((cartLines.length = { valueOf() { return 1; } }).valueOf() !== 1 || cartLines.length !== 1) return 43;
+    // An array iterator over a list whose length is a getter reads its index first (a next() the
+    // getter calls sees it unchanged) and sets the next before the element.
+    let order, nesting = false, nested;
+    const items = { get length() { if (!nesting) { nesting = true; nested = order.next().value; } return 2; } };
+    order = Array.prototype.keys.call(items);
+    if (order.next().value !== 0 || nested !== 0 || order.next().value !== 1 || !order.next().done) return 44;
+    let seen = "";
+    for (const line of Array.prototype.values.call({ get length() { return 2; }, 0: "tea", 1: "milk" })) seen += line;
+    if (seen !== "teamilk") return 45;
+    // Array.prototype.fill on a typed array converts an object value at each Set, on guest frames.
+    let rounds = 0;
+    const prices = new Float64Array(4);
+    Array.prototype.fill.call(prices, { valueOf() { return ++rounds * 1.5; } }, 1);
+    if (rounds !== 3 || prices.join() !== "0,1.5,3,4.5") return 46;
     return 0;
 }

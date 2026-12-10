@@ -47,5 +47,46 @@ export function main() {
     const custom = [2].filter(v=>v>0);
     Object.defineProperty(Array, key, desc);
     if (!(custom instanceof Result) || custom[0] !== 2 || calls !== 1) return 16;
+    // flatMap's species; a constructor whose result is a primitive leaves its new object; a refusal
+    // mid-loop stops the loop there; map's ArrayCreate past 2^32 - 1 before any call.
+    const flat = Series.from([1, 2]).flatMap(v => [v, -v]);
+    if (!(flat instanceof Series) || flat.join() !== "1,-1,2,-2") return 17;
+    source.constructor = {[key]: function(n){ this.made = n; return 5; }};
+    const made = source.map(v => v + 1);
+    if (made.made !== 1 || made[0] !== 2) return 18;
+    source.constructor = {[key]: function(){ return Object.preventExtensions({}); }};
+    calls = 0;
+    try { [1, 2].concat().filter.call(Object.assign([1, 2], {constructor: source.constructor}), () => ++calls > 0); return 19; }
+    catch (e) { if (!(e instanceof TypeError) || calls !== 1) return 20; }
+    calls = 0;
+    try { Array.prototype.map.call({length: 2 ** 32}, () => ++calls); return 21; } catch (e) { if (!(e instanceof RangeError) || calls) return 22; }
+    // A receiver whose length C does not read: a proxy's traps in order (length, then has and get
+    // per index, every index's get for find), a String object, a length getter read before the
+    // callback's check, a proxy of an array keeping map's result an array.
+    const order = [];
+    const traced = new Proxy({length: 3, 0: "a", 2: "c"}, {
+        has(t, k) { order.push("h" + String(k)); return k in t; },
+        get(t, k) { order.push("g" + String(k)); return t[k]; },
+    });
+    if (JSON.stringify(Array.prototype.map.call(traced, v => v + "!")) !== '["a!",null,"c!"]') return 23;
+    if (order.join() !== "glength,h0,g0,h1,h2,g2") return 24;
+    order.length = 0;
+    if (Array.prototype.findLast.call(traced, v => v === "a") !== "a" || order.join() !== "glength,g2,g1,g0") return 25;
+    if (Array.prototype.filter.call(new String("xyz"), c => c !== "y").join("") !== "xz") return 26;
+    let read = false;
+    try { Array.prototype.forEach.call({get length() { read = true; return 1; }}, 7); return 27; }
+    catch (e) { if (!(e instanceof TypeError) || !read) return 28; }
+    const doubled = Array.prototype.map.call(new Proxy([1, 2], {}), v => v * 2);
+    if (!Array.isArray(doubled) || doubled.join() !== "2,4") return 29;
+    // An Array method on a typed array reads it as an array-like: an index past a shrunk buffer's
+    // end is absent (skipped), and map's result is an array.
+    const buffer = new ArrayBuffer(4, {maxByteLength: 8});
+    const bytes = new Uint8Array(buffer);
+    bytes.set([5, 6, 7, 8]);
+    const visited = [];
+    Array.prototype.forEach.call(bytes, (v, i) => { visited.push(v); if (i === 0) buffer.resize(2); });
+    if (visited.join() !== "5,6") return 30;
+    const mapped = Array.prototype.map.call(bytes, v => v + 1);
+    if (!Array.isArray(mapped) || mapped.join() !== "6,7") return 31;
     return 0;
 }

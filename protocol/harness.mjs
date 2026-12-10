@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Independent conformance harness for tinyscript host protocol v1.
+// Independent conformance harness for tinyscript host protocol.
 // Tests either side (--side=engine or --side=host) against the normative vectors
 // extracted from tinyscript/spec/host-protocol.xml.
 //
@@ -10,7 +10,8 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import readline from "node:readline";
-import { bytesToHex, decodeCBOR, decodeRequestFrame, decodeV2EngineFrame, encodeCBOR, hexToBytes } from "./cbor.mjs";
+import { bytesToHex, decodeCBOR, decodeEngineFrame, encodeCBOR, hexToBytes } from "./cbor.mjs";
+import { KIND } from "./generated.mjs";
 
 function parseArgs(argv) {
   let side = null;
@@ -78,12 +79,10 @@ function assertEqual(actual, expected, context) {
   }
 }
 
-function verifyHostReplyRule(replyHex, expectedRequestID, rule, version) {
-  const replyTag = version >= 2 ? 2 : 1;
-  const thrownTag = version >= 2 ? 3 : 2;
-  const allowBytes = version >= 2;
-  const bytes = hexToBytes(replyHex);
-  const frame = decodeCBOR(bytes, { allowBytes });
+function verifyHostReplyRule(replyHex, expectedRequestID, rule) {
+  const replyTag = KIND.REPLY;
+  const thrownTag = KIND.THROWN_REPLY;
+  const frame = decodeCBOR(hexToBytes(replyHex), { allowBytes: true });
   if (!Array.isArray(frame) || frame.length !== 3) {
     throw new Error(`reply must be a 3-element CBOR array, got ${JSON.stringify(frame)}`);
   }
@@ -120,8 +119,6 @@ function verifyHostReplyRule(replyHex, expectedRequestID, rule, version) {
 }
 
 async function runHostSuite(vectors, client) {
-  const version = vectors.version || 1;
-  const allowBytes = version >= 2;
   let passed = 0;
   for (const vector of vectors.host) {
     const res = await client.send({ op: "handle", requestHex: vector.requestHex });
@@ -136,29 +133,27 @@ async function runHostSuite(vectors, client) {
           throw new Error(`[${vector.id}] accepted host reply missing replyHex`);
         }
         // Every accepted host reply must be valid strict minimal CBOR.
-        decodeCBOR(hexToBytes(res.replyHex), { allowBytes });
+        decodeCBOR(hexToBytes(res.replyHex), { allowBytes: true });
         if (vector.expect.replyHex !== undefined) {
           assertEqual(res.replyHex, vector.expect.replyHex, `[${vector.id}] replyHex`);
         }
         if (vector.expect.resultRule !== undefined) {
-          verifyHostReplyRule(res.replyHex, vector.expect.requestID, vector.expect.resultRule, version);
+          verifyHostReplyRule(res.replyHex, vector.expect.requestID, vector.expect.resultRule);
         }
       }
     }
     passed += 1;
   }
-  console.log(`host protocol v${version} conformance (host side): ${passed}/${vectors.host.length} vectors passed`);
+  console.log(`host protocol conformance (host side): ${passed}/${vectors.host.length} vectors passed`);
 }
 
 async function runEngineSuite(vectors, client) {
-  const version = vectors.version || 1;
   let passed = 0;
   for (const vector of vectors.engine) {
     const started = await client.send({
       op: "start",
       script: vector.script,
       hostBuffers: vector.hostBuffers,
-      protocol: version,
     });
     if (!started.ok) {
       throw new Error(`[${vector.id}] start failed: ${started.error || JSON.stringify(started)}`);
@@ -172,13 +167,9 @@ async function runEngineSuite(vectors, client) {
         const runRes = await client.send({ op: "run", fuel: 10_000_000 });
         assertEqual(runRes.status, "EFFECT", `[${vector.id} step ${i + 1}] status`);
         assertEqual(runRes.messageHex, step.expectRequest.hex, `[${vector.id} step ${i + 1}] request hex`);
-        const decodedReq = version >= 2
-          ? decodeV2EngineFrame(hexToBytes(runRes.messageHex))
-          : decodeRequestFrame(hexToBytes(runRes.messageHex));
+        const decodedReq = decodeEngineFrame(hexToBytes(runRes.messageHex));
         assertEqual(Number(decodedReq.requestID), step.expectRequest.requestID, `[${vector.id} step ${i + 1}] wire requestID`);
-        if (version >= 2) {
-          assertEqual(Number(runRes.requestID), step.expectRequest.requestID, `[${vector.id} step ${i + 1}] outcome.request`);
-        }
+        assertEqual(Number(runRes.requestID), step.expectRequest.requestID, `[${vector.id} step ${i + 1}] outcome.request`);
 
         for (const bad of step.rejectReplies) {
           const rej = await client.send({ op: "reply", replyHex: bad.hex });
@@ -199,7 +190,7 @@ async function runEngineSuite(vectors, client) {
         assertEqual(runRes.status, "NOTIFY", `[${vector.id} step ${i + 1}] status`);
         assertEqual(runRes.messageHex, step.expectNotification.hex, `[${vector.id} step ${i + 1}] notification hex`);
         assertEqual(Number(runRes.requestID || 0), 0, `[${vector.id} step ${i + 1}] notification outcome.request`);
-        decodeV2EngineFrame(hexToBytes(runRes.messageHex));
+        decodeEngineFrame(hexToBytes(runRes.messageHex));
         for (const bad of step.rejectReplies || []) {
           const rej = await client.send({ op: "reply", replyHex: bad.hex });
           if (rej.status === "OK") {
@@ -210,7 +201,7 @@ async function runEngineSuite(vectors, client) {
         const runRes = await client.send({ op: "run", fuel: 10_000_000 });
         assertEqual(runRes.status, "NOTIFY", `[${vector.id} step ${i + 1}] async emit status`);
         assertEqual(runRes.messageHex, step.expectAsyncRequest.hex, `[${vector.id} step ${i + 1}] async request hex`);
-        const decodedReq = decodeV2EngineFrame(hexToBytes(runRes.messageHex));
+        const decodedReq = decodeEngineFrame(hexToBytes(runRes.messageHex));
         assertEqual(decodedReq.kind, 1, `[${vector.id} step ${i + 1}] async request kind`);
         assertEqual(Number(decodedReq.requestID), step.expectAsyncRequest.requestID, `[${vector.id} step ${i + 1}] wire requestID`);
         assertEqual(Number(runRes.requestID), step.expectAsyncRequest.requestID, `[${vector.id} step ${i + 1}] outcome.request`);
@@ -240,7 +231,7 @@ async function runEngineSuite(vectors, client) {
         assertEqual(res.status, step.expect, `[${vector.id} step ${i + 1}] run status`);
         if (step.hex !== undefined) {
           assertEqual(res.messageHex, step.hex, `[${vector.id} step ${i + 1}] message hex`);
-          decodeV2EngineFrame(hexToBytes(res.messageHex));
+          decodeEngineFrame(hexToBytes(res.messageHex));
         }
         if (step.requestID !== undefined) {
           assertEqual(Number(res.requestID || 0), step.requestID, `[${vector.id} step ${i + 1}] outcome.request`);
@@ -260,7 +251,7 @@ async function runEngineSuite(vectors, client) {
           const id = step.firstID + n;
           const res = await client.send({ op: "run", fuel: 10_000_000 });
           assertEqual(res.status, "NOTIFY", `[${vector.id} step ${i + 1}] async request ${id} status`);
-          const frame = decodeV2EngineFrame(hexToBytes(res.messageHex));
+          const frame = decodeEngineFrame(hexToBytes(res.messageHex));
           assertEqual(frame.kind, 1, `[${vector.id} step ${i + 1}] async request ${id} kind`);
           assertEqual(Number(frame.requestID), id, `[${vector.id} step ${i + 1}] async request ${id} wire id`);
           assertEqual(Number(res.requestID), id, `[${vector.id} step ${i + 1}] async request ${id} outcome.request`);
@@ -291,13 +282,13 @@ async function runEngineSuite(vectors, client) {
 
   let bufferPassed = 0;
   for (const check of vectors.bufferChecks) {
-    const res = await client.send({ op: "bufferCheck", id: check.id, protocol: version });
+    const res = await client.send({ op: "bufferCheck", id: check.id });
     assertEqual(res.status, check.expect, `[buffer-check ${check.id}] status`);
     bufferPassed += 1;
   }
 
   console.log(
-    `host protocol v${version} conformance (engine side): ${passed}/${vectors.engine.length} vectors, ${bufferPassed}/${vectors.bufferChecks.length} buffer checks passed`,
+    `host protocol conformance (engine side): ${passed}/${vectors.engine.length} vectors, ${bufferPassed}/${vectors.bufferChecks.length} buffer checks passed`,
   );
 }
 

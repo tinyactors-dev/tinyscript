@@ -1,17 +1,31 @@
 # How the Tinyscript compiler works
 
 Tinyscript runs JavaScript and TypeScript inside an application, for example
-the expressions and scripts of a statechart. Its compiler turns source text
-into a WebAssembly module, which this document calls an *image*, and
-Tinyscript's interpreter runs that image. The compiler is the only way code
-reaches the interpreter: there is no second evaluator that reads source or
-walks a syntax tree. It is part of the library: an application calls it
-before it runs anything, and a program reaches it again at run time when it
-builds code with `new Function`.
+the expressions and scripts of a statechart. Its compiler lowers source text
+into a typed, optimized intermediate representation (`ta_ir`) and emits **two
+independent backends**:
 
-This document explains how the compiler works, from the source text to the
-image the interpreter runs. It assumes you know JavaScript and have a rough
-idea of what a compiler does. It does not assume you know WebAssembly or
+- **Backend A — Register Bytecode (`src/emit-bc.c`):** compact 8-byte
+  register bytecode (`ta_bc_op`) for Tinyscript's built-in freestanding C11
+  interpreter (`ta_run_bc`). This is the primary embedded engine: zero JIT,
+  runs everywhere including iOS, preserves fuel `YIELD`, host `EFFECT`s,
+  generators, and ~1 KB session parking.
+- **Backend B — Standard WebAssembly (`src/emit.c`):** clean standard
+  WebAssembly modules for external JIT-compiling WebAssembly hosts (browsers,
+  Node.js, Workers, Wasmtime), standard inspection tools, and optional
+  build-time AOT compilation.
+
+The compiler is the only way code reaches the interpreter: there is no second
+evaluator that reads source or walks a syntax tree. It is part of the
+library: an application calls it before it runs anything, and a program
+reaches it again at run time when it builds code with `eval` or
+`new Function`.
+
+This document explains the compiler end to end, from source text through
+lowering, shapes, and image linking. The mid-level IR optimizer, declarative
+rewrite rules, and dual-backend emission are specified in full in
+[`docs/ir.md`](ir.md). It assumes you know JavaScript and have a rough idea
+of what a compiler does. It does not assume you know WebAssembly or
 Tinyscript's code. Code names such as `ta_compile_module` refer to functions
 in `tinyscript/src/`.
 
@@ -46,6 +60,10 @@ The compiler exists to serve five concrete goals:
 
 ## The whole path in one picture
 
+The compiler lowers every function to a typed `ta_ir`, optimizes it once
+(C dataflow/type analysis in `src/ir-opt.c` plus spec-generated rewrite rules
+in `build/ir-rewrite.inc`), and emits either or both backends:
+
 ```
  source text (.js, .ts)
       │  tinyparse, with parsers generated from its standard grammars
@@ -56,19 +74,33 @@ The compiler exists to serve five concrete goals:
       ▼
  side tables, keyed by the start byte of a tree node
       │  for each function, callees first:
-      │    walk its tree → build the IR → place conversions → write bytes
+      │    walk its tree → build ta_ir → optimize (ir-opt.c + ir-rewrite.inc)
+      │                                → place conversions (ta_ir_represent)
       ▼
- function bodies in WebAssembly, with a summary for each function
-      │  link direct calls, add the generated drivers, write the sections
-      ▼
- image (a WebAssembly module with Tinyscript's custom sections)
-      │  prepare: validate, decode, build register blocks
-      ▼
- prepared image ── run by the interpreter, one realm per session
+ optimized ta_ir, with a summary for each function
+      ├─────────────────────────────────────────┐
+      ▼                                         ▼
+ Backend A: Register Bytecode (src/emit-bc.c)   Backend B: WebAssembly (src/emit.c)
+   ta_bc_op directly (tinyscript.bc)              clean standard .wasm module
+      │                                         │
+      ▼                                         ▼
+ Native C11 Register VM (ta_run_bc)             External WASM host / inspection / AOT
+   zero JIT, runs everywhere (incl. iOS)          V8, Wasmtime, wasm-tools, disassemble
+   + precompiled built-ins (builtins/*.ts)
+   + scheduler drivers (src/driver.c)
 ```
 
+The register VM also runs the reentrant built-ins. `tools/compile-builtins.c`
+compiles the strict TypeScript of `builtins/*.ts` with this same pipeline at
+build time into one read-only module, `static const ta_builtins_module`, which
+a native enters with `ta_call_builtin_bc` once its fast path in C meets guest
+code; see [`docs/native-drivers.md`](native-drivers.md).
+
 Each stage hands the next one a data structure: the tree, the side tables,
-the IR. Only the last step of a function writes bytes.
+the optimized IR. Only the chosen backend writes bytes. See
+[`docs/ir.md`](ir.md) for the IR optimizer, rewrite rules, and the transition
+packets completing 100% Backend A coverage (`p2-bytecode-backend`) and
+external WASM host linking (`p4-wasm-host`).
 
 ## What goes in and what comes out
 
@@ -96,7 +128,7 @@ offset. The status is one of these:
   `.`, or a kind of function such as `generator function`;
 - `LIMIT`: a workspace or a table was too small.
 
-The command-line tool (`tools/main.c`) wraps the same call: `tinyscript
+The command-line tool (`apps/cli/main.c`) wraps the same call: `tinyscript
 compile`, `run` and `disassemble`.
 
 An image is an ordinary WebAssembly module, which keeps it inspectable with
@@ -109,7 +141,7 @@ WebAssembly:
 | `tinyscript.positions` | the source line and column of every call and throw, for error messages |
 | `tinyscript.dispatch`, `tinyscript.coercion`, `tinyscript.functions` | where the generated drivers are, and the kind, arity and name of each callable |
 | `tinyscript.session-variables` | the session variables the program reads, so code compiled at run time sees them too |
-| `tinyscript.layouts`, `tinyscript.regexp`, `tinyscript.namespace`, `tinyscript.promise` | layout predictions, compiled regular expressions, module namespaces, promise support |
+| `tinyscript.layouts`, `tinyscript.regexp`, `tinyscript.namespace` | layout predictions, compiled regular expressions, module namespaces |
 | `tinyscript.intrinsics` | which families of built-ins (typed arrays, Proxy) the program can reach, so preparing it builds only those; absent, every family is built |
 | `tinyscript.sources` (debug builds) | the source text |
 
@@ -313,11 +345,6 @@ start byte, and every table is in document order: `ta_resolve_find` finds
 an entry by binary search. The tables stay for the whole compilation; the
 walk's own stack of frames is given back when the pass returns.
 
-`mise run resolve-check` builds the compiler with `TA_RESOLVE_CHECK` and
-compares the pass's facts with the scan's on every source the gates
-compile, test262 included. The kinds of difference it knows are listed,
-with the reason for each, in `mise/lib/tinyscript/resolve_check.rb`.
-
 ## Object shapes
 
 A *shape* is the order of an object's fields, as far as the compiler can
@@ -340,7 +367,12 @@ lists from three places:
   `extends` list, `Record<"a" | "b", T>`, `Partial<T>`, `Required<T>`
   and `Readonly<T>`, and a type parameter's constraint (`T extends
   {...}`). Method signatures and index signatures add no field. A field
-  whose type is itself one of these has a nested shape.
+  whose type is itself one of these has a nested shape. A union `A | B`
+  answers a field by the ordinal its members all agree on, and inside a
+  narrowing of the binding by a discriminant (the consequence of
+  `if (event.type === "paid")`, or `case "paid":` of
+  `switch (event.type)`), by the member whose discriminant field has
+  that string literal type; a union in a union's member answers nothing.
 - **Object literals.** `{ id, total: 0 }` lists its fields in order, up
   to the first computed key, spread or `__proto__`. A field whose value is
   another literal has a nested shape.
@@ -452,6 +484,22 @@ Cases share helpers the frame provides:
   outer locals it uses as cells, in the order `closure_capture` lists
   them, and binds its parameters through `ta_tree_bind`, as a declaration
   does.
+- **A closed nested declaration is also a definition.** A function
+  declaration directly in a function's body, the only binding of its name
+  there, never written, with no function or class inside it, and whose code
+  refers to no binding of an enclosing function and makes no direct eval
+  (`ta_resolve_lift`), is summarized as a module's function is
+  (`ta_module_lifted`). A call by its name is then a direct call, with
+  number-speculated parameters and inlining as for a top-level function;
+  every other use of the name (a read, `new`, a property) still sees the
+  closure the outer function makes. Only in modules: code compiled at run
+  time may be sloppy. A `const f = (...) => ...` or
+  `const f = function (...) {...}` binding (at any level), or a `let`
+  one never written, is lifted the same way when the function is the
+  declarator's value, a function expression has no name of its own, and an
+  arrow names no `this`, `super`, `new.target` or `arguments`; a call of it
+  reads the name first, so a call in its dead zone is still a
+  ReferenceError.
 - **The library's own functions**, such as the visitors behind
   `Array.prototype.map` or the promise jobs, are lowered from their trees
   like the program's (`lower-tree-library.c`). When a library function
@@ -560,7 +608,10 @@ and the printer.
 
 ## Compiling a function
 
-Three steps turn a function into bytes:
+Today, three steps turn a function into bytes (in the target pipeline of
+[`docs/ir.md`](ir.md), **Optimize**—C type/dataflow analysis plus
+spec-generated `<rewrite>` rules—runs between step 1 and step 2, and step 3
+splits into the Register Bytecode and WebAssembly backends):
 
 1. **Build** the IR by walking the function's tree ("Lowering from the
    tree"). Each JavaScript construct becomes the nodes that do what it
@@ -571,14 +622,18 @@ Three steps turn a function into bytes:
      iterator, calls `next`, and closes the iterator when the loop is
      left early, by `break`, `return` or a throw.
    - A `switch` over dense integer cases becomes a `br_table`.
-2. **Place conversions.** The representation pass compares each node's
-   representation with what the node that uses it expects, and inserts
-   boxing or unboxing where they differ: a box fragment where a tagged
-   value is wanted, an unbox where a number or an i32 is wanted from one,
-   a `drop` where a statement left a value.
-3. **Write the bytes** in one walk. The emitter resolves labels to branch
-   depths, gives an intrinsic its import slot the first time it is used,
-   and leaves room for each direct call's target.
+2. **Optimize and place conversions.** In the target pipeline,
+   `ta_ir_optimize` (`src/ir-opt.c` + `build/ir-rewrite.inc`) folds
+   constants, cancels redundant box/unbox pairs, prunes dead branches, and
+   specializes operations from TypeScript types and shapes before
+   `ta_ir_represent` inserts any remaining boxing, unboxing, or `drop`
+   conversions (followed by a quick rewrite pass to fold constant boxes).
+   Today, only `ta_ir_represent` runs here.
+3. **Emit backend bytes** in one walk. Backend B (`ta_ir_emit`, today's
+   sole emitter) resolves labels to WebAssembly branch depths, assigns
+   intrinsic import slots, and leaves room for direct call targets. Backend
+   A (`src/emit-bc.c`, [`docs/ir.md`](ir.md)) emits 8-byte `ta_bc_op`
+   register bytecode directly from the same optimized `ta_ir`.
 
 When a case finds that a binding needs a wider representation than the
 one it was given, for example a local first assigned a number and later a
@@ -652,11 +707,11 @@ checks each declaration first.
 | Generated | From | By |
 |---|---|---|
 | the instruction set and the pseudo-opcodes beside it, intrinsics, native methods and error names (`build/instructions.inc`) | the specification | `spec/instructions.xsl` |
-| the library's array methods (`build/array-visitors.inc`) | the specification | `spec/array-visitors.xsl` |
 | Unicode identifier tables (`build/unicode.inc`) | `grammar/unicode.xml` | `spec/unicode.xsl` |
 | the JavaScript and TypeScript parsers, with their grammars as static tables | tinyparse's standard grammars and `grammar/typescript.scm` | `tools/generate-parser.c` |
 | the grammar's symbol and field enums (`build/grammar-symbols.h`) | the generated parsers' names | `tools/grammar-symbols.xq` |
 | the IR's node kinds, the emitter's and printer's steps, the builders (`build/ir.inc`) | the specification | `spec/ir.xsl` |
+| declarative IR rewrite rules (`ta_ir_rewrite_node` in `build/ir-rewrite.inc`, see [`docs/ir.md`](ir.md)) | the specification's `/tinyscript/ir/rewrites` | `spec/ir-rewrite.xsl` |
 | short fixed instruction sequences (*fragments*), with a builder each (`build/ir.inc`) | the specification, as IR written in XML | `spec/ir.xsl` |
 | the protocol drivers (`ta_driver_*` in `build/ir.inc`): the descriptor, own-value, iterable and coercion drivers, the native table entries, the dispatcher and the construct entry; `lower-protocol.c` puts the coercion adapters together from fragments and writes the dispatcher's search-protocol prologue | the specification, as IR written in XML | `spec/ir.xsl` |
 | the operator tables: each binary operator's opcode and precedence, the assignment operators' opcodes, the BigInt operation of an opcode (`build/instructions.inc`) | the specification's `<operators>` | `spec/instructions.xsl` |
@@ -669,17 +724,27 @@ could express those choices would be C written in XML.
 
 The compiler's job ends with the image. Two steps run it:
 
-1. **Preparation** (`ta_tinyscript_prepare`) runs once per image.
-   - It validates the module and decodes its instructions into a compact
-     form.
-   - It finds stretches of numeric code and turns them into *register
-     blocks*, which the interpreter runs faster than the stack machine
-     the image describes.
+1. **Preparation** (`ta_tinyscript_program_open`) runs once per image.
+   - It validates the WebAssembly module and decodes the stack
+     instructions of each function without register code into
+     `fn->instructions`.
+   - When the image carries register bytecode from Backend A
+     (`tinyscript.bc`, every image), it loads and validates each
+     function's register stream (`ta_bc_op`) directly; such a function's
+     WebAssembly body is never decoded (in a bytecode image it is a stub).
    - It builds the shared heap of built-in objects.
    - A prepared image can be kept and shared by every session that runs
      the same program.
 2. **The interpreter** (`interpreter.c`) runs prepared code for a session,
    in that session's *realm*: its globals and heap.
+   - A function with register code runs in the register loop
+     (`ta_run_bc`), or as a transactional fast call
+     (`ta_run_fast_function`) when it is small and loop-free. The
+     built-ins in bytecode (`ta_builtins_module`), the scheduler's native
+     drivers and linked bridges run and resume in the same loop.
+   - A function without register code (a native driver's or a linked
+     bridge's frame at its resume) is resumed in the same loop; any other
+     is refused as `TA_TINYSCRIPT_UNSUPPORTED`.
    - It handles frames, exceptions, generators and promises.
    - It counts *fuel*, so that an application can bound how long a call
      may run.
@@ -692,13 +757,48 @@ is a *linked image*: it is prepared beside the program that made it, sees
 that program's session variables, and is cached in the executor by its
 text, so the same code is compiled once.
 
+### Running ahead-of-time code without the compiler
+
+A server that runs only images built ahead of time, by `tinyscript
+build`, links `libtinyscript-runtime.a` in place of `libtinyscript.a`. It
+holds preparation, the interpreter and the built-ins, and leaves out the
+compiler and both parsers. Compiling at run time (`eval`, `new Function`,
+`evaluateScript`, `tinyscript:compiler`) ends with `UNSUPPORTED`, as in
+`tinyscript-runtime-core.wasm`. The archive needs nothing from the C
+library but `memcpy` and `memset`, so it links with no flags:
+
+```sh
+tinyscript build order-total.ts          # writes order-total.tsb
+cc -Iinclude server.c libtinyscript-runtime.a -o server
+```
+
+Each release tarball holds it as `lib/libtinyscript-runtime.a` with
+`include/tinyscript.h`, built for its target, and `install.sh` installs
+both under the prefix.
+
+`examples/aot-server/` is such a server: it prepares an image once and
+answers one call per line of input. Linked this way it is 4.3 MB
+stripped on x86-64 Linux; linked with `libtinyscript.a` it is 6.3 MB,
+because the run-time compile pulls in the compiler. `mise run
+test` builds it and checks its answers (the build's `aot-server-test`).
+
 ## Memory while compiling
 
 The compiler allocates nothing of its own. Everything comes from the
 workspace in the request. When the workspace runs out, the result is
 `LIMIT` with a message that names what ran out. The command-line tool
-gives the compiler 16 MiB. Compiling at run time starts with 16 MiB and
-retries once with 64 MiB.
+starts with an 80 MiB workspace and a 2 MiB image buffer, and compiles
+again with the one that ran out doubled until the two together would
+pass its cap: the machine's memory, or `--max-memory`. Compiling at run
+time compiles a source of up to 256 KiB in a 2 MiB scratch, with a
+compiler the executor keeps in 2 MiB of its own, when the executor's
+compile cache has at least 2 MiB. Otherwise, or when that runs out, it
+starts at 16 MiB and grows four times at a time until the compile fits or
+the executor's allocator refuses. Only a `LIMIT` whose message names a
+workspace or the output buffer grows it; any other `LIMIT`, such as a
+function with more parameters than the calling convention has, stops the
+compile at once. The command-line tool's allocator refuses past its cap,
+the machine's memory or `--max-memory`, which the program's heap shares.
 
 A compilation works in one block of memory, its *arena*, used from both
 ends like two stacks that grow toward each other: the *bottom* grows
@@ -709,7 +809,7 @@ at the end that matches how long it lives:
 | Lifetime | What lives there | Where |
 |---|---|---|
 | the compilation | the program's tables, the tokens, the resolve pass's tables, the code being written | the bottom |
-| a source | its syntax tree | the parser's memory, half of the workspace left when the first source is scanned; one source's tree at a time |
+| a source | its syntax tree | the parser's memory: blocks it takes from the bottom while the scan parses, as many as the largest trees need, and no more once lowering starts |
 | a function | the walk's stacks and the function's IR | the top, given back when the function is done |
 | a pass | a pass's scratch, such as the representation pass's | the top, above the function's memory, given back before it |
 
@@ -737,40 +837,76 @@ LIMIT that says so. Its first 256 locals' types are kept in the function,
 the rest in a block of the arena taken when it first needs one, and a
 prepared function keeps exactly its own. A function with 248 locals or more
 runs without numeric blocks: a block's registers are bytes, for its
-function's locals, eight temporaries and its constants. A function nested deeper than 4096 frames of the walk is `not lowered
-yet`. The values its expressions and statements leave on the walk's
-stack have no such bound: the stack starts at 256 and doubles at the
-top as it fills, given back with the rest when the function is done.
+function's locals, eight temporaries and its constants. The walk's frames and the values its expressions and statements leave
+have no bound of their own: the frames come in chunks of 64 that never
+move, the values in a stack that starts at 256 and doubles, both at the
+top, given back with the rest when the function is done.
 
 ### What a tree costs
 
-Measured on 2026-12-05, on an Intel Xeon at 2.30 GHz with 4 CPUs and 15
-GiB of memory, Linux 6.18, clang 22 at `-O2`, with other work running on
-the machine. The numbers come from a copy of the command-line tool's
-compile path with counters added (not committed): the parser's memory is
-filled with a known byte before parsing, and the highest byte that changed
-is the peak. A tree's size is what its parser reserved, less a first
-parser's set-up, which a warm-up parse pays before the measured one. Times
-are from `clock_gettime`, the median of 7 runs.
+Measured on 2026-12-08, on an Intel Xeon at 2.60 GHz with 4 CPUs and 7
+GiB of memory, Linux 6.1, clang 22 at `-O2`. *Parse* is the smallest
+compiler workspace (`ta_tinyscript_compiler_init`) in which
+`ta_tinyscript_check_syntax` parses the source, found by bisection to the
+KiB; it includes the engine's set-up. *Compile* is the smallest workspace
+in which `ta_tinyscript_compile` builds the image, with a 2 MiB image
+buffer, the command-line tool's. Times are the median of five runs of ten
+parses each. The last two sources are made to stress the parser: 3,000
+small functions, and 100,000 empty blocks `{}`.
 
-| Source | Bytes | Nodes | Tree | Per node | Per source byte | Parse |
+| Source | Bytes | Parse | Per source byte | Parse time | Compile | Per source byte |
 |---|---|---|---|---|---|---|
-| xstate's `createActor-5e70ff4b.development.esm.js` | 279,191 | 91,055 | 26,237,664 B | 288 B | 94 B | 26 ms |
-| pi-durable's `harness/scheduler.js` | 150,132 | 43,555 | 13,656,128 B | 314 B | 91 B | 8.8 ms |
-| zod's `v3/types.js` | 131,408 | 47,436 | 12,540,896 B | 264 B | 95 B | 9.3 ms |
-| a run-time `compile("a, b", "return a * 10 + b;")` | 80 | 57 | 26,688 B | 468 B | 334 B | 0.08 ms |
+| xstate's `createActor-5e70ff4b.development.esm.js` | 279,191 | 4,564 KiB | 16.7 B | 8.0 ms | 18,802 KiB | 69 B |
+| pi-durable's `harness/scheduler.js` | 150,132 | 2,249 KiB | 15.3 B | 3.8 ms | | |
+| photon's `photon_rs.js` | 139,647 | 1,252 KiB | 9.2 B | 1.9 ms | 5,352 KiB | 39 B |
+| zod's `v3/types.js` | 131,408 | 2,397 KiB | 18.7 B | 3.8 ms | | |
+| diff's `dist/diff.js` | 84,070 | 1,184 KiB | 14.4 B | 2.2 ms | 5,088 KiB | 62 B |
+| 3,000 functions | 246,001 | 11,404 KiB | 47.5 B | 19 ms | 34,133 KiB | 142 B |
+| 100,000 empty blocks | 200,001 | 13,098 KiB | 67.1 B | 11 ms | 45,921 KiB | 235 B |
 
-A tree costs about 290 bytes per node and about 94 bytes per byte of
-source, though a node's record is 40 bytes. The rest is what the parser
-reserves while it parses and keeps until it is freed. So a source needs
-about 100 times its size in parser memory: the command-line tool's 16 MiB,
-8 MiB of it for the parser, fits a source of about 75 KB, and xstate's
-file needs a workspace of 56 MiB.
+scheduler.js and types.js import other files, so they do not compile
+alone. A node's record is 40 bytes, and the records live in segments of
+1,024 that never move, so a tree costs its records and little more: an
+empty block is three nodes and costs 132 bytes. Ordinary code needs 9 to
+19 bytes of parser memory per byte of source. Lowering then needs more
+than the parse: a compile takes
+about 40 to 70 bytes per byte of ordinary code, and a small module about
+600 KiB at least (pi-ai's `utils/overflow.js`, 11 KB, compiles in 635
+KiB).
+
+### Workspace sizes for a server
+
+A server that compiles sources from many tenants gives each compile its
+own workspace and image buffer, so its memory is the workspaces of the
+compiles it runs at once. Every size below is a workspace with a 2 MiB
+image buffer beside it, measured as above.
+
+| Profile | Workspace | Compiles, measured |
+|---|---|---|
+| Tight | 8 MiB | ordinary modules up to about 140 KB (photon's 140 KB in 5.2 MiB, diff's 84 KB in 5.0 MiB, its 30 KB `diff.min.js` in 4.0 MiB) |
+| Standard | 32 MiB | ordinary code up to about 300 KB (xstate's 279 KB in 18.4 MiB) |
+| Large | 64 MiB | dense code, such as 246 KB of 3,000 small functions in 33.3 MiB, and 200 KB of empty blocks in 44.8 MiB |
+
+A compile that runs out returns `LIMIT`, and the server compiles again
+with a larger workspace or refuses the source; nothing past the workspace
+is touched, so a hostile source costs at most the workspace it was given.
+Pages the compile never touches cost nothing in a process that maps the
+workspace lazily: compiling xstate's file in the command-line tool's 80
+MiB workspace takes 0.16 s and 19 MiB of resident memory.
+
+A run-time compile (`eval`, `Function`) grows its workspace as described
+above, up to 256 MiB for a source of 512 KiB to 2 MiB. That bounds how
+many empty blocks one `eval` takes: 524,280 of them, 1 MiB of source,
+compile and run in 0.6 s and 144 MiB of resident memory, and one more is
+an execution resource limit. test262's
+`staging/sm/regress/regress-610026.js` evals 4 MiB of them and stays an
+expected failure.
 
 A small run-time compile, the wrapper `ta_linked_build` makes for
 `compile("a, b", "return a * 10 + b;")`, touches about 39 KB of its
-workspace and takes about 0.2 ms, measured the same day: the grammar costs
-it nothing, and what it touches is the parse and the compiler's own work.
+workspace and takes about 0.2 ms, measured on 2026-12-05: the grammar
+costs it nothing, and what it touches is the parse and the compiler's own
+work.
 
 ## Tools for working on the compiler
 
@@ -793,7 +929,6 @@ it nothing, and what it touches is the parse and the compiler's own work.
   the CLI's tests and benchmarks, the SCXML charts) and groups them by
   their first refusal or run-time failure, most frequent first, with the
   programs each refusal blocks alone and examples with positions.
-- `mise run resolve-check` checks the resolve pass ("Resolving names").
 - `mise run estree` compares the ESTree form of every test262 test with
   acorn's; `tests/estree-known.txt` lists the known differences, each a
   place where the grammar reads the source differently.
@@ -813,12 +948,15 @@ depth of a branch depends on the blocks around it. Making those decisions
 on a tree is simple. Making them on bytes already written means moving
 those bytes.
 
-**One cheap IR, not a pipeline of passes.** The compiler runs at run time
-too, so compile time and memory are paid by running programs. Compilers
-such as Go's lower a typed tree and then go into SSA form for
-optimization. SSA does not fit here: the target is WebAssembly's
-structured stack machine, turning SSA back into it needs a stackifier,
-and preparation already builds register blocks.
+**One arena-allocated IR, split cleanly into two backends.** The compiler
+runs at run time too, so compile time and memory are paid by running
+programs. Keeping `ta_ir` in one flat arena array keeps compilation cheap,
+while adding a focused optimization layer (C type/dataflow analysis plus
+spec-generated `<rewrite>` rules in `spec/tinyscript.xml`) and splitting
+emission cleanly into a **Register Bytecode backend** (`src/emit-bc.c`) and
+a **WebAssembly backend** (`src/emit.c`) eliminates the WASM decode/re-lift
+inversion without forcing an expensive multi-pass SSA compiler onto runtime
+`eval` or `new Function`. See [`docs/ir.md`](ir.md) for the full design.
 
 **Summaries, because representation inference crosses functions.** A
 function's best representation depends on its callees. Compiling callees
@@ -837,64 +975,32 @@ parser's tree for free, and must run fewer instructions than QuickJS-ng.
 The IR is also where constant folding, removing dead branches and
 inlining go.
 
-## Pushing performance far past `quickjs-wasi`
+## Where performance goes next
 
-`quickjs-wasi` runs a dynamic bytecode interpreter compiled to WebAssembly:
-every JavaScript operation pays WebAssembly-hosted interpreter dispatch,
-dynamic value tagging, and runtime property lookup. Tinyscript already
-beats QuickJS-ng natively on numeric workloads by compiling to unboxed
-scalars and prepare-time register blocks, but the [compiler
-audit](audits/compiler-d1169c6c.xml) identifies five concrete paths to turn
-that modest edge into a large, consistent performance lead over
-`quickjs-wasi` (and native QuickJS-ng) on real-world JavaScript and
-TypeScript once conformance crosses 99% (`p4-compiler-refactor`):
+The [compiler audit](audits/compiler-d1169c6c.xml)'s five paths have
+partly landed. Register bytecode is the only execution engine
+(`p2-bytecode-backend`): the stack WebAssembly interpreter is retired, and an
+image without register code is refused. The front end reads one tree: the
+token array is gone, and the built-ins' visitors are precompiled bytecode
+(d-bc-builtins). Backend B runs on external WebAssembly hosts, merged with
+the runtime into one standalone module (`p4-wasm-host`, `p4-wasm-host-perf`,
+`p4-wasm-merge`).
 
-1. **A compact freestanding SSA/register mid-level IR.** Today `ta_ir`
-   mirrors stack-based WebAssembly over mutable locals with no dataflow or
-   liveness, forcing `prepare.c` to reverse-engineer 8-operation register
-   windows out of flat stack bytecode. Introducing a flat, arena-allocated
-   SSA/CFG IR unlocks sparse conditional constant propagation, global value
-   numbering, loop-invariant code motion (hoisting property, length, and
-   type guards out of loops), redundant box/unbox cancellation, small-leaf
-   inlining, and linear-scan register allocation. Emitting Tinyscript's
-   register bytecode directly removes `prepare.c`'s 8-operation window
-   ceiling while keeping a clean WebAssembly module backend.
-2. **Typehint-driven specialization with guarded unboxing.** Today object
-   shapes predict only slot ordinals (dropping primitive field types),
-   `TA_INTRINSIC_SHAPE_READ` is omitted from `wasm.c`'s register-block
-   table (so adding an object type annotation kicks property reads out of
-   register blocks), shapes stop at call/return/index boundaries, and local
-   primitive annotations are erased. Extending shapes to carry predicted
-   field value types (`number`, `boolean`, `string`, nested shape),
-   propagating shapes and scalar hints through function summaries, return
-   types, locals, and typed arrays (`number[]`), and emitting guarded
-   unboxed loads inside register loops lets typed TypeScript run at near
-   native unboxed speed while preserving 100% erasable-TS soundness via
-   deopt fallback.
-3. **Specialized calling conventions for closures, methods, and recursion.**
-   Every closure, class method, callback, and indirect call currently goes
-   through `ta_generic_entry`, boxing all arguments into `TA_DYNAMIC` and
-   padding every call to a module-wide `program->arity` (inflated to 16 if
-   any source mentions `.apply` or `.bind`). Replacing global padding with
-   per-arity or operand-stack-slice varargs, giving class methods and
-   closures typed fast entries with monomorphic inline caches, and settling
-   direct self- and mutual-recursion summaries via fixpoint brings unboxed
-   speed to object-oriented and functional TypeScript (such as `xstate` and
-   `zod`).
-4. **Single-tree front end and compile-time hygiene.** Retiring the legacy
-   `ta_token[]` array completely eliminates double-parsing of every source
-   file and cross-module `ta_tree_hold` thrashing; precompiling embedded
-   `Array.prototype.ts` visitors removes runtime visitor parsing; resolving
-   binding types before emission eliminates whole-function retry-by-relowering;
-   and reusing temporary locals prevents real-world functions from hitting
-   `TA_MAX_LOCALS` or starving `prepare.c`'s register-block constant pool.
-5. **Direct host WebAssembly execution.** In environments that already ship
-   a JIT-compiling WebAssembly engine—the exact Node.js and browser hosts
-   where `quickjs-wasi` runs—executing Tinyscript's typed WebAssembly
-   modules directly on the host WebAssembly runtime eliminates interpreter
-   dispatch altogether. Where `quickjs-wasi` interprets dynamic bytecode
-   inside WebAssembly, type-specialized Tinyscript functions compile down
-   to host machine code.
+What is left is phase p7 of the plan, each step measured with Callgrind
+against QuickJS-ng (d-compiler-opt, which replaced `p4-compiler-refactor`'s
+single rewrite):
+
+1. **Temporary locals and IR passes (`p7-temp-locals-and-opt`).** Reuse
+   temporaries so large functions stay under `TA_MAX_LOCALS`, then SCCP,
+   GVN, LICM, box and unbox cancellation, small-function inlining, fixpoint
+   recursion summaries and liveness-driven register allocation over `ta_ir`.
+2. **Calling conventions (`p7-calling-convention`).** Exact-arity calls in
+   place of padding every call to `program->arity`, and monomorphic call,
+   method and property inline caches for the closures and class methods
+   that go through `ta_generic_entry` today.
+3. **Typed shapes (`p7-typed-shapes`).** Shapes that carry their fields'
+   value types, propagated through summaries, returns and typed arrays, with
+   guarded unboxed field and array loads and a dynamic fallback.
 
 ## Audits
 
@@ -905,8 +1011,9 @@ references) alongside design proposals—each proposal requires at least two
 alternatives with goal-linked pros and cons and an explicit recommendation.
 
 - [`docs/audits/compiler-d1169c6c.xml`](audits/compiler-d1169c6c.xml) —
-  compiler architecture audit at `d1169c6c` (2026-12-05), feeding work packet
-  `p4-compiler-refactor` in `spec/tinyscript.xml`.
+  compiler architecture audit at `d1169c6c` (2026-12-05), which fed
+  `p4-compiler-refactor` and, through d-compiler-opt, the p7 packets in
+  `spec/tinyscript.xml`.
 
 Common audit commands (powered by `sxml`, run from `tinyscript/`):
 
@@ -922,9 +1029,11 @@ Common audit commands (powered by `sxml`, run from `tinyscript/`):
 
 ## Words used here
 
-- **image**: a compiled program, a WebAssembly module with Tinyscript's
-  custom sections.
-- **lowering**: turning a function's syntax tree into IR.
+- **image**: a compiled program—carrying direct register bytecode
+  (`tinyscript.bc`) for Tinyscript's native C11 interpreter, standard
+  WebAssembly (Backend B) for external WASM hosts and inspection, and shared
+  `tinyscript.*` metadata sections.
+- **lowering**: turning a function's syntax tree into `ta_ir`.
 - **case**: a grammar symbol and the steps that lower its node; the cases
   of all families are also the coverage check.
 - **representation**: how a value is stored: number, boolean, handle,
@@ -935,8 +1044,14 @@ Common audit commands (powered by `sxml`, run from `tinyscript/`):
   its function again.
 - **intrinsic**: a function of the Tinyscript library that compiled code
   imports and calls, such as reading a property.
-- **driver**: a function the compiler adds to every image that needs it,
-  implementing a protocol that calls back into the program.
+- **driver**: either a protocol function the compiler adds to an image, or a
+  resumable C state machine (`src/driver.c`) of the scheduler (the promise
+  jobs, async functions and generators, awaits, and the replay of a
+  restartable native's conversions) that runs without holding a C stack
+  frame below guest code.
+- **built-in in bytecode**: a function of `builtins/*.ts`, compiled at build
+  time into `ta_builtins_module`, that a native enters when its work calls
+  guest code.
 - **fragment**: a short, fixed instruction sequence declared once and
   generated.
 - **summary**: what a function's callers need from it: its parameters'
@@ -946,5 +1061,6 @@ Common audit commands (powered by `sxml`, run from `tinyscript/`):
 - **shape**: the order of an object's fields as the compiler predicts it; the
   run time checks each prediction.
 - **realm**: a session's globals and heap.
-- **register block**: a stretch of numeric code that preparation turns
-  into a faster form.
+- **register bytecode**: Tinyscript's primary 8-byte internal instruction
+  stream (`ta_bc_op`), emitted directly from optimized `ta_ir` by Backend A
+  (`src/emit-bc.c`) and executed by `ta_run_bc`.

@@ -30,9 +30,13 @@ static ta_syntax_node ta_root(const ta_source_tree *tree)
     return root;
 }
 
+/* Whether text is the spelling: compared as it is read, without measuring the spelling first, for
+ * the leaves of a source are each asked for dozens of words (ta_read_leaves). */
 static bool ta_text_is(ta_bytes text, const char *spelling)
 {
-    return ta_equal(text, ta_text(spelling));
+    for (size_t at = 0; at < text.length; ++at)
+        if ((uint8_t)spelling[at] != text.data[at] || spelling[at] == 0) return false;
+    return spelling[text.length] == 0;
 }
 
 static bool ta_reserve_closure(ta_program *program)
@@ -49,7 +53,7 @@ static bool ta_module_function(const ta_module_reader *reader, const ta_syntax_n
 {
     ta_program *program = reader->program;
     ta_place place = ta_tree_place(reader->compilation, reader->tree, ta_node_start(node));
-    if (!ta_reserve_functions(program, program->function_count + 1)) return ta_error(&place, "functions exceed compilation workspace");
+    if (!ta_reserve_functions(program, program->function_count + 1)) return ta_limit(&place, "functions exceed compilation workspace");
     bool async = false, generator = false;
     ta_syntax_node part = *node;
     for (bool more = ta_node_first(&part); more; more = ta_node_next(&part)) {
@@ -85,7 +89,7 @@ static bool ta_module_function(const ta_module_reader *reader, const ta_syntax_n
         if (named->kind != TA_BIND_FUNCTION || !named->assigned || resolved->scopes[named->scope].kind != TA_SCOPE_MODULE ||
             !ta_equal(named->name, function->name)) continue;
         ta_module_binding *binding = ta_allocate(program->scratch, sizeof *binding, _Alignof(ta_module_binding));
-        if (!binding) return ta_error(&place, "module bindings exceed workspace");
+        if (!binding) return ta_limit(&place, "module bindings exceed workspace");
         *binding = (ta_module_binding){.name = function->name, .source = source, .index = program->binding_count,
             .function = program->function_count + 1, .type = TA_DYNAMIC, .bits = ta_tag_prefix(TA_VOID),
             .writable = true, .exported = function->exported, .hoisted = true};
@@ -100,6 +104,78 @@ static bool ta_module_function(const ta_module_reader *reader, const ta_syntax_n
     return true;
 }
 
+/* Whether the arrow or anonymous function expression is the value of a const or let declarator of
+ * binding, and an arrow's code names neither this, super, new.target nor arguments, which are its
+ * function's. */
+static bool ta_lifted_value(const ta_module_reader *reader, const ta_syntax_node *value, const ta_resolved_binding *binding)
+{
+    ta_syntax_node declarator = *value, name, declaration;
+    if (!tinyparse_tree_cursor_goto_parent((tinyparse_tree_cursor *)&declarator.storage) ||
+        ta_node_symbol(&declarator) != TA_GRAMMAR_variable_declarator) return false;
+    name = declarator;
+    declaration = declarator;
+    if (!ta_node_field(&name, TA_GRAMMAR_FIELD_name) || ta_node_start(&name) != binding->start ||
+        !tinyparse_tree_cursor_goto_parent((tinyparse_tree_cursor *)&declaration.storage) ||
+        ta_node_symbol(&declaration) != TA_GRAMMAR_lexical_declaration || !ta_node_first(&declaration) ||
+        ta_node_symbol(&declaration) != (binding->kind == TA_BIND_CONST ? TA_GRAMMAR_kw_const : TA_GRAMMAR_kw_let))
+        return false;
+    name = *value;
+    if (ta_node_symbol(value) == TA_GRAMMAR_function_expression) return !ta_node_field(&name, TA_GRAMMAR_FIELD_name);
+    ta_node_walk walk;
+    ta_walk_begin(&walk, value);
+    while (ta_walk_next(&walk, false)) {
+        ta_grammar_symbol symbol = ta_node_symbol(&walk.node);
+        if (symbol == TA_GRAMMAR_kw_this || symbol == TA_GRAMMAR_kw_super || symbol == TA_GRAMMAR_meta_property ||
+            symbol == TA_GRAMMAR_kw_async ||
+            (symbol == TA_GRAMMAR_identifier && ta_text_is(ta_node_text(reader->tree, &walk.node), "arguments"))) return false;
+    }
+    return true;
+}
+
+/* The nested function declarations, and the arrows and anonymous function expressions of a const or
+ * of a let never written, a call by name reaches as definitions of the
+ * program (ta_resolve_lift): each summarized as a module's function is, but rebound, so no name
+ * finds it; the lowering finds it by its start (ta_tree_lifted). Its closure stays for every other
+ * use. */
+static bool ta_module_lifted(const ta_module_reader *reader)
+{
+    const struct ta_tree_facts *facts = reader->tree->facts->tree_facts;
+    if (facts == NULL) return true;
+    const ta_resolved_source *resolved = &facts->resolved;
+    ta_program *program = reader->program;
+    for (uint32_t index = 0; index < resolved->binding_count; ++index) {
+        const ta_resolved_binding *binding = &resolved->bindings[index];
+        uint32_t lifted = binding->lifted;
+        ta_syntax_node node;
+        if (lifted == 0) continue;
+        bool value = binding->kind != TA_BIND_FUNCTION;
+        if (value ? !(ta_node_at(reader->tree->syntax, (ta_node_sought){lifted - 1, TA_GRAMMAR_arrow_function, NULL}, &node) ||
+                      ta_node_at(reader->tree->syntax, (ta_node_sought){lifted - 1, TA_GRAMMAR_function_expression, NULL}, &node)) ||
+                        !ta_lifted_value(reader, &node, binding)
+                  : !ta_node_at(reader->tree->syntax, (ta_node_sought){lifted - 1, TA_GRAMMAR_function_declaration, NULL}, &node))
+            continue;
+        ta_place place = ta_tree_place(reader->compilation, reader->tree, lifted - 1);
+        if (!ta_reserve_functions(program, program->function_count + 1)) return ta_limit(&place, "functions exceed compilation workspace");
+        bool async = false, generator = false;
+        ta_syntax_node part = node;
+        for (bool more = ta_node_first(&part); more; more = ta_node_next(&part)) {
+            ta_grammar_symbol symbol = ta_node_symbol(&part);
+            if (symbol == TA_GRAMMAR_kw_async) async = true;
+            else if (symbol == TA_GRAMMAR_TOKEN_ASTERISK) generator = true;
+            else if (symbol == TA_GRAMMAR_formal_parameters) break;
+        }
+        /* A generator's or an async function's call makes its object in its general entry: no gain. */
+        if (async || generator) continue;
+        ta_function *function = &program->functions[program->function_count];
+        *function = (ta_function){.source = reader->tree->source, .text_start = lifted - 1, .rebound = true,
+            .name = value ? binding->name : (ta_bytes){0}};
+        if (!ta_signature(&(ta_signature_request){reader->compilation, reader->tree, &node}, function)) return false;
+        function->text_end = ta_node_end(&node);
+        ++program->function_count;
+    }
+    return true;
+}
+
 static bool ta_module_class(const ta_module_reader *reader, const ta_syntax_node *node, ta_module_export kind)
 {
     ta_program *program = reader->program;
@@ -108,7 +184,7 @@ static bool ta_module_class(const ta_module_reader *reader, const ta_syntax_node
     ta_place place = ta_tree_place(reader->compilation, reader->tree, ta_node_start(node));
     if (!ta_node_field(&name, TA_GRAMMAR_FIELD_name)) return ta_error(&place, "expected identifier");
     ta_module_binding *binding = ta_allocate(program->scratch, sizeof *binding, _Alignof(ta_module_binding));
-    if (!binding) return ta_error(&place, "class binding exceeds workspace");
+    if (!binding) return ta_limit(&place, "class binding exceeds workspace");
     *binding = (ta_module_binding){.name = ta_node_text(reader->tree, &name), .writable = true, .exported = kind.exported,
         .source = source, .index = program->binding_count++, .type = TA_DYNAMIC, .begin = ta_node_start(node),
         .end = ta_node_end(node)};
@@ -141,7 +217,7 @@ static bool ta_module_enum(const ta_module_reader *reader, const ta_syntax_node 
             return ta_early_error(&place, "duplicate module enum");
         }
         binding = ta_allocate(program->scratch, sizeof *binding, _Alignof(ta_module_binding));
-        if (!binding) return ta_error(&place, "enum binding exceeds workspace");
+        if (!binding) return ta_limit(&place, "enum binding exceeds workspace");
         *binding = (ta_module_binding){.name = text, .writable = true, .hoisted = true, .exported = kind.exported, .source = source,
             .index = program->binding_count++, .type = TA_DYNAMIC, .begin = ta_node_start(node), .end = ta_node_end(node)};
         ta_append_binding(program, binding);
@@ -185,7 +261,7 @@ static bool ta_default_value(const ta_module_reader *reader, const ta_syntax_nod
     uint32_t source = reader->tree->source;
     ta_place place = ta_tree_place(reader->compilation, reader->tree, ta_node_start(value));
     ta_module_binding *binding = ta_allocate(program->scratch, sizeof *binding, _Alignof(ta_module_binding));
-    if (!binding) return ta_error(&place, "module bindings exceed workspace");
+    if (!binding) return ta_limit(&place, "module bindings exceed workspace");
     *binding = (ta_module_binding){.name = ta_text("default"), .exported = true, .source = source,
         .index = program->binding_count, .type = TA_DYNAMIC, .begin = ta_node_start(value), .end = ta_node_end(value)};
     if (ta_own_binding(program, source, binding->name)) return ta_early_error(&place, "duplicate export default");
@@ -226,6 +302,20 @@ static bool ta_module_variables(const ta_module_reader *reader, const ta_syntax_
     return ta_module_declaration(reader, node, (ta_declaration_flags){!constant, exported, hoisted});
 }
 
+/* Why a module statement, or an export statement's part, at symbol is refused: TypeScript's forms that
+ * erasable TypeScript leaves out, and the rest. */
+static const char *ta_module_refusal(ta_grammar_symbol symbol)
+{
+    switch (symbol) {
+    case TA_GRAMMAR_TOKEN_EQUALS: return "export =, CommonJS's export, which erasable TypeScript leaves out";
+    case TA_GRAMMAR_kw_as: return "export as namespace, which only a declaration file holds";
+    case TA_GRAMMAR_internal_module: case TA_GRAMMAR_module_declaration:
+        return "a namespace with values, which erasable TypeScript leaves out (a namespace of types only is erased)";
+    case TA_GRAMMAR_import_alias: return "import =, which erasable TypeScript leaves out";
+    default: return "unexpected token in supported syntax";
+    }
+}
+
 static bool ta_export_statement(const ta_module_reader *reader, const ta_syntax_node *statement, ta_source_scan *scan)
 {
     bool handled;
@@ -237,7 +327,7 @@ static bool ta_export_statement(const ta_module_reader *reader, const ta_syntax_
         ta_grammar_symbol symbol = ta_node_symbol(&child);
         if (symbol == TA_GRAMMAR_kw_export) continue;
         if (symbol == TA_GRAMMAR_kw_default) { default_export = true; continue; }
-        if (ta_erased_declaration(symbol)) {
+        if (ta_erased_declaration(symbol) || ta_type_namespace(child.syntax, &child.storage)) {
             if (default_export && symbol == TA_GRAMMAR_interface_declaration) return true;
             return ta_exported_type(reader, &child);
         }
@@ -245,12 +335,18 @@ static bool ta_export_statement(const ta_module_reader *reader, const ta_syntax_
         if (symbol == TA_GRAMMAR_function_declaration) return ta_module_function(reader, &child, kind);
         if (ta_class_declaration(symbol)) return ta_module_class(reader, &child, kind);
         if (symbol == TA_GRAMMAR_enum_declaration && !default_export) return ta_module_enum(reader, &child, kind);
+        /* export default takes a function, a class or an expression, never var, let or const (16.2.3). */
+        if (default_export && ta_variable_statement(symbol)) {
+            ta_place place = ta_tree_place(reader->compilation, reader->tree, ta_node_start(&child));
+            return ta_early_error(&place, "export default of a variable declaration");
+        }
         if (default_export) return ta_default_value(reader, &child, scan);
         if (ta_variable_statement(symbol)) return ta_module_variables(reader, &child, true);
         break;
     }
+    /* child is the part no case took. */
     ta_place place = ta_tree_place(reader->compilation, reader->tree, ta_node_start(statement));
-    return ta_error(&place, default_export ? "missing export default expression" : "unexpected token in supported syntax");
+    return ta_error(&place, default_export ? "missing export default expression" : ta_module_refusal(ta_node_symbol(&child)));
 }
 
 static bool ta_module_statements(const ta_source_tree *tree, ta_source_scan *scan)
@@ -261,7 +357,8 @@ static bool ta_module_statements(const ta_source_tree *tree, ta_source_scan *sca
         ta_grammar_symbol symbol = ta_node_symbol(&statement);
         ta_module_reader reader = {scan->compilation, tree, program, ta_node_start(&statement)};
         if (symbol == TA_GRAMMAR_empty_statement || symbol == TA_GRAMMAR_debugger_statement ||
-            symbol == TA_GRAMMAR_html_comment_statement || ta_erased_declaration(symbol)) continue;
+            symbol == TA_GRAMMAR_html_comment_statement || ta_erased_declaration(symbol) ||
+            ta_type_namespace(statement.syntax, &statement.storage)) continue;
         bool good;
         if (symbol == TA_GRAMMAR_import_statement) good = ta_imports(&reader, &statement);
         else if (symbol == TA_GRAMMAR_export_statement) good = ta_export_statement(&reader, &statement, scan);
@@ -269,14 +366,18 @@ static bool ta_module_statements(const ta_source_tree *tree, ta_source_scan *sca
         else if (symbol == TA_GRAMMAR_enum_declaration) good = ta_module_enum(&reader, &statement, (ta_module_export){0});
         else if (ta_variable_statement(symbol)) good = ta_module_variables(&reader, &statement, false);
         else if (symbol == TA_GRAMMAR_function_declaration) good = ta_module_function(&reader, &statement, (ta_module_export){0});
-        else {
+        else if (symbol == TA_GRAMMAR_internal_module || symbol == TA_GRAMMAR_module_declaration || symbol == TA_GRAMMAR_import_alias) {
+            ta_place place = ta_tree_place(scan->compilation, tree, ta_node_start(&statement));
+            good = ta_error(&place, ta_module_refusal(symbol));
+        } else {
             program->evaluate_modules = true;
             good = ta_hoist_module_vars(&reader, &statement) && ta_add_module_step(&reader,
                 (ta_module_step){.begin = ta_node_start(&statement), .end = ta_node_end(&statement)});
         }
         if (!good) return false;
     }
-    return true;
+    /* Code compiled at run time may be sloppy, where a plain call's this is the global object. */
+    return !scan->module || ta_module_lifted(&(ta_module_reader){scan->compilation, tree, program, 0});
 }
 
 /* ---- The source's leaves: what the program names ---- */
@@ -338,20 +439,29 @@ static bool ta_visitor_name(ta_bytes name, unsigned *numeric)
     return false;
 }
 
-/* The prescan of the visitors and the frame: what calls the wider visitor, and how many arguments the
- * program's calls may pass (its arity). The source's facts keep where it first asked for the visitors,
- * the token that asked or the object a member that asked is read from. */
-static void ta_note_visitors(ta_program *program, const ta_leaf_list *list, ta_source_facts *facts)
+/* A member whose bytecode (builtins/array.ts, arrWide) calls back with up to four arguments: a
+ * program that names one passes that many (a replacer's match, position and string). */
+static void ta_note_wide_name(ta_program *program, ta_bytes name)
+{
+    if (name.length >= 32 || !(TA_WIDE_VISITOR_LENGTHS >> name.length & 1u)) return;
+    for (unsigned k = 0; k < TA_WIDE_VISITOR_NAMES && !program->extended_visitors; ++k)
+        /* The first byte first: measuring every spelling cost more than the scan's other work. */
+        if (ta_wide_visitor_names[k][0] == name.data[0] && ta_equal(name, ta_text(ta_wide_visitor_names[k])))
+            program->extended_visitors = true;
+}
+
+/* The prescan of the visitors and the frame: what calls back from a built-in's bytecode, and how many
+ * arguments the program's calls may pass (its arity). */
+static void ta_note_visitors(ta_program *program, const ta_leaf_list *list)
 {
     for (uint32_t j = 0; j + 2 < list->count; ++j) {
         ta_bytes text = ta_leaf_text(list, j);
-        bool asks = ta_text_is(text, "[") || ta_text_is(text, "Reflect") || ta_text_is(text, "Object");
+        bool asks = false;
         if (ta_text_is(text, "Number") && ta_leaf_is(list, j + 1, "(")) program->calls_number = true;
         /* A using declaration's disposal may construct SuppressedError(error, suppressed). */
         if (ta_text_is(text, "using") && program->scan_arity < 2) program->scan_arity = 2;
         if (ta_text_is(text, "valueOf") || ta_text_is(text, "toString")) program->names_conversion = true;
-        ta_note_wide_names(program, &(ta_name_use){text, j > 0 && ta_leaf_is(list, j - 1, "."),
-            ta_leaf_is(list, j + 1, "("), j >= 2 && ta_leaf_is(list, j - 2, "JSON")});
+        if (j > 0 && ta_leaf_is(list, j - 1, ".")) ta_note_wide_name(program, text);
         if (ta_text_is(text, "JSON") && ta_leaf_is(list, j + 1, ".") && j + 3 < list->count &&
             (ta_leaf_is(list, j + 2, "parse") || ta_leaf_is(list, j + 2, "stringify")) && ta_leaf_is(list, j + 3, "(") &&
             program->scan_arity < 3 && ta_json_route(list, j + 4, ta_leaf_is(list, j + 2, "stringify")))
@@ -360,18 +470,19 @@ static void ta_note_visitors(ta_program *program, const ta_leaf_list *list, ta_s
         if (ta_text_is(text, ".")) {
             ta_bytes field = ta_leaf_text(list, j + 1);
             unsigned numeric = 0;
+            /* An array's callback method runs in C while the callback runs fast, else in bytecode
+             * (builtins/array.ts): naming one links nothing, but widens the program's calls. */
             bool visitor = ta_visitor_name(field, &numeric);
-            if (visitor) asks = true;
-            if (ta_text_is(field, "apply") || ta_text_is(field, "bind")) program->scan_arity = TA_SOURCE_PARAMETERS;
+            if (visitor && program->linked) asks = true;
+            if (ta_text_is(field, "apply") || ta_text_is(field, "bind")) program->scan_arity = TA_SPREAD_WIDTH;
             if (j && ta_leaf_is(list, j - 1, "Math") && (ta_text_is(field, "max") || ta_text_is(field, "min") ||
                                                           ta_text_is(field, "hypot"))) asks = true;
-            /* Array.prototype.indexOf and lastIndexOf on an array-like convert its length on the wider
-             * visitor's guest frame. */
+            /* Array.prototype.indexOf and lastIndexOf on an array-like convert its length in bytecode. */
             if (j && ta_leaf_is(list, j - 1, "prototype") && (ta_text_is(field, "indexOf") || ta_text_is(field, "lastIndexOf")))
                 asks = true;
             if (ta_leaf_is(list, j + 2, "(")) {
                 if (j && ta_leaf_is(list, j - 1, "Reflect") && (ta_text_is(field, "apply") || ta_text_is(field, "construct"))) {
-                    program->scan_arity = TA_SOURCE_PARAMETERS;
+                    program->scan_arity = TA_SPREAD_WIDTH;
                     stop = true;
                 } else if (visitor) {
                     unsigned supplied = numeric ? 4u : 3u;
@@ -379,10 +490,7 @@ static void ta_note_visitors(ta_program *program, const ta_leaf_list *list, ta_s
                 }
             }
         }
-        if (asks) {
-            program->dynamic_visitors = true;
-            if (!facts->asked) facts->asked = list->leaves[ta_text_is(text, ".") && j ? j - 1 : j].start + 1;
-        }
+        if (asks) program->dynamic_visitors = true;
         if (stop) break;
     }
 }
@@ -390,15 +498,16 @@ static void ta_note_visitors(ta_program *program, const ta_leaf_list *list, ta_s
 /* The intrinsic families a leaf can reach (d-intrinsic-families), conservatively: a family's every
  * name sets its bit, and a way to reach a global by a name the text does not hold sets every bit (the
  * global object as a value or by a computed key; eval, Function, a constructor property, a dynamic
- * import or tinyscript:compiler, which compile at run time). A Script's this is the global object, so
+ * import, tinyscript:compiler or ShadowRealm, which compile at run time). A Script's this is the global object, so
  * this as a value is noted for the program to decide. A run-time reach past these refuses. */
 static void ta_note_families(const ta_leaf_list *list, uint32_t j, ta_source_facts *facts)
 {
-    static const char *const typed[] = {"ArrayBuffer", "SharedArrayBuffer", "DataView", "Int8Array", "Uint8Array",
+    static const char *const typed[] = {"ArrayBuffer", "SharedArrayBuffer", "Atomics", "DataView", "Int8Array", "Uint8Array",
         "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float16Array", "Float32Array",
         "Float64Array", "BigInt64Array", "BigUint64Array", "TextEncoder", "TextDecoder"};
     ta_bytes text = ta_leaf_text(list, j);
     if (list->leaves[j].symbol == TA_GRAMMAR_string && text.length >= 2) text = (ta_bytes){text.data + 1, text.length - 2};
+    if (text.length < 3) return; /* Punctuation and short names: every name below is longer. */
     bool member = ta_leaf_is(list, j + 1, ".") || ta_leaf_is(list, j + 1, "?.");
     for (size_t i = 0; i < sizeof typed / sizeof typed[0]; ++i)
         if (ta_text_is(text, typed[i])) facts->families |= TA_FAMILY_TYPED;
@@ -407,21 +516,30 @@ static void ta_note_families(const ta_leaf_list *list, uint32_t j, ta_source_fac
         facts->names_proxy = true;
     }
     if (ta_text_is(text, "Date")) facts->families |= TA_FAMILY_DATE;
-    /* A DOMException is thrown by atob and btoa, and made from a host's error reply (tinyscript:host). */
+    /* A DOMException is thrown by atob and btoa, and made from a host's error reply (tinyscript:host);
+     * a v2 host reply can also carry a CBOR byte string, which imports as a Uint8Array. */
     static const char *const web[] = {"DOMException", "atob", "btoa", "structuredClone", "AbortController", "AbortSignal",
-        "AbortError", "TimeoutError",
-        "tinyscript:host"};
+        "AbortError", "TimeoutError", "Headers", "EventTarget", "Event", "MessageChannel", "MessagePort", "MessageEvent"};
     for (size_t i = 0; i < sizeof web / sizeof web[0]; ++i)
         if (ta_text_is(text, web[i])) facts->families |= TA_FAMILY_WEB;
+    if (ta_text_is(text, "tinyscript:host")) facts->families |= TA_FAMILY_WEB | TA_FAMILY_TYPED;
     /* URL and URLSearchParams: their prototype's native setters make a write look for a setter on the
      * chain (ta_has_native_setters), which only a program that names them pays. */
     if (ta_text_is(text, "URL") || ta_text_is(text, "URLSearchParams")) facts->families |= TA_FAMILY_URL;
-    static const char *const collections[] = {"Map", "Set", "WeakMap", "WeakSet", "WeakRef"};
+    /* Request and Response parse URLs (fetch.c), take a URLSearchParams or a BufferSource body and
+     * read a body as bytes (arrayBuffer, bytes) through TextEncoder and TextDecoder. */
+    if (ta_text_is(text, "Request") || ta_text_is(text, "Response")) facts->families |= TA_FAMILY_URL | TA_FAMILY_WEB | TA_FAMILY_TYPED;
+    static const char *const collections[] = {"Map", "Set", "WeakMap", "WeakSet", "WeakRef", "DisposableStack", "AsyncDisposableStack"};
     for (size_t i = 0; i < sizeof collections / sizeof collections[0]; ++i)
         if (ta_text_is(text, collections[i])) facts->families |= TA_FAMILY_COLLECTIONS;
+    if (ta_text_is(text, "Temporal")) facts->families |= TA_FAMILY_TEMPORAL;
+    static const char *const intl[] = {"Intl", "toLocaleString", "toLocaleDateString", "toLocaleTimeString",
+        "toLocaleLowerCase", "toLocaleUpperCase", "localeCompare"};
+    for (size_t i = 0; i < sizeof intl / sizeof intl[0]; ++i)
+        if (ta_text_is(text, intl[i])) facts->families |= TA_FAMILY_INTL;
     if (ta_text_is(text, "this") && !member) facts->this_value = true;
     bool method = ta_leaf_is(list, j + 1, "(") && !(j && (ta_leaf_is(list, j - 1, ".") || ta_leaf_is(list, j - 1, "?.")));
-    if (ta_text_is(text, "eval") || ta_text_is(text, "Function") || ta_text_is(text, "tinyscript:compiler") ||
+    if (ta_text_is(text, "eval") || ta_text_is(text, "Function") || ta_text_is(text, "tinyscript:compiler") || ta_text_is(text, "ShadowRealm") ||
         (ta_text_is(text, "globalThis") && !member) || (ta_text_is(text, "constructor") && !method) ||
         (ta_text_is(text, "import") && ta_leaf_is(list, j + 1, "(")))
         facts->families = TA_FAMILY_ALL;
@@ -444,7 +562,7 @@ static bool ta_note_patterns(ta_compilation *compilation, const ta_leaf_list *li
         ta_literal_site *site = ta_allocate(&compilation->arena, sizeof *site, _Alignof(ta_literal_site));
         if (!site) {
             ta_place place = ta_tree_place(compilation, list->tree, list->leaves[j].start);
-            return ta_error(&place, "regular expressions exceed workspace");
+            return ta_limit(&place, "regular expressions exceed workspace");
         }
         *site = (ta_literal_site){.literal = {text, regex ? TA_LITERAL_REGEX : TA_LITERAL_STRING}, .offset = list->leaves[j].start};
         /* name in a literal's .test(name[0]) */
@@ -458,18 +576,17 @@ static bool ta_note_patterns(ta_compilation *compilation, const ta_leaf_list *li
     return true;
 }
 
-/* Whether the source names Promise or async (the promise driver's cause) and has an async generator:
- * async function* or an async * method. */
+/* Whether the source names Promise, async or requestAsync (the promise driver's cause). */
 static void ta_note_async(const ta_leaf_list *list, ta_source_facts *facts)
 {
     for (uint32_t j = 0; j < list->count; ++j) {
         bool async = ta_leaf_is(list, j, "async");
         if (!facts->promise && (async || (list->leaves[j].symbol == TA_GRAMMAR_identifier && ta_leaf_is(list, j, "Promise"))))
             facts->promise = list->leaves[j].start + 1;
+        /* Atomics.waitAsync's promise is settled by a host reply, as requestAsync's is. */
+        if (!facts->promise && ta_leaf_is(list, j, "waitAsync")) facts->promise = list->leaves[j].start + 1;
         if (!facts->request_async && list->leaves[j].symbol == TA_GRAMMAR_identifier && ta_leaf_is(list, j, "requestAsync"))
             facts->request_async = list->leaves[j].start + 1;
-        if (async && (ta_leaf_is(list, j + 1, "*") || (ta_leaf_is(list, j + 1, "function") && ta_leaf_is(list, j + 2, "*"))))
-            facts->async_generator = true;
     }
 }
 
@@ -482,12 +599,49 @@ static bool ta_leaf_node(const ta_syntax_node *node)
         !tinyparse_tree_cursor_goto_first_child((tinyparse_tree_cursor *)&child.storage);
 }
 
-static bool ta_read_leaves(const ta_source_tree *tree, ta_source_scan *scan)
+static bool ta_line_terminator_before(ta_bytes text, size_t at)
+{
+    uint8_t byte = at > 0 ? text.data[at - 1] : 0;
+    /* LF, CR, and U+2028 and U+2029 (E2 80 A8, E2 80 A9). */
+    return byte == '\n' || byte == '\r' ||
+        ((byte == 0xa8 || byte == 0xa9) && at >= 3 && text.data[at - 2] == 0x80 && text.data[at - 3] == 0xe2);
+}
+
+/* Whether an HTML-like close comment (-->) starting at at begins its line, as Annex B's
+ * SingleLineHTMLCloseComment and a MultiLineComment's HTMLCloseComment need (B.1.1): before it on
+ * its line only white space and comments, back to a line terminator or a comment that holds one. */
+static bool ta_close_comment_starts_line(ta_bytes text, size_t at)
+{
+    while (at > 0) {
+        uint8_t byte = text.data[at - 1];
+        if (ta_line_terminator_before(text, at)) return true;
+        if (byte == ' ' || byte == '\t' || byte == '\v' || byte == '\f') {
+            --at;
+            continue;
+        }
+        if (byte != '/' || at < 2 || text.data[at - 2] != '*') return false;
+        at -= 2;
+        bool line = false;
+        while (at >= 2 && !(text.data[at - 2] == '/' && text.data[at - 1] == '*')) {
+            line = line || ta_line_terminator_before(text, at);
+            --at;
+        }
+        if (line) return true;
+        at = at >= 2 ? at - 2 : 0;
+    }
+    return true;
+}
+
+/* The leaves' room: bound entries at the arena's top, for one source's reading. */
+typedef struct { ta_leaf *leaves; uint32_t bound; } ta_leaf_room;
+
+static bool ta_read_leaf_list(const ta_source_tree *tree, ta_source_scan *scan, ta_leaf_room room)
 {
     ta_compilation *compilation = scan->compilation;
     ta_syntax_node root = ta_root(tree);
     ta_node_walk walk;
-    uint32_t count = 0;
+    ta_leaf *leaves = room.leaves;
+    uint32_t count = 0, bound = room.bound;
     ta_walk_begin(&walk, &root);
     /* HTML-like comments (<!-- and a line's -->) are Annex B's, for Script code only (B.1.1): in a
      * module they are a SyntaxError. */
@@ -497,33 +651,76 @@ static bool ta_read_leaves(const ta_source_tree *tree, ta_source_scan *scan)
             ta_place place = ta_tree_place(compilation, tree, ta_node_start(&walk.node));
             return ta_early_error(&place, "an HTML-like comment in a module");
         }
+        if (symbol == TA_GRAMMAR_html_comment) {
+            uint32_t start = ta_node_start(&walk.node);
+            if (ta_node_end(&walk.node) - start >= 3 && tree->text.data[start] == '-' &&
+                !ta_close_comment_starts_line(tree->text, start)) {
+                ta_place place = ta_tree_place(compilation, tree, start);
+                return ta_early_error(&place, "an HTML-like comment --> that does not begin its line");
+            }
+        }
         skip = ta_leaf_node(&walk.node);
-        count += skip;
-    }
-    ta_leaf *leaves = ta_allocate(&compilation->arena, (size_t)count * sizeof *leaves + 1, _Alignof(ta_leaf));
-    if (!leaves) {
-        ta_place place = ta_tree_place(compilation, tree, 0);
-        return ta_error(&place, "source exceeds compilation workspace");
-    }
-    count = 0;
-    ta_walk_begin(&walk, &root);
-    for (bool skip = false; ta_walk_next(&walk, skip);) {
-        skip = ta_leaf_node(&walk.node);
-        if (skip) leaves[count++] = (ta_leaf){ta_node_start(&walk.node), ta_node_end(&walk.node), (uint16_t)ta_node_symbol(&walk.node)};
+        if (!skip) continue;
+        if (count == bound) { /* Never: every leaf is a node the bound counts, or in an erased one's bytes. */
+            ta_place place = ta_tree_place(compilation, tree, ta_node_start(&walk.node));
+            return ta_error(&place, "more leaves than the resolve pass counted");
+        }
+        leaves[count++] = (ta_leaf){ta_node_start(&walk.node), ta_node_end(&walk.node), (uint16_t)symbol};
     }
     ta_leaf_list list = {tree, leaves, count};
     /* A legacy octal (07) or a leading-zero decimal (08) is sloppy code's; all code here is strict,
      * where either is an early error (ECMA-262 12.9.3.1). */
     for (uint32_t i = 0; i < count; ++i) {
         ta_bytes text = ta_leaf_text(&list, i);
-        if (leaves[i].symbol != TA_GRAMMAR_number || text.length < 2 || text.data[0] != '0' ||
-            text.data[1] < '0' || text.data[1] > '9') continue;
+        size_t escape = leaves[i].symbol == TA_GRAMMAR_string ? 0 : text.length;
+        while (escape < text.length && text.data[escape] != '\\') ++escape;
+        if (escape < text.length) {
+            /* An escape strict code refuses (\1, \08, \8: 12.9.4.1) or a malformed \x or \u is an
+             * early error. Each source byte decodes to at most one UTF-16 unit. */
+            ta_buffer units = {ta_allocate(&compilation->arena, 2 * text.length, 2), 2 * text.length, 0};
+            if (units.data == NULL) return false;
+            bool valid = ta_string_decode(text, &units);
+            ta_arena_trim(&compilation->arena, units.data + units.capacity, units.capacity);
+            if (valid) continue;
+            ta_place place = ta_tree_place(compilation, tree, leaves[i].start);
+            return ta_early_error(&place, "a string literal with an escape strict code does not allow");
+        }
+        if (leaves[i].symbol != TA_GRAMMAR_number) continue;
+        /* The source character after a numeric literal is no IdentifierStart nor digit (12.9.3): 3in x. */
+        ta_bytes next = ta_leaf_text(&list, i + 1);
+        if (next.length != 0 && leaves[i + 1].start == leaves[i].end) {
+            uint8_t first = next.data[0];
+            if ((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9') ||
+                first == '$' || first == '_' || first == '\\' || first >= 0x80) {
+                ta_place place = ta_tree_place(compilation, tree, leaves[i + 1].start);
+                return ta_early_error(&place, "an identifier or a digit right after a numeric literal");
+            }
+        }
+        if (text.length < 2 || text.data[0] != '0' || text.data[1] < '0' || text.data[1] > '9') continue;
         ta_place place = ta_tree_place(compilation, tree, leaves[i].start);
         return ta_early_error(&place, "a number with a leading zero (07, 08) in strict code");
     }
-    ta_note_visitors(scan->program, &list, tree->facts);
+    ta_note_visitors(scan->program, &list);
     ta_note_async(&list, tree->facts);
     return ta_note_patterns(compilation, &list, tree->facts);
+}
+
+/* The source's leaves are read from the arena's top, and given back after: nothing keeps them. */
+static bool ta_read_leaves(const ta_source_tree *tree, ta_source_scan *scan)
+{
+    ta_arena *arena = &scan->compilation->arena;
+    uint32_t bound = tree->facts->tree_facts->resolved.leaf_bound;
+    size_t top = arena->capacity;
+    ta_leaf *leaves = ta_take_top(arena, (size_t)bound * sizeof *leaves + 1);
+    if (!leaves) {
+        ta_place place = ta_tree_place(scan->compilation, tree, 0);
+        return ta_limit(&place, "source exceeds compilation workspace");
+    }
+    size_t taken = arena->capacity;
+    bool read = ta_read_leaf_list(tree, scan, (ta_leaf_room){leaves, bound});
+    /* Given back unless a table grew at the top meanwhile (ta_grow_table); then it stays below it. */
+    if (arena->capacity == taken) arena->capacity = top;
+    return read;
 }
 
 /* ---- Functions and classes ---- */
@@ -624,22 +821,21 @@ static bool ta_add_closure(ta_closure_walk *walk, ta_lexical *fn, uint32_t *id)
     ta_place place = ta_walk_place(walk, fn->source.text_start);
     if (!ta_reserve_closure(program)) return ta_error(&place, "too many nested functions");
     ta_lexical *added = ta_allocate(program->scratch, sizeof *added, _Alignof(ta_lexical));
-    if (!added) return ta_error(&place, "functions exceed compilation workspace");
+    if (!added) return ta_limit(&place, "functions exceed compilation workspace");
     *added = *fn;
-    /* A direct eval's code may take its caller's arguments (eval_frame): one capture more. */
+    /* A direct eval's code may take its caller's frame names (eval_frame), as an arrow does: a capture each. */
     const ta_wrapped_function *wrapped = &walk->scan->compilation->wrapped;
     bool eval_code = wrapped->direct && walk->tree->source == 0 && fn->source.text_start == wrapped->function_start;
     uint32_t capacity = ta_references_within(walk->resolved, fn->source.text_start, fn->source.text_end) +
-        (fn->arrow ? 7u : fn->fields ? 1u : eval_code ? 2u : 0u);
+        (fn->arrow ? 7u : fn->fields || fn->auto_accessor ? 1u : eval_code ? (uint32_t)TA_EVAL_FRAME_NAMES : 0u);
     /* A function around a direct eval captures every name in scope (ta_tree_capture). */
     const ta_resolved_source *resolved = walk->resolved;
-    uint32_t function = ta_resolve_find((ta_resolve_table){resolved->functions, resolved->function_count, sizeof *resolved->functions},
-        fn->source.text_start);
+    uint32_t function = ta_lexical_function(resolved, fn);
     if (function != TA_RESOLVE_NONE && resolved->functions[function].sees_eval) capacity = TA_MAX_LOCALS;
     if (capacity > TA_MAX_LOCALS) capacity = TA_MAX_LOCALS;
     added->capture_capacity = capacity;
     if (capacity && !(added->captures = ta_allocate(program->scratch, capacity * sizeof(ta_capture), _Alignof(ta_capture))))
-        return ta_error(&place, "functions exceed compilation workspace");
+        return ta_limit(&place, "functions exceed compilation workspace");
     added->eval_frame = eval_code;
     program->closures[program->closure_count++] = added;
     *id = program->closure_count;
@@ -659,7 +855,7 @@ static ta_literal ta_inferred(const ta_closure_walk *walk, const ta_syntax_node 
         TA_GRAMMAR_identifier, TA_GRAMMAR_private_property_identifier};
     const uint8_t kinds[] = {TA_LITERAL_STRING, TA_LITERAL_NUMBER, TA_WORD, TA_WORD, TA_WORD};
     for (size_t k = 0; k < sizeof symbols / sizeof symbols[0]; ++k)
-        if (ta_node_at(walk->tree->syntax, (ta_node_sought){function.inferred_name, symbols[k]}, &key))
+        if (ta_node_at(walk->tree->syntax, (ta_node_sought){function.inferred_name, symbols[k], node}, &key))
             return (ta_literal){ta_node_text(walk->tree, &key), kinds[k]};
     return (ta_literal){0};
 }
@@ -691,7 +887,7 @@ static bool ta_class_named_key(ta_literal key, const char *name)
 /* A class element read from its node: static, a getter's or setter's accessor, whether its head is
  * its key alone, and its key. */
 typedef struct {
-    bool is_static, plain, auto_accessor;
+    bool is_static, plain, auto_accessor, decorated;
     uint8_t accessor;
     ta_syntax_node key;
     bool keyed;
@@ -705,6 +901,7 @@ static ta_element_head ta_element(const ta_syntax_node *element)
         ta_grammar_symbol symbol = ta_node_symbol(&child);
         if (symbol == TA_GRAMMAR_kw_static) head.is_static = true;
         else if (symbol == TA_GRAMMAR_kw_accessor) head.auto_accessor = true;
+        else if (symbol == TA_GRAMMAR_decorator) head.decorated = true;
         /* A TypeScript field named by a contextual modifier (static = 1) has an identifier_name key. */
         else if ((symbol == TA_GRAMMAR_property_key || symbol == TA_GRAMMAR_identifier_name) &&
                  ta_node_symbol(element) == TA_GRAMMAR_field_definition) {
@@ -755,7 +952,7 @@ static bool ta_class_private(ta_closure_walk *walk, const ta_syntax_node *body, 
     for (bool more = ta_node_first(&element); more; more = ta_node_next(&element)) ++count;
     ta_private_element *names = ta_allocate(program->scratch, (size_t)count * sizeof *names + 1, _Alignof(ta_private_element));
     ta_place place = ta_walk_place(walk, ta_node_start(body));
-    if (!names) return ta_error(&place, "class exceeds workspace");
+    if (!names) return ta_limit(&place, "class exceeds workspace");
     bool brands[2] = {false, false};
     uint32_t named = 0;
     element = *body;
@@ -766,8 +963,8 @@ static bool ta_class_private(ta_closure_walk *walk, const ta_syntax_node *body, 
         ta_syntax_node leaf = head.key;
         if (!head.keyed || !ta_node_first(&leaf) || ta_node_symbol(&leaf) != TA_GRAMMAR_private_property_identifier) continue;
         ta_private_element declared = {ta_node_text(walk->tree, &leaf), ta_node_start(&leaf), head.is_static,
-            symbol == TA_GRAMMAR_field_definition ? TA_PRIVATE_FIELD : head.accessor ? TA_PRIVATE_ACCESSOR : TA_PRIVATE_METHOD,
-            head.accessor};
+            head.auto_accessor ? TA_PRIVATE_ACCESSOR : symbol == TA_GRAMMAR_field_definition ? TA_PRIVATE_FIELD :
+            head.accessor ? TA_PRIVATE_ACCESSOR : TA_PRIVATE_METHOD, head.accessor};
         place.offset = declared.at;
         if (ta_text_is(declared.name, "#constructor")) return ta_early_error(&place, "a private name cannot be #constructor");
         if (declared.kind != TA_PRIVATE_FIELD) brands[declared.is_static] = true;
@@ -782,7 +979,7 @@ static bool ta_class_private(ta_closure_walk *walk, const ta_syntax_node *body, 
         for (ta_class_field *f = plan->fields; f; f = f->next)
             if ((f->kind != TA_FIELD_INSTANCE) == (placement == 1)) ++f->index;
         ta_class_field *brand = ta_allocate(program->scratch, sizeof *brand, _Alignof(ta_class_field));
-        if (!brand) return ta_error(&place, "class brand exceeds workspace");
+        if (!brand) return ta_limit(&place, "class brand exceeds workspace");
         *brand = (ta_class_field){.next = plan->fields, .kind = placement ? TA_FIELD_STATIC : TA_FIELD_INSTANCE, .brand = true};
         plan->fields = brand;
     }
@@ -833,6 +1030,27 @@ static bool ta_class_initializer(ta_closure_walk *walk, const ta_syntax_node *el
     return true;
 }
 
+/* An auto-accessor's getter and setter (accessor x = v, decorators proposal): closures whose bodies
+ * the compiler makes, reading and writing the hidden private field its entry holds. Their text is
+ * the field's, so a diagnostic points at it; each captures the storage's name, nothing else. */
+static bool ta_auto_accessor(ta_closure_walk *walk, const ta_syntax_node *element, ta_class_field *field)
+{
+    for (uint8_t which = TA_METHOD_GET; which <= TA_METHOD_SET; which = (uint8_t)(which << 1)) {
+        ta_lexical fn = {.owner = ta_owner_at(walk, ta_node_start(element)), .after = ta_node_end(element), .method = true,
+            .auto_accessor = which, .source = {.source = walk->tree->source, .result_type = TA_DYNAMIC,
+            .callable_kind = TA_JS_CALLABLE, .text_start = ta_node_start(element), .text_end = ta_node_end(element)}};
+        if (which == TA_METHOD_SET) {
+            fn.source.parameter_count = 1;
+            fn.source.parameters[0] = ta_text("value");
+            fn.source.parameter_types[0] = TA_DYNAMIC;
+        }
+        uint32_t id;
+        if (!ta_add_closure(walk, &fn, &id)) return false;
+        *(which == TA_METHOD_GET ? &field->getter : &field->setter) = id;
+    }
+    return true;
+}
+
 /* Whether a class heritage extends anything: TypeScript's class A implements I has an implements
  * clause alone, erased, and the class is no derived class. */
 static bool ta_heritage_extends(const ta_syntax_node *heritage)
@@ -853,7 +1071,7 @@ static bool ta_open_class(ta_closure_walk *walk, const ta_syntax_node *node)
     ta_place place = ta_walk_place(walk, ta_node_start(node));
     if (!ta_walk_room((ta_walk_room_request){walk, &place, true})) return false;
     ta_class_plan *plan = ta_allocate(program->scratch, sizeof *plan, _Alignof(ta_class_plan));
-    if (!plan) return ta_error(&place, "class exceeds workspace");
+    if (!plan) return ta_limit(&place, "class exceeds workspace");
     *plan = (ta_class_plan){.next = program->classes, .source = walk->tree->source, .start = ta_node_start(node)};
     program->classes = plan;
     walk->classes[walk->class_depth++] = (ta_class_entry){plan, ta_node_end(node)};
@@ -866,6 +1084,21 @@ static bool ta_open_class(ta_closure_walk *walk, const ta_syntax_node *node)
     for (bool more = ta_node_first(&part); more; more = ta_node_next(&part))
         if (ta_node_symbol(&part) == TA_GRAMMAR_class_heritage && ta_heritage_extends(&part)) derived = true;
     ta_syntax_node element = body;
+    /* A class with a decorated element runs each placement's extra initializers (addInitializer)
+     * before its fields: an entry of each list of its own. */
+    bool decorated = false;
+    for (bool more = ta_node_first(&element); more; more = ta_node_next(&element))
+        decorated = decorated || ((ta_node_symbol(&element) == TA_GRAMMAR_method_definition ||
+            ta_node_symbol(&element) == TA_GRAMMAR_field_definition) && ta_element(&element).decorated);
+    for (uint8_t kind = TA_FIELD_INSTANCE; decorated && kind <= TA_FIELD_STATIC; ++kind) {
+        ta_class_field *extra = ta_allocate(program->scratch, sizeof *extra, _Alignof(ta_class_field));
+        if (!extra) return ta_limit(&place, "class exceeds workspace");
+        *extra = (ta_class_field){.index = field_index[kind != TA_FIELD_INSTANCE]++, .kind = kind, .decorated = TA_FIELD_EXTRA,
+            .after = ta_node_start(&body)};
+        *next = extra;
+        next = &extra->next;
+    }
+    element = body;
     for (bool more = ta_node_first(&element); more; more = ta_node_next(&element)) {
         ta_grammar_symbol symbol = ta_node_symbol(&element);
         if (symbol == TA_GRAMMAR_method_definition) {
@@ -886,17 +1119,21 @@ static bool ta_open_class(ta_closure_walk *walk, const ta_syntax_node *node)
         }
         if (symbol != TA_GRAMMAR_field_definition && symbol != TA_GRAMMAR_class_static_block) continue;
         place.offset = ta_node_start(&element);
-        /* `accessor x` defines a getter and setter over hidden storage (decorators proposal): not lowered yet. */
-        if (symbol == TA_GRAMMAR_field_definition && ta_element(&element).auto_accessor)
-            return ta_error(&place, "accessor class fields are not supported");
         ta_class_field *field = ta_allocate(program->scratch, sizeof *field, _Alignof(ta_class_field));
-        if (!field) return ta_error(&place, "class exceeds workspace");
+        if (!field) return ta_limit(&place, "class exceeds workspace");
         uint8_t kind = symbol == TA_GRAMMAR_class_static_block ? TA_FIELD_BLOCK :
             ta_element(&element).is_static ? TA_FIELD_STATIC : TA_FIELD_INSTANCE;
         *field = (ta_class_field){.index = field_index[kind != TA_FIELD_INSTANCE]++, .kind = kind, .after = ta_node_end(&element)};
+        /* A decorated field's element record is the entry after its own. */
+        if (kind != TA_FIELD_BLOCK && ta_element(&element).decorated) {
+            field->decorated = TA_FIELD_DECORATED;
+            ++field_index[kind != TA_FIELD_INSTANCE];
+        }
         *next = field;
         next = &field->next;
         if (!ta_class_initializer(walk, &element, field)) return false;
+        if (symbol == TA_GRAMMAR_field_definition && ta_element(&element).auto_accessor &&
+            !ta_auto_accessor(walk, &element, field)) return false;
     }
     if (!ta_class_private(walk, &body, plan)) return false;
     if (constructor) return true;
@@ -1001,9 +1238,9 @@ static bool ta_enter_function(ta_closure_walk *walk, const ta_syntax_node *node,
             const ta_class_entry *owner_class = &walk->classes[walk->class_depth - 1];
             bool derived = false;
             ta_syntax_node class_node;
-            if (ta_node_at(walk->tree->syntax, (ta_node_sought){plan->start, TA_GRAMMAR_class_declaration}, &class_node) ||
-                ta_node_at(walk->tree->syntax, (ta_node_sought){plan->start, TA_GRAMMAR_class_expression}, &class_node) ||
-                ta_node_at(walk->tree->syntax, (ta_node_sought){plan->start, TA_GRAMMAR_abstract_class_declaration}, &class_node)) {
+            if (ta_node_at(walk->tree->syntax, (ta_node_sought){plan->start, TA_GRAMMAR_class_declaration, node}, &class_node) ||
+                ta_node_at(walk->tree->syntax, (ta_node_sought){plan->start, TA_GRAMMAR_class_expression, node}, &class_node) ||
+                ta_node_at(walk->tree->syntax, (ta_node_sought){plan->start, TA_GRAMMAR_abstract_class_declaration, node}, &class_node)) {
                 ta_syntax_node heritage = class_node;
                 for (bool more = ta_node_first(&heritage); more; more = ta_node_next(&heritage))
                     if (ta_node_symbol(&heritage) == TA_GRAMMAR_class_heritage && ta_heritage_extends(&heritage)) derived = true;
@@ -1025,6 +1262,11 @@ static bool ta_enter_function(ta_closure_walk *walk, const ta_syntax_node *node,
     entry.closure = program->closures[id - 1];
     entry.owner = TA_OWNER_CLOSURE | (id - 1);
     entry.arrow = fn.arrow;
+    /* A function lifted to a definition (ta_module_lifted) as well: what its code names is both's. */
+    if (fn.declaration || found.form == TA_FORM_FUNCTION)
+        for (uint32_t index = 0; index < program->function_count; ++index)
+            if (program->functions[index].rebound && program->functions[index].source == walk->tree->source &&
+                program->functions[index].text_start == found.start) entry.definition = &program->functions[index];
     walk->scopes[walk->depth++] = entry;
     return true;
 }
@@ -1042,7 +1284,10 @@ static void ta_frame_use(ta_closure_walk *walk, uint32_t offset, unsigned use)
 
 static void ta_names_this(ta_closure_walk *walk, uint32_t offset)
 {
-    for (uint32_t at = ta_innermost(walk, offset); at > 0 && walk->scopes[at - 1].arrow; --at)
+    uint32_t at = ta_innermost(walk, offset);
+    for (; at > 0 && walk->scopes[at - 1].arrow; --at) walk->scopes[at - 1].closure->names_this = true;
+    /* A direct eval's code reads its caller's this, through a cell when its caller passes one. */
+    if (at > 0 && walk->scopes[at - 1].closure && walk->scopes[at - 1].closure->eval_frame)
         walk->scopes[at - 1].closure->names_this = true;
 }
 
@@ -1056,10 +1301,12 @@ static void ta_names_arguments(ta_closure_walk *walk, uint32_t offset)
         ta_scope_entry *entry = &walk->scopes[at - 1];
         /* Eval code is global code: arguments there, or in its arrows, is a global name (19.2.1.1);
          * a direct eval's is its caller's arguments object, reached as an arrow reaches its
-         * function's (eval_frame). */
+         * function's (eval_frame); a field initializer's caller has none, and its capture is an
+         * early error (ta_tree_capture). */
         if (wrapped->eval && walk->tree->source == 0 && entry->closure && !entry->arrow &&
             entry->closure->source.text_start == wrapped->function_start) {
-            if (wrapped->direct && wrapped->arguments_record) entry->closure->arrow_arguments = true;
+            if (wrapped->direct && (wrapped->frame_records[TA_EVAL_FRAME_ARGUMENTS] || wrapped->frame_records[TA_EVAL_FRAME_INITIALIZER]))
+                entry->closure->arrow_arguments = true;
             return;
         }
         if (entry->arrow) {
@@ -1067,22 +1314,25 @@ static void ta_names_arguments(ta_closure_walk *walk, uint32_t offset)
             continue;
         }
         if (entry->definition) entry->definition->names_arguments = true;
-        else if (entry->closure && !entry->closure->initializer && !entry->closure->static_block)
+        if (entry->closure && !entry->closure->initializer && !entry->closure->static_block)
             entry->closure->source.names_arguments = true;
         return;
     }
 }
 
-/* Whether a function that makes an arguments object (not an arrow, a field's initializer or a static
- * block) is around offset: a direct eval there reaches it. */
-static bool ta_in_function(const ta_closure_walk *walk, uint32_t offset)
+/* The function around offset that is not an arrow, whose frame a direct eval there reaches: its
+ * closure, or NULL for a definition or none; found reports whether it makes an arguments object (not
+ * a field's initializer or a static block). */
+static const ta_lexical *ta_eval_function(const ta_closure_walk *walk, uint32_t offset, bool *found)
 {
+    *found = false;
     for (uint32_t at = ta_innermost(walk, offset); at > 0; --at) {
         const ta_scope_entry *entry = &walk->scopes[at - 1];
         if (entry->arrow) continue;
-        return entry->definition || (entry->closure && !entry->closure->initializer && !entry->closure->static_block);
+        *found = entry->definition || (entry->closure && !entry->closure->initializer && !entry->closure->static_block);
+        return entry->closure;
     }
-    return false;
+    return NULL;
 }
 
 /* The arguments a call supplies: a spread supplies any number, the frame is the widest. */
@@ -1094,7 +1344,7 @@ static void ta_supplied(ta_compilation *compilation, const ta_syntax_node *argum
         ta_grammar_symbol kind = ta_node_symbol(&child);
         if (kind == TA_GRAMMAR_TOKEN_LEFT_PARENTHESIS || kind == TA_GRAMMAR_TOKEN_COMMA ||
             kind == TA_GRAMMAR_TOKEN_RIGHT_PARENTHESIS) continue;
-        count = kind == TA_GRAMMAR_spread_element ? TA_SOURCE_PARAMETERS : count + 1;
+        count = kind == TA_GRAMMAR_spread_element ? TA_SPREAD_WIDTH : count + 1;
     }
     if (count > compilation->supplied_arguments) compilation->supplied_arguments = count;
 }
@@ -1113,13 +1363,29 @@ static bool ta_hidden_binding(ta_closure_walk *walk, ta_bytes name, const ta_syn
     ta_module_binding *binding = ta_allocate(program->scratch, sizeof *binding, _Alignof(ta_module_binding));
     if (!binding) {
         ta_place place = ta_walk_place(walk, ta_node_start(node));
-        return ta_error(&place, "hidden module bindings exceed workspace");
+        return ta_limit(&place, "hidden module bindings exceed workspace");
     }
     *binding = (ta_module_binding){.name = name, .writable = true, .hoisted = true, .source = walk->tree->source,
         .index = program->binding_count++, .type = TA_DYNAMIC, .bits = ta_tag_prefix(TA_VOID), .begin = ta_node_start(node),
         .end = ta_node_end(node)};
     ta_append_binding(program, binding);
     return true;
+}
+
+/* Whether a chain calls eval by its bare name first, eval(...) or (eval)(...), as a direct eval does
+ * (ta_tree_direct_eval): its head the name, through parentheses, and its first tail the arguments. */
+static bool ta_eval_called(const ta_source_tree *tree, const ta_syntax_node *chain)
+{
+    ta_syntax_node head = *chain;
+    if (!ta_node_field(&head, TA_GRAMMAR_FIELD_head)) return false;
+    ta_syntax_node name = ta_unparenthesized(&head), tail = head;
+    if (ta_node_symbol(&name) != TA_GRAMMAR_identifier || !ta_text_is(ta_node_text(tree, &name), "eval")) return false;
+    do {
+        if (!ta_node_next(&tail)) return false;
+    } while (ta_trivia_symbol(ta_node_symbol(&tail)));
+    ta_syntax_node first = tail;
+    return ta_node_symbol(&tail) == TA_GRAMMAR_call_tail && ta_node_first(&first) &&
+        ta_node_symbol(&first) == TA_GRAMMAR_arguments;
 }
 
 /* A tagged template (13.2.8.3, GetTemplateObject): its site's template object is made once and kept
@@ -1136,6 +1402,7 @@ static bool ta_template_site(ta_closure_walk *walk, const ta_syntax_node *node)
     if (count > TA_SOURCE_PARAMETERS) count = TA_SOURCE_PARAMETERS;
     if (count > compilation->supplied_arguments) compilation->supplied_arguments = count;
     if (program->scan_arity < 3) program->scan_arity = 3;
+    if (program->linked) return true;
     return ta_hidden_binding(walk, ta_template_site_name, node);
 }
 
@@ -1155,7 +1422,7 @@ static bool ta_declared_type(ta_closure_walk *walk, const ta_syntax_node *node)
     ta_compilation *compilation = walk->scan->compilation;
     ta_ts_declaration *declared = ta_allocate(&compilation->arena, sizeof *declared, _Alignof(ta_ts_declaration));
     ta_place place = ta_walk_place(walk, ta_node_start(node));
-    if (!declared) return ta_error(&place, "type names exceed workspace");
+    if (!declared) return ta_limit(&place, "type names exceed workspace");
     *declared = (ta_ts_declaration){.next = walk->tree->facts->type_names, .name = ta_node_text(walk->tree, &name)};
     walk->tree->facts->type_names = declared;
     return true;
@@ -1208,10 +1475,22 @@ static bool ta_visit(ta_closure_walk *walk, const ta_syntax_node *node, uint32_t
         /* A direct eval's code may read this, and its function's arguments: an arrow around eval keeps
          * them as an arrow naming them does. */
         ta_names_this(walk, start);
-        if (symbol == TA_GRAMMAR_identifier && ta_in_function(walk, start)) {
-            ta_names_arguments(walk, start);
-            ta_frame_use(walk, start, TA_FRAME_TARGET);
+        bool found = false;
+        const ta_lexical *function = symbol == TA_GRAMMAR_identifier ? ta_eval_function(walk, start, &found) : NULL;
+        /* What a direct eval there may name of its frame: arguments and new.target where the function
+         * makes them, and super where it has it (a method's home, a field initializer's and a static
+         * block's too, a derived constructor's super()). */
+        unsigned uses = found ? TA_FRAME_TARGET : 0;
+        if (found) ta_names_arguments(walk, start);
+        if (function && function->method) uses |= TA_FRAME_SUPER_PROPERTY;
+        if (found && function && function->source.callable_kind == TA_JS_DERIVED) uses |= TA_FRAME_SUPER_CALL;
+        /* Eval code's own direct eval: the super its caller passed it (eval("eval('super()')")). */
+        if (symbol == TA_GRAMMAR_identifier && function && function->eval_frame) {
+            const uint32_t *records = walk->scan->compilation->wrapped.frame_records;
+            if (records[TA_EVAL_FRAME_SUPER_HOME] != 0) uses |= TA_FRAME_SUPER_PROPERTY;
+            if (records[TA_EVAL_FRAME_SUPER_CALLEE] != 0) uses |= TA_FRAME_SUPER_CALL;
         }
+        if (symbol == TA_GRAMMAR_identifier && uses != 0) ta_frame_use(walk, start, uses);
     } else if (symbol == TA_GRAMMAR_identifier && ta_text_is(ta_node_text(walk->tree, node), "arguments") &&
                ta_field(node->syntax, (const tinyparse_tree_cursor *)&node->storage) != TA_GRAMMAR_FIELD_label) {
         ta_names_arguments(walk, start);
@@ -1227,6 +1506,10 @@ static bool ta_visit(ta_closure_walk *walk, const ta_syntax_node *node, uint32_t
         if (!walk->tree->facts->promise) walk->tree->facts->promise = start + 1;
         return ta_read_dynamic_import(&(ta_module_reader){walk->scan->compilation, walk->tree, walk->scan->program, start}, node);
     }
+    else if (symbol == TA_GRAMMAR_member_or_call && ta_eval_called(walk->tree, node))
+        return ta_read_direct_eval(&(ta_module_reader){walk->scan->compilation, walk->tree, walk->scan->program, start}, node);
+    else if (symbol == TA_GRAMMAR_decorator)
+        return ta_decorator_helper(&(ta_module_reader){walk->scan->compilation, walk->tree, walk->scan->program, start});
     else if (symbol == TA_GRAMMAR_kw_await && ta_innermost(walk, start) == 0 && walk->owner == TA_OWNER_MODULE)
         walk->scan->program->plans[walk->tree->source].awaits = true;
     else if (symbol == TA_GRAMMAR_type_alias_declaration || symbol == TA_GRAMMAR_interface_declaration)
@@ -1245,7 +1528,7 @@ static bool ta_walk_closures(const ta_source_tree *tree, ta_source_scan *scan, u
     uint32_t *closure_of = ta_allocate(program->scratch, (size_t)resolved->function_count * sizeof(uint32_t) + 1, _Alignof(uint32_t));
     if (!walk || !closure_of) {
         ta_place place = ta_tree_place(scan->compilation, tree, 0);
-        return ta_error(&place, "functions exceed compilation workspace");
+        return ta_limit(&place, "functions exceed compilation workspace");
     }
     ta_zero(closure_of, (size_t)resolved->function_count * sizeof(uint32_t));
     /* Field by field: the walk's tables are large, and a compound literal could be built on the stack. */
@@ -1309,95 +1592,20 @@ static bool ta_inventory_module(const ta_module_inventory *module)
 
 /* ---- Library bodies ---- */
 
-/* A program that names Promise or async reads its own module of the promise driver, the guest library body
- * the promise natives start (d-library-bodies): a module, so its closures are inventoried as any.
- * It is read as JavaScript, whose parse takes about half the parser workspace TypeScript's does:
- * the generated text's TypeScript first line is replaced by this one, whose initializers keep the
- * parameters dynamic, as the any of the TypeScript line did. */
-static const char ta_promise_header[] = "function promiseJob(list = undefined, callback = undefined, option = undefined) {";
-static const char ta_async_generator_header[] = "function asyncGeneratorJob(list = undefined, callback = undefined, option = undefined) {";
-
-/* One driver's library body: its lowered text, the header that replaces its first line, and its
- * source's names. */
-typedef struct {
-    ta_tinyscript_compiler *scanner;
-    unsigned lowered;
-    const char *header, *typescript_name, *javascript_name;
-} ta_library_link;
-
-static bool ta_link_library(ta_compilation *compilation, ta_program *program, const ta_library_link *link)
-{
-    if (!ta_reserve_sources(compilation, program, compilation->source_count + 1)) return false;
-    uint32_t index = compilation->source_count++;
-    ta_bytes generated = ta_text(ta_lowered_visitors[link->lowered].source), header = ta_text(link->header);
-    /* The body's module-level helpers come first; the driver's own first line, which the header
-     * replaces, is the line that opens its function. */
-    ta_bytes opening = ta_text(ta_lowered_visitors[link->lowered].name);
-    size_t start = 0;
-    while (start < generated.length &&
-           !(generated.length - start > 9 + opening.length && ta_equal((ta_bytes){generated.data + start, 9}, ta_text("function ")) &&
-             ta_equal((ta_bytes){generated.data + start + 9, opening.length}, opening) && generated.data[start + 9 + opening.length] == '(')) {
-        while (start < generated.length && generated.data[start] != '\n') ++start;
-        if (start < generated.length) ++start;
-    }
-    size_t line = start;
-    while (line < generated.length && generated.data[line] != '\n') ++line;
-    size_t length = start + 1 + header.length + generated.length - line;
-    uint8_t *text = ta_allocate(&compilation->arena, length, 1);
-    if (!text) {
-        ta_fail(compilation, TA_TINYSCRIPT_LIMIT, (ta_tinyscript_diagnostic){"compilation workspace exhausted", 0, 0, {0}});
-        return false;
-    }
-    /* Ahead of time, the helpers are the module's functions, made once. A linked image reads a
-     * direct function reference as its program's (d-linked-images), so in code compiled at run
-     * time they are declared inside the driver's function, made at each call. */
-    if (program->linked) {
-        ta_copy(text, header.data, header.length);
-        text[header.length] = '\n';
-        ta_copy(text + header.length + 1, generated.data, start);
-    } else {
-        ta_copy(text, generated.data, start);
-        ta_copy(text + start, header.data, header.length);
-    }
-    length = start + header.length + (program->linked ? 1 : 0);
-    for (size_t at = line; at < generated.length; ++at) {
-        /* Without its indentation: a shorter text lets the parser's pool reuse the chunks it freed. */
-        if (generated.data[at] == ' ' && text[length - 1] == '\n') continue;
-        text[length++] = generated.data[at];
-    }
-    ta_bytes entry = compilation->sources[0].name;
-    bool typescript = entry.length >= 3 && ta_equal((ta_bytes){entry.data + entry.length - 3, 3}, ta_text(".ts"));
-    compilation->sources[index] = (ta_tinyscript_source){ta_text(typescript ? link->typescript_name : link->javascript_name), {text, length}};
-    ta_include_module(program, index);
-    return ta_inventory_module(&(ta_module_inventory){compilation, program, link->scanner, index});
-}
-
-/* The promise driver is linked when a source names Promise or async, or a module's top level awaits;
- * the async generator driver, a sibling library body, when a source has an async generator. */
+/* Detects whether a program reaches Promise, async or requestAsync so module start drains jobs. */
 static bool ta_link_promise(ta_compilation *compilation, ta_program *program, ta_tinyscript_compiler *scanner)
 {
-    bool generators = false;
-    program->promise_cause = (ta_tinyscript_diagnostic){.source = compilation->request->entry_source};
+    (void)scanner;
     for (uint32_t index = 0; index < compilation->source_count; ++index) {
         if (!program->wanted[index]) continue;
         const ta_source_facts *source = program->sources[index];
-        /* A program that names tinyscript:host's requestAsync settles a promise of the host's. */
         uint32_t cause = source->promise ? source->promise :
             compilation->sources[index].text.data != ta_host_source ? source->request_async : 0;
-        if (!program->uses_promise && cause) {
+        if (cause) {
             program->uses_promise = true;
-            program->promise_cause = (ta_tinyscript_diagnostic){.source = index, .offset = cause - 1};
+            break;
         }
-        generators = generators || (program->uses_promise && source->async_generator);
     }
-    if (!program->uses_promise) return true;
-    if (!ta_link_library(compilation, program, &(ta_library_link){scanner, TA_LOWERED_PROMISEJOB, ta_promise_header,
-            "tinyscript:promise.ts", "tinyscript:promise.js"})) return false;
-    program->promise_source = compilation->source_count;
-    if (!generators) return true;
-    if (!ta_link_library(compilation, program, &(ta_library_link){scanner, TA_LOWERED_ASYNCGENERATORJOB, ta_async_generator_header,
-            "tinyscript:async-generator.ts", "tinyscript:async-generator.js"})) return false;
-    program->async_generator_source = compilation->source_count;
     return true;
 }
 
@@ -1410,8 +1618,9 @@ static bool ta_inventory_kept(const ta_module_inventory *module)
 {
     if (ta_inventory_module(module)) return true;
     ta_compilation *compilation = module->compilation;
-    if (compilation->status != TA_TINYSCRIPT_INVALID || !module->program->dynamic_imports) return false;
     ta_module_plan *plan = &module->program->plans[module->index];
+    bool unloaded = plan->unloaded != TA_TINYSCRIPT_OK && compilation->status == plan->unloaded;
+    if ((compilation->status != TA_TINYSCRIPT_INVALID && !unloaded) || !module->program->dynamic_imports) return false;
     plan->early = *compilation->diagnostic;
     plan->has_early = true;
     compilation->status = TA_TINYSCRIPT_OK;
@@ -1425,8 +1634,8 @@ static bool ta_settle_early_errors(ta_compilation *compilation, ta_program *prog
         uint32_t index = program->modules[offset];
         ta_module_plan *plan = &program->plans[index];
         if (!plan->has_early) continue;
-        if (ta_statically_reached(program, compilation->request->entry_source, index)) {
-            ta_fail(compilation, TA_TINYSCRIPT_INVALID, plan->early);
+        if (ta_statically_reached(program, compilation->request, index)) {
+            ta_fail(compilation, plan->unloaded != TA_TINYSCRIPT_OK ? plan->unloaded : TA_TINYSCRIPT_INVALID, plan->early);
             return false;
         }
         if (!plan->link_error) plan->link_error = plan->early.message;
@@ -1441,7 +1650,10 @@ static bool ta_inventory_modules(const ta_module_inventory *base)
         uint32_t index = program->modules[offset];
         if (!program->namespace_target[index] && !ta_inventory_kept(&(ta_module_inventory){base->compilation, program, base->scanner, index}))
             return false;
+        /* Once the last is read, what a computed import() can name beyond it is read too. */
+        if (offset + 1 == program->module_count) ta_computed_import_candidates(base->compilation, program);
     }
+    if (!ta_computed_import_targets(base->compilation, program)) return false;
     for (uint32_t offset = base->index; offset < program->module_count; ++offset) {
         uint32_t index = program->modules[offset];
         if (program->namespace_target[index] && !ta_namespace_text(base->compilation, program, index)) return false;
@@ -1454,6 +1666,193 @@ static bool ta_inventory_modules(const ta_module_inventory *base)
     return true;
 }
 
+/* With a top-level await the start runs its modules over several jobs, and a job an import()
+ * queues may run between two of them: its module must be one the start leaves to the import()'s
+ * evaluator, or one evaluated before the module whose code makes the import() begins, which the
+ * start, evaluating its modules in order (ta_compile_initializers), has finished by then. Any other
+ * import() is refused, a computed one too, since it may name any module. */
+static bool ta_settled_imports(ta_compilation *compilation, ta_program *program, const bool *started)
+{
+    uint32_t sources = compilation->source_count, root = compilation->request->entry_source;
+    uint32_t *order = ta_allocate(program->scratch, ((size_t)sources + 1) * sizeof *order, _Alignof(uint32_t));
+    uint32_t *order_work = ta_allocate(program->scratch, ((size_t)sources + 1) * sizeof *order_work, _Alignof(uint32_t));
+    bool *visited = ta_allocate(program->scratch, (size_t)sources + 1, _Alignof(bool));
+    struct ta_visit { uint32_t source; const ta_dependency *next; } *stack =
+        ta_allocate(program->scratch, ((size_t)sources + 1) * sizeof *stack, _Alignof(struct ta_visit));
+    ta_place place = {compilation, program->sources[root], root, 0};
+    if (!order || !order_work || !visited || !stack) return ta_limit(&place, "imports exceed compilation workspace");
+    ta_zero(visited, sources);
+    /* Each module's place in the start's order, as ta_compile_initializers visits them. */
+    uint32_t depth = 1, finished = 0;
+    stack[0] = (struct ta_visit){root, program->plans[root].dependency};
+    visited[root] = true;
+    while (depth) {
+        struct ta_visit *top = &stack[depth - 1];
+        if (top->next) {
+            uint32_t target = top->next->source;
+            top->next = top->next->next;
+            if (!visited[target]) { visited[target] = true; stack[depth++] = (struct ta_visit){target, program->plans[target].dependency}; }
+            continue;
+        }
+        order[top->source] = finished++;
+        --depth;
+    }
+    for (const ta_dynamic_import *entry = program->dynamic_imports; entry; entry = entry->next) {
+        if (entry->namespace == TA_IMPORT_MISSING || entry->namespace == TA_IMPORT_SOURCE || entry->deferred) continue;
+        place = (ta_place){compilation, program->sources[entry->source], entry->source, entry->offset};
+        if (entry->namespace == TA_IMPORT_COMPUTED)
+            return ta_error(&place, "an import() of a computed specifier in a program with top-level await is not supported");
+        /* The module and what it imports: each the start evaluates must be finished by then. */
+        ta_zero(visited, sources);
+        uint32_t pending = 0;
+        order_work[pending++] = entry->namespace;
+        visited[entry->namespace] = true;
+        while (pending) {
+            uint32_t module = order_work[--pending];
+            /* An eager one's evaluation is one promise, which the import() shares (ta_plan_async_start). */
+            if (started[module] && !program->plans[module].eager && (!started[entry->source] || order[module] >= order[entry->source]))
+                return ta_error(&place, "import() of a module the top-level await's start may not have evaluated yet is not supported");
+            for (const ta_dependency *d = program->plans[module].dependency; d; d = d->next)
+                if (!visited[d->source]) { visited[d->source] = true; order_work[pending++] = d->source; }
+        }
+    }
+    return true;
+}
+
+/* Whether an evaluator calls the dependency's: a module it evaluates, not one the start does. */
+static bool ta_evaluator_edge(const ta_program *program, uint32_t source)
+{
+    return program->plans[source].evaluator && program->plans[source].evaluated;
+}
+
+/* A deferred namespace is read synchronously, once the modules with a top-level await its graph
+ * reaches are evaluated (import defer and import.defer() evaluate them first, and the namespace's
+ * ready function refuses a read before then): each module of that graph whose evaluator is async
+ * only because of them gets a synchronous evaluator too, which skips them, and its steps move to a
+ * function of their own, which both evaluators call and which makes its closures. */
+static bool ta_deferred_evaluators(ta_compilation *compilation, ta_program *program)
+{
+    uint32_t sources = compilation->source_count, *work = NULL;
+    bool *seen = NULL;
+    for (uint32_t s = 0; s < sources; ++s) {
+        uint32_t deferred = program->plans[s].deferred;
+        uint32_t namespace = deferred && program->namespace_module ? program->namespace_module[deferred - 1] : 0;
+        if (!namespace || !ta_evaluator_edge(program, namespace - 1)) continue;
+        ta_place place = {compilation, program->sources[deferred - 1], deferred - 1, 0};
+        if (!work && (!(work = ta_allocate(program->scratch, ((size_t)sources + 1) * sizeof *work, _Alignof(uint32_t))) ||
+            !(seen = ta_allocate(program->scratch, (size_t)sources + 1, _Alignof(bool)))))
+            return ta_limit(&place, "imports exceed compilation workspace");
+        ta_zero(seen, sources);
+        uint32_t pending = 0;
+        work[pending++] = namespace - 1;
+        seen[namespace - 1] = true;
+        while (pending) {
+            uint32_t source = work[--pending];
+            ta_module_plan *plan = &program->plans[source];
+            if (plan->awaits || plan->eager || !program->functions[plan->evaluator - 1].async) continue;
+            if (plan->synchronous) continue;
+            if (!ta_reserve_functions(program, program->function_count + 2)) return ta_limit(&place, "functions exceed compilation workspace");
+            uint32_t end = (uint32_t)compilation->sources[source].text.length;
+            for (uint32_t i = 0; i < 2; ++i)
+                program->functions[program->function_count++] = (ta_function){.source = source, .name = ta_text("import"),
+                    .result_type = TA_DYNAMIC, .evaluator = TA_EVALUATOR_MODULE, .callable_kind = TA_JS_CALLABLE,
+                    .end = end, .text_end = end};
+            plan->synchronous = program->function_count - 1;
+            plan->steps = program->function_count;
+            for (const ta_dependency *d = plan->dependency; d; d = d->next)
+                if (ta_evaluator_edge(program, d->source) && !seen[d->source]) { seen[d->source] = true; work[pending++] = d->source; }
+        }
+    }
+    return true;
+}
+
+/* A module an async evaluator evaluates, which the start does not. */
+static bool ta_async_node(const ta_program *program, uint32_t source)
+{
+    const ta_module_plan *plan = &program->plans[source];
+    return ta_evaluator_edge(program, source) && !plan->eager && program->functions[plan->evaluator - 1].async;
+}
+
+/* The import cycles among async evaluators (Tarjan's strongly connected components over their
+ * edges): each member's async_cycle names one member, whose evaluator's function object records the
+ * member the cycle is entered at, its [[CycleRoot]] (asyncEvaluate). An edge inside the cycle back
+ * to a module still evaluating finds it marked and is not waited for; an importer outside the cycle
+ * waits for its root, whose evaluation ends the cycle's (InnerModuleEvaluation). */
+static bool ta_async_cycles(ta_compilation *compilation, ta_program *program)
+{
+    uint32_t sources = compilation->source_count;
+    struct ta_visit { uint32_t source; const ta_dependency *next; } *stack =
+        ta_allocate(program->scratch, ((size_t)sources + 1) * sizeof *stack, _Alignof(struct ta_visit));
+    uint32_t *index = ta_allocate(program->scratch, ((size_t)sources + 1) * sizeof *index, _Alignof(uint32_t));
+    uint32_t *low = ta_allocate(program->scratch, ((size_t)sources + 1) * sizeof *low, _Alignof(uint32_t));
+    uint32_t *path = ta_allocate(program->scratch, ((size_t)sources + 1) * sizeof *path, _Alignof(uint32_t));
+    uint8_t *state = ta_allocate(program->scratch, (size_t)sources + 1, 1); /* 1 on the path, 2 done. */
+    ta_place place = {compilation, program->sources[compilation->request->entry_source], compilation->request->entry_source, 0};
+    if (!stack || !index || !low || !path || !state) return ta_limit(&place, "imports exceed compilation workspace");
+    ta_zero(state, sources);
+    uint32_t counter = 0;
+    for (uint32_t s = 0; s < sources; ++s) {
+        if (state[s] || !ta_async_node(program, s)) continue;
+        uint32_t depth = 1, height = 0;
+        stack[0] = (struct ta_visit){s, program->plans[s].dependency};
+        state[s] = 1;
+        index[s] = low[s] = counter++;
+        path[height++] = s;
+        while (depth) {
+            struct ta_visit *top = &stack[depth - 1];
+            if (top->next) {
+                uint32_t target = top->next->source;
+                top->next = top->next->next;
+                if (!ta_async_node(program, target)) continue;
+                if (state[target] == 0) {
+                    state[target] = 1;
+                    index[target] = low[target] = counter++;
+                    path[height++] = target;
+                    stack[depth++] = (struct ta_visit){target, program->plans[target].dependency};
+                } else if (state[target] == 1 && index[target] < low[top->source]) low[top->source] = index[target];
+                continue;
+            }
+            uint32_t source = top->source;
+            if (low[source] == index[source]) {
+                bool cycle = path[height - 1] != source;
+                uint32_t member;
+                do {
+                    member = path[--height];
+                    state[member] = 2;
+                    if (cycle) program->plans[member].async_cycle = source + 1;
+                } while (member != source);
+            }
+            if (--depth && low[source] < low[stack[depth - 1].source]) low[stack[depth - 1].source] = low[source];
+        }
+    }
+    return true;
+}
+
+/* An evaluator whose graph reaches a module with a top-level await is an async function: its
+ * module's steps await, and so does its call of each such dependency's evaluator, through the
+ * import helper's asyncEvaluate, which evaluates once and hands every caller the same promise. */
+static bool ta_async_evaluators(ta_compilation *compilation, ta_program *program)
+{
+    uint32_t sources = compilation->source_count;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (uint32_t s = 0; s < sources; ++s) {
+            const ta_module_plan *plan = &program->plans[s];
+            if (!ta_evaluator_edge(program, s) || program->functions[plan->evaluator - 1].async) continue;
+            bool awaits = plan->awaits;
+            /* An eager one (ta_plan_async_start) has settled before anything but the start can call this. */
+            for (const ta_dependency *d = plan->dependency; d && !awaits; d = d->next)
+                awaits = ta_evaluator_edge(program, d->source) && !program->plans[d->source].eager &&
+                    program->functions[program->plans[d->source].evaluator - 1].async;
+            if (!awaits) continue;
+            ta_function *fn = &program->functions[plan->evaluator - 1];
+            fn->async = fn->generator = changed = true;
+        }
+    }
+    if (!ta_deferred_evaluators(compilation, program)) return false;
+    return ta_async_cycles(compilation, program);
+}
+
 /* What import() needs once every module is read: the modules the start evaluates (those the entry
  * reaches by its imports), and for each import()ed namespace module and each module only it reaches,
  * an evaluator, a function that evaluates the module once (its flag global), its dependencies first;
@@ -1463,11 +1862,10 @@ static bool ta_plan_dynamic_imports(ta_compilation *compilation, ta_program *pro
     if (!program->dynamic_imports) return true;
     const ta_dynamic_import *first = program->dynamic_imports;
     ta_place place = {compilation, program->sources[first->source], first->source, first->offset};
-    if (program->module_body) return ta_error(&place, "import() in a program with top-level await is not supported");
     uint32_t sources = compilation->source_count;
     bool *started = ta_allocate(program->scratch, (size_t)sources + 1, _Alignof(bool));
     uint32_t *work = ta_allocate(program->scratch, ((size_t)sources + 1) * sizeof *work, _Alignof(uint32_t));
-    if (!started || !work) return ta_error(&place, "imports exceed compilation workspace");
+    if (!started || !work) return ta_limit(&place, "imports exceed compilation workspace");
     ta_zero(started, sources);
     /* What the start evaluates: the entry and what its imports reach. */
     uint32_t pending = 0;
@@ -1478,19 +1876,111 @@ static bool ta_plan_dynamic_imports(ta_compilation *compilation, ta_program *pro
         for (const ta_dependency *d = program->plans[source].dependency; d; d = d->next)
             if (!started[d->source]) { started[d->source] = true; work[pending++] = d->source; }
     }
-    /* What each import() reaches beyond it gets an evaluator, and a flag; a namespace module always
-     * gets one, since it is what the import() calls. */
-    for (const ta_dynamic_import *entry = program->dynamic_imports; entry; entry = entry->next) {
-        if (entry->namespace == UINT32_MAX) continue;
+    if (program->module_body && !ta_settled_imports(compilation, program, started)) return false;
+    /* A module the start evaluates that an import defer names, and what it imports, gets an evaluator
+     * and a flag too: a read of its deferred namespace before the start reaches it evaluates it then
+     * (EnsureDeferredNamespaceEvaluation), and the start calls the evaluator in its place. */
+    for (uint32_t d = 0; d < sources; ++d) {
+        uint32_t deferred = program->plans[d].deferred;
+        if (!deferred || !started[deferred - 1]) continue;
+        /* The namespace module the deferred namespace's evaluator is, when the start evaluates it too. */
+        uint32_t namespace = program->namespace_module ? program->namespace_module[deferred - 1] : 0;
         pending = 0;
-        work[pending++] = entry->namespace;
+        work[pending++] = namespace && started[namespace - 1] ? namespace - 1 : deferred - 1;
         while (pending) {
             uint32_t source = work[--pending];
             ta_module_plan *plan = &program->plans[source];
-            if (plan->evaluator || (started[source] && source != entry->namespace)) continue;
-            ta_place at = {compilation, program->sources[entry->source], entry->source, entry->offset};
-            if (plan->awaits) return ta_error(&at, "import() of a module with top-level await is not supported");
-            if (!ta_reserve_functions(program, program->function_count + 1)) return ta_error(&at, "functions exceed compilation workspace");
+            /* A module with a top-level await the start evaluates itself, in the defer's place. */
+            if (plan->evaluated || !started[source] || plan->awaits) continue;
+            if (!plan->evaluator) {
+                if (!ta_reserve_functions(program, program->function_count + 1)) return ta_limit(&place, "functions exceed compilation workspace");
+                uint32_t end = (uint32_t)compilation->sources[source].text.length;
+                program->functions[program->function_count++] = (ta_function){.source = source, .name = ta_text("import"),
+                    .result_type = TA_DYNAMIC, .evaluator = TA_EVALUATOR_MODULE, .callable_kind = TA_JS_CALLABLE,
+                    .end = end, .text_end = end};
+                plan->evaluator = program->function_count;
+            }
+            plan->evaluated = program->binding_count + ++program->flag_count;
+            for (const ta_dependency *dep = plan->dependency; dep; dep = dep->next)
+                if (started[dep->source] && !program->plans[dep->source].evaluated) work[pending++] = dep->source;
+        }
+    }
+    /* Each module an import defer's module reaches, itself included, gets two flags, its evaluation
+     * begun and done, and the deferred module a function that reads them: a read of its namespace
+     * while one of them is evaluating throws (EnsureDeferredNamespaceEvaluation, ReadyForSyncExecution). */
+    bool *seen = ta_allocate(program->scratch, (size_t)sources + 1, _Alignof(bool));
+    if (!seen) return ta_limit(&place, "imports exceed compilation workspace");
+    for (uint32_t d = 0; d < sources; ++d) {
+        uint32_t deferred = program->plans[d].deferred;
+        if (!deferred || program->plans[deferred - 1].ready) continue;
+        /* A CommonJS wrapper's defer closes a require cycle, whose module Node runs while the cycle
+         * is running (commonjs.c): only an import defer of the program's own text is checked. */
+        bool written = false;
+        for (uint32_t importer = 0; importer < sources && !written; ++importer) {
+            const ta_dependency *dep = program->plans[importer].dependency;
+            while (dep && dep->source != d) dep = dep->next;
+            const ta_source_shift *shift = compilation->shifts;
+            while (dep && shift && shift->source != importer) shift = shift->next;
+            written = dep && !shift;
+        }
+        if (!written) continue;
+        ta_zero(seen, sources);
+        pending = 0;
+        work[pending++] = deferred - 1;
+        seen[deferred - 1] = true;
+        while (pending) {
+            ta_module_plan *plan = &program->plans[work[--pending]];
+            if (!plan->entered) {
+                plan->entered = program->binding_count + ++program->flag_count;
+                plan->finished = program->binding_count + ++program->flag_count;
+            }
+            for (const ta_dependency *dep = plan->dependency; dep; dep = dep->next)
+                if (!seen[dep->source]) { seen[dep->source] = true; work[pending++] = dep->source; }
+        }
+        if (!ta_reserve_functions(program, program->function_count + 1)) return ta_limit(&place, "functions exceed compilation workspace");
+        program->functions[program->function_count++] = (ta_function){.source = deferred - 1, .name = ta_text("ready"),
+            .result_type = TA_DYNAMIC, .evaluator = TA_EVALUATOR_READY, .callable_kind = TA_JS_CALLABLE};
+        program->plans[deferred - 1].ready = program->function_count;
+    }
+    /* What each import() reaches beyond it gets an evaluator, and a flag; a namespace module always
+     * gets one, since it is what the import() calls. */
+    /* A computed import() can name any module's namespace module (ta_computed_import_targets): those
+     * come after the literal ones, from the first import()'s place. */
+    const ta_dynamic_import *entry = program->dynamic_imports;
+    for (uint32_t next_namespace = 0;;) {
+        uint32_t target = UINT32_MAX;
+        ta_place at = place;
+        while (entry && target == UINT32_MAX) {
+            if (entry->namespace < TA_IMPORT_SOURCE) {
+                target = entry->namespace;
+                at = (ta_place){compilation, program->sources[entry->source], entry->source, entry->offset};
+            }
+            entry = entry->next;
+        }
+        bool computed = target == UINT32_MAX;
+        /* A computed import.defer() can name any module's deferred module too. */
+        while (target == UINT32_MAX && program->computed_imports && next_namespace < sources) {
+            uint32_t module = next_namespace++;
+            if (program->namespace_target[module] || (program->computed_defers && program->plans[module].deferred)) target = module;
+        }
+        if (target == UINT32_MAX) break;
+        uint32_t planned = program->function_count, flags = program->flag_count;
+        pending = 0;
+        work[pending++] = target;
+        while (pending) {
+            uint32_t source = work[--pending];
+            ta_module_plan *plan = &program->plans[source];
+            if (plan->evaluator || (started[source] && source != target)) continue;
+            if (plan->awaits && computed) {
+                /* Only a computed import() could name it: what this walk planned is undone, and the
+                 * import() rejects as for a module the program lacks (ta_tree_computed_import). */
+                for (uint32_t s = 0; s < sources; ++s)
+                    if (program->plans[s].evaluator > planned) program->plans[s].evaluator = program->plans[s].evaluated = 0;
+                program->function_count = planned;
+                program->flag_count = flags;
+                break;
+            }
+            if (!ta_reserve_functions(program, program->function_count + 1)) return ta_limit(&at, "functions exceed compilation workspace");
             uint32_t end = (uint32_t)compilation->sources[source].text.length;
             program->functions[program->function_count++] = (ta_function){.source = source, .name = ta_text("import"),
                 .result_type = TA_DYNAMIC, .evaluator = TA_EVALUATOR_MODULE, .callable_kind = TA_JS_CALLABLE,
@@ -1501,15 +1991,200 @@ static bool ta_plan_dynamic_imports(ta_compilation *compilation, ta_program *pro
                 if (!started[d->source] && !program->plans[d->source].evaluator) work[pending++] = d->source;
         }
     }
+    /* Each literal import()'s module gets a ready function too, over its graph's flags: once an
+     * evaluation has thrown, an import() whose graph holds a module begun and never finished refuses
+     * (the helper's dynamicImport), since that module is left half evaluated; any other evaluates. */
+    for (const ta_dynamic_import *e = program->dynamic_imports; e; e = e->next) {
+        if (e->namespace >= TA_IMPORT_SOURCE || !program->plans[e->namespace].evaluator || program->plans[e->namespace].ready) continue;
+        ta_zero(seen, sources);
+        pending = 0;
+        work[pending++] = e->namespace;
+        seen[e->namespace] = true;
+        while (pending) {
+            ta_module_plan *plan = &program->plans[work[--pending]];
+            if (!plan->entered) {
+                plan->entered = program->binding_count + ++program->flag_count;
+                plan->finished = program->binding_count + ++program->flag_count;
+            }
+            for (const ta_dependency *dep = plan->dependency; dep; dep = dep->next)
+                if (!seen[dep->source]) { seen[dep->source] = true; work[pending++] = dep->source; }
+        }
+        if (!ta_reserve_functions(program, program->function_count + 1)) return ta_limit(&place, "functions exceed compilation workspace");
+        program->functions[program->function_count++] = (ta_function){.source = e->namespace, .name = ta_text("ready"),
+            .result_type = TA_DYNAMIC, .evaluator = TA_EVALUATOR_READY, .callable_kind = TA_JS_CALLABLE};
+        program->plans[e->namespace].ready = program->function_count;
+    }
+    if (!ta_async_evaluators(compilation, program)) return false;
     uint32_t helper = program->import_helper - 1;
-    if (!ta_reserve_functions(program, program->function_count + 1)) return ta_error(&place, "functions exceed compilation workspace");
+    if (!ta_reserve_functions(program, program->function_count + 1)) return ta_limit(&place, "functions exceed compilation workspace");
     program->functions[program->function_count++] = (ta_function){.source = helper, .name = ta_text("refuse"),
         .result_type = TA_VOID, .evaluator = TA_EVALUATOR_REFUSAL, .callable_kind = TA_JS_CALLABLE};
     program->import_refusal = program->function_count;
-    if (!ta_reserve_functions(program, program->function_count + 1)) return ta_error(&place, "functions exceed compilation workspace");
+    if (!ta_reserve_functions(program, program->function_count + 1)) return ta_limit(&place, "functions exceed compilation workspace");
     program->functions[program->function_count++] = (ta_function){.source = helper, .name = ta_text("import"),
         .result_type = TA_DYNAMIC, .evaluator = TA_EVALUATOR_MISSING, .callable_kind = TA_JS_CALLABLE};
     program->import_missing = program->function_count;
+    return true;
+}
+
+/* Each module's place in the start's order (post-order, as ta_compile_initializers visits them) and
+ * its import cycle's (Tarjan's strongly connected components over the same walk): the module the
+ * walk entered the cycle at, which finishes last. */
+static bool ta_start_cycles(ta_compilation *compilation, ta_program *program, bool *visited)
+{
+    uint32_t sources = compilation->source_count, root = compilation->request->entry_source;
+    struct ta_visit { uint32_t source; const ta_dependency *next; } *stack =
+        ta_allocate(program->scratch, ((size_t)sources + 1) * sizeof *stack, _Alignof(struct ta_visit));
+    uint32_t *index = ta_allocate(program->scratch, ((size_t)sources + 1) * sizeof *index, _Alignof(uint32_t));
+    uint32_t *low = ta_allocate(program->scratch, ((size_t)sources + 1) * sizeof *low, _Alignof(uint32_t));
+    uint32_t *path = ta_allocate(program->scratch, ((size_t)sources + 1) * sizeof *path, _Alignof(uint32_t));
+    bool *on_path = ta_allocate(program->scratch, (size_t)sources + 1, _Alignof(bool));
+    ta_place place = {compilation, program->sources[root], root, 0};
+    if (!stack || !index || !low || !path || !on_path) return ta_limit(&place, "imports exceed compilation workspace");
+    ta_zero(visited, sources);
+    ta_zero(on_path, sources);
+    uint32_t depth = 1, finished = 0, counter = 0, height = 0;
+    stack[0] = (struct ta_visit){root, program->plans[root].dependency};
+    visited[root] = on_path[root] = true;
+    index[root] = low[root] = counter++;
+    path[height++] = root;
+    while (depth) {
+        struct ta_visit *top = &stack[depth - 1];
+        if (top->next) {
+            uint32_t target = top->next->source;
+            top->next = top->next->next;
+            if (!visited[target]) {
+                visited[target] = on_path[target] = true;
+                index[target] = low[target] = counter++;
+                path[height++] = target;
+                stack[depth++] = (struct ta_visit){target, program->plans[target].dependency};
+            } else if (on_path[target] && index[target] < low[top->source]) low[top->source] = index[target];
+            continue;
+        }
+        uint32_t source = top->source;
+        program->plans[source].order = ++finished;
+        if (low[source] == index[source]) {
+            uint32_t member;
+            do {
+                member = path[--height];
+                on_path[member] = false;
+                program->plans[member].cycle = source + 1;
+            } while (member != source);
+        }
+        if (--depth && low[source] < low[stack[depth - 1].source]) low[stack[depth - 1].source] = low[source];
+    }
+    return true;
+}
+
+/* A program with a top-level await: each module the start evaluates that awaits at its top level, or
+ * imports one that does, is evaluated by an async evaluator the start starts in its place (eager),
+ * through the evaluate helper, so a sibling that waits for none of them runs while it is suspended
+ * (16.2.1.5.3, InnerModuleEvaluation and ExecuteAsyncModule); the module's evaluator awaits its async
+ * dependencies before its own steps, and the start's body settles on the entry's. */
+static bool ta_plan_async_start(ta_compilation *compilation, ta_program *program)
+{
+    uint32_t sources = compilation->source_count, root = compilation->request->entry_source;
+    bool *started = ta_allocate(program->scratch, (size_t)sources + 1, _Alignof(bool));
+    uint32_t *work = ta_allocate(program->scratch, ((size_t)sources + 1) * sizeof *work, _Alignof(uint32_t));
+    ta_place place = {compilation, program->sources[root], root, 0};
+    if (!started || !work) return ta_limit(&place, "imports exceed compilation workspace");
+    ta_zero(started, sources);
+    uint32_t pending = 0;
+    work[pending++] = root;
+    started[root] = true;
+    while (pending) {
+        uint32_t source = work[--pending];
+        for (const ta_dependency *d = program->plans[source].dependency; d; d = d->next)
+            if (!started[d->source]) { started[d->source] = true; work[pending++] = d->source; }
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (uint32_t s = 0; s < sources; ++s) {
+            ta_module_plan *plan = &program->plans[s];
+            if (!started[s] || plan->eager) continue;
+            bool awaits = plan->awaits;
+            for (const ta_dependency *d = plan->dependency; d && !awaits; d = d->next) awaits = program->plans[d->source].eager;
+            if (awaits) plan->eager = changed = true;
+        }
+    }
+    if (!ta_start_cycles(compilation, program, started)) return false;
+    for (uint32_t s = 0; s < sources; ++s) {
+        ta_module_plan *plan = &program->plans[s];
+        if (!plan->eager) continue;
+        if (!ta_reserve_functions(program, program->function_count + 1)) return ta_limit(&place, "functions exceed compilation workspace");
+        uint32_t end = (uint32_t)compilation->sources[s].text.length;
+        program->functions[program->function_count++] = (ta_function){.source = s, .name = ta_text("import"),
+            .result_type = TA_DYNAMIC, .evaluator = TA_EVALUATOR_MODULE, .callable_kind = TA_JS_CALLABLE,
+            .async = true, .generator = true, .end = end, .text_end = end};
+        plan->evaluator = program->function_count;
+        plan->evaluated = program->binding_count + ++program->flag_count;
+    }
+    return true;
+}
+
+/* An import defer's module is evaluated when its namespace is first read, synchronously, so the
+ * modules with a top-level await its graph reaches are evaluated with its importer, in the defer's
+ * place (GatherAsynchronousTransitiveDependencies): each, found depth first, not looking past one
+ * with a top-level await, becomes a dependency of every module importing the "<name>#deferred"
+ * module, just before that import; the deferred namespace itself is there from the start. A module
+ * deferring itself does not depend on itself. */
+static bool ta_defer_async_dependencies(ta_compilation *compilation, ta_program *program)
+{
+    uint32_t sources = compilation->source_count;
+    bool *seen = NULL;
+    uint32_t *found = NULL;
+    struct ta_visit { uint32_t source; const ta_dependency *next; } *stack = NULL;
+    for (uint32_t d = 0; d < sources; ++d) {
+        if (!program->plans[d].deferred) continue;
+        ta_place place = {compilation, program->sources[d], d, 0};
+        if (seen == NULL) {
+            seen = ta_allocate(program->scratch, (size_t)sources + 1, _Alignof(bool));
+            found = ta_allocate(program->scratch, ((size_t)sources + 1) * sizeof *found, _Alignof(uint32_t));
+            stack = ta_allocate(program->scratch, ((size_t)sources + 1) * sizeof *stack, _Alignof(struct ta_visit));
+            if (!seen || !found || !stack) return ta_limit(&place, "imports exceed compilation workspace");
+        }
+        ta_zero(seen, sources);
+        uint32_t target = program->plans[d].deferred - 1, depth = 0, count = 0;
+        seen[target] = true;
+        if (program->plans[target].awaits) found[count++] = target;
+        else stack[depth++] = (struct ta_visit){target, program->plans[target].dependency};
+        while (depth) {
+            struct ta_visit *top = &stack[depth - 1];
+            if (!top->next) { --depth; continue; }
+            uint32_t next = top->next->source;
+            top->next = top->next->next;
+            if (seen[next]) continue;
+            seen[next] = true;
+            if (program->plans[next].awaits) found[count++] = next;
+            else stack[depth++] = (struct ta_visit){next, program->plans[next].dependency};
+        }
+        /* An import.defer() of it waits for them as an importer would: they are the deferred
+         * module's dependencies, so the promise its evaluator makes settles after theirs. */
+        const ta_dynamic_import *entry = program->dynamic_imports;
+        while (entry && entry->namespace != d) entry = entry->next;
+        for (uint32_t i = 0; entry && i < count; ++i) {
+            ta_dependency *added = ta_allocate(program->scratch, sizeof *added, _Alignof(ta_dependency));
+            if (!added) return ta_limit(&place, "imports exceed compilation workspace");
+            *added = (ta_dependency){.next = program->plans[d].dependency, .source = found[count - 1 - i]};
+            program->plans[d].dependency = added;
+        }
+        for (uint32_t importer = 0; count && importer < sources; ++importer) {
+            ta_module_plan *plan = &program->plans[importer];
+            for (ta_dependency *previous = NULL, *edge = plan->dependency; edge; previous = edge, edge = edge->next) {
+                if (edge->source != d) continue;
+                for (uint32_t i = count; i-- > 0;) {
+                    if (found[i] == importer) continue;
+                    ta_dependency *added = ta_allocate(program->scratch, sizeof *added, _Alignof(ta_dependency));
+                    if (!added) return ta_limit(&place, "imports exceed compilation workspace");
+                    *added = (ta_dependency){.next = edge, .source = found[i]};
+                    if (previous) previous->next = added;
+                    else plan->dependency = added;
+                    edge = added;
+                }
+                break;
+            }
+        }
+    }
     return true;
 }
 
@@ -1533,7 +2208,7 @@ bool ta_inventory(ta_compilation *compilation, ta_program *program, ta_tinyscrip
                 (ta_equal(fn->name, unit.export_name) || (unit.declare_name.length && ta_equal(fn->name, unit.declare_name))))
                 return ta_error(&at, "duplicate script export");
         }
-        if (!ta_reserve_functions(program, program->function_count + 2)) return ta_error(&at, "script entries exceed compilation workspace");
+        if (!ta_reserve_functions(program, program->function_count + 2)) return ta_limit(&at, "script entries exceed compilation workspace");
         program->wanted[unit.source] = true;
         uint32_t entry = program->function_count;
         ta_source_scan scan = {compilation, program, unit.source, {entry, entry + 1}, unit.declare_name.length ? 2u : 1u, 0, false};
@@ -1550,6 +2225,12 @@ bool ta_inventory(ta_compilation *compilation, ta_program *program, ta_tinyscrip
     }
     /* The modules a script's import() names, read after the scripts. */
     if (!ta_inventory_modules(&(ta_module_inventory){compilation, program, scanner, scripts_from})) return false;
+    /* A program with a top-level await evaluates its modules with the evaluate helper (ta_plan_async_start). */
+    bool top_level_await = false;
+    for (uint32_t i = 0; i < program->module_count; ++i) top_level_await |= program->plans[program->modules[i]].awaits;
+    uint32_t helper_from = program->module_count;
+    if (top_level_await && (!ta_evaluate_helper(compilation, program) ||
+        !ta_inventory_modules(&(ta_module_inventory){compilation, program, scanner, helper_from}))) return false;
     if (!ta_settle_early_errors(compilation, program)) return false;
     ta_place linking = {compilation, program->sources[request->entry_source], request->entry_source, 0};
     if (!ta_link_exports(&linking, program)) return false;
@@ -1563,9 +2244,11 @@ bool ta_inventory(ta_compilation *compilation, ta_program *program, ta_tinyscrip
                 ta_equal(program->imports[previous].name, item.name))
                 return ta_early_error(&place, "duplicate import");
     }
+    if (!ta_defer_async_dependencies(compilation, program)) return false;
     /* A top-level await makes the module steps an async body's, which the start calls (d-tla-settle). */
     bool awaits = false;
-    for (uint32_t i = 0; i < program->module_count; ++i) awaits = awaits || program->plans[program->modules[i]].awaits;
+    for (uint32_t i = 0; i < program->module_count; ++i)
+        awaits = awaits || (program->plans[program->modules[i]].awaits && ta_statically_reached(program, request, program->modules[i]));
     awaits = awaits && program->evaluate_modules;
     program->uses_promise = program->uses_promise || awaits;
     if (!ta_link_promise(compilation, program, scanner)) return false;
@@ -1583,6 +2266,7 @@ bool ta_inventory(ta_compilation *compilation, ta_program *program, ta_tinyscrip
             if (b->hoisted) b->type = TA_DYNAMIC; /* A cycle can observe undefined before the initializer. */
             else b->flag = program->binding_count + ++program->flag_count;
         }
+        if (awaits && program->evaluate_helper && !ta_plan_async_start(compilation, program)) return false;
         if (!ta_plan_dynamic_imports(compilation, program)) return false;
     }
     return true;
@@ -1592,13 +2276,14 @@ bool ta_inventory(ta_compilation *compilation, ta_program *program, ta_tinyscrip
 bool ta_inventory_closures(ta_compilation *compilation, ta_program *program)
 {
     program->definitions = program->function_count;
-    /* A module's top-level closures are made by what evaluates it: an import()'s evaluator, else the start. */
+    /* A module's top-level closures are made by what evaluates it: an import()'s evaluator (its steps'
+     * function when it has one, ta_deferred_evaluators), else the start. */
     for (uint32_t source = 0; source < compilation->source_count; ++source) {
         const ta_module_plan *plan = &program->plans[source];
         const ta_source_facts *facts = program->sources[source];
         if (!plan->evaluated || !facts) continue;
         for (uint32_t i = facts->closure_first; i < facts->closure_last && i < program->closure_count; ++i)
-            if (program->closures[i]->owner == TA_OWNER_MODULE) program->closures[i]->owner = plan->evaluator - 1;
+            if (program->closures[i]->owner == TA_OWNER_MODULE) program->closures[i]->owner = (plan->steps ? plan->steps : plan->evaluator) - 1;
     }
     for (uint32_t i = 0; i < program->closure_count; ++i) {
         ta_lexical *fn = program->closures[i];
@@ -1685,18 +2370,26 @@ ta_binding *ta_session_binding(const ta_place *place, ta_bytes name, ta_binding 
 
 /* Whether a closure's frame holds one of the names an arrow shares with its parent, or a class's
  * fields: class.fields, new.target, super.callee, super.home, this. */
+uint32_t ta_lexical_function(const ta_resolved_source *resolved, const ta_lexical *fn)
+{
+    /* A class's constructor has its class's source text (15.7.15): it is the function its
+     * parameters begin in (site), whose key is plain, so no function starts between them. */
+    if (fn->method && fn->site != 0 && (fn->source.callable_kind == TA_JS_CLASS || fn->source.callable_kind == TA_JS_DERIVED))
+        return ta_resolve_function_before(resolved, fn->site - 1);
+    return ta_resolve_function_of(resolved, fn->source.text_start, fn->source.text_end);
+}
+
 bool ta_lexical_uses(const ta_program *program, const ta_lexical *fn, ta_bytes name)
 {
     (void)program;
     unsigned uses = fn->frame_uses;
     if (ta_text_is(name, "class.fields")) {
-        if (fn->arrow) return (uses & TA_FRAME_SUPER_CALL) != 0;
+        if (fn->arrow || fn->eval_frame) return (uses & TA_FRAME_SUPER_CALL) != 0;
         for (const ta_class_field *f = fn->fields; f; f = f->next) if (f->kind == TA_FIELD_INSTANCE) return true;
         return false;
     }
-    if (fn->eval_frame && !fn->arrow)
-        return ta_text_is(name, "arguments") ? fn->arrow_arguments : ta_text_is(name, "new.target") && (uses & TA_FRAME_TARGET) != 0;
-    if (!fn->arrow) return false;
+    /* A direct eval's code uses its caller's frame as an arrow uses its function's. */
+    if (!fn->arrow && !fn->eval_frame) return false;
     if (ta_text_is(name, "new.target")) return (uses & (TA_FRAME_TARGET | TA_FRAME_SUPER_CALL)) != 0;
     if (ta_text_is(name, "super.callee")) return (uses & TA_FRAME_SUPER_CALL) != 0;
     if (ta_text_is(name, "super.home")) return (uses & TA_FRAME_SUPER_PROPERTY) != 0;

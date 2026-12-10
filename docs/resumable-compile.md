@@ -2,14 +2,16 @@
 
 Packet p4-resumable-compile, decision d-imports-through-protocol. Status: revised after a fresh
 agent's refutation of the first draft (347beb6a); what that review found, and what changed, is at
-the end.
+the end. Landed so far: the lookup table and request files (step 1), and discovery with
+`compile_begin`, `_run`, `_reply` and `_close` and the WAITING status (step 2, `src/discovery.c`,
+tested by `resumable_compile` in `tests/embedding/compiler.c`). Next: the callers move off `resolve` (step 3).
 
 ## Whom it serves, and who pays
 
 It serves the embedder that cannot answer a source lookup synchronously: a binding fetching
 modules over the network or from an asynchronous file system, and a program whose `import()`
 names its module only at run time (Pi's computed imports). Compile time and run time fetch
-modules the same way, through host protocol version 2. The CLI, the bench, the tests, the
+modules the same way, through the host protocol. The CLI, the bench, the tests, the
 replayer and `images.rb` pay a migration (the callback goes, with `!`). Nothing is paid per event
 or per session: the compile is not on the run loop, and images do not change.
 
@@ -91,14 +93,15 @@ The compilation becomes an object from `compile_begin` to `compile_close`:
 ## The API (each call takes at most three parameters)
 
 ```c
-/* Starts a compile; discovery's workspace and the request are borrowed until compile_close. */
-ta_tinyscript_status ta_tinyscript_compile_begin(ta_tinyscript_compiler *compiler,
-    const ta_tinyscript_compile_start *start, ta_tinyscript_compilation **compilation);
-/* Goes on: NOTIFY with each request frame (outcome.request its id, outcome.message the frame,
+/* Starts a compile; discovery's workspace and the request are borrowed until compile_close. A
+ * compiler the request names is reused. */
+ta_tinyscript_status ta_tinyscript_compile_begin(const ta_tinyscript_compile_start *start,
+    ta_tinyscript_compilation **compilation);
+/* Goes on: NOTIFY with each request frame (step.request its id, step.message the frame,
  * borrowed until the next call); WAITING when every request of the round is out and some is not
  * answered; DONE with the image in result; INVALID, LIMIT or UNSUPPORTED with a diagnostic. */
 ta_tinyscript_status ta_tinyscript_compile_run(ta_tinyscript_compilation *compilation,
-    ta_tinyscript_compile_result *result, ta_tinyscript_outcome *outcome);
+    ta_tinyscript_compile_result *result, ta_tinyscript_step *step);
 /* A [2, id, bytes] or [3, id, error] for a request in flight, borrowed until compile_close.
  * INVALID while the compile is paused on NOTIFY (run it first), for an unknown or answered id, or
  * for a malformed frame, as a realm's reply is. */
@@ -111,10 +114,9 @@ EFFECT means parked on one sync request. Its transitions: WAITING compile_reply 
 answer taken), compile_run → WAITING while answers are missing, and the round's next step once all
 are in.
 
-`ta_tinyscript_compile` and `ta_tinyscript_compile_with` stay for a closed world: every file is
-in the request, supplied sources and other files alike (a `package.json` is given as a request
-entry that is not a program source), and a name the request does not hold is missing. They drive
-the same two phases without stopping.
+`ta_tinyscript_compile` stays for a closed world: every file is in the request, supplied sources
+and other files alike (a `package.json` is given as a request entry that is not a program source),
+and a name the request does not hold is missing. It drives the same two phases without stopping.
 
 ## import() with a computed specifier (the packet's fifth step)
 

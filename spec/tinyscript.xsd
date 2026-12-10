@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="UTF-8"?><xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
   <xs:element name="tinyscript">
     <xs:complexType>
       <xs:sequence>
@@ -19,20 +19,18 @@
         <xs:element name="member-coverage"><xs:complexType><xs:sequence>
           <xs:element name="review" maxOccurs="unbounded"><xs:complexType><xs:attribute name="owner" use="required"/></xs:complexType></xs:element>
           <xs:element name="member" maxOccurs="unbounded"><xs:complexType><xs:simpleContent><xs:extension base="xs:string">
-            <xs:attribute name="area" default="builtins"/><xs:attribute name="path" use="required"/><xs:attribute name="getter-name"/><xs:attribute name="setter-name"/><xs:attribute name="static-length" type="xs:nonNegativeInteger"/><xs:attribute name="static-intrinsic"/><xs:attribute name="static-result"/><xs:attribute name="prototype-length" type="xs:nonNegativeInteger"/><xs:attribute name="status" use="required"><xs:simpleType><xs:restriction base="xs:string">
+            <xs:attribute name="area" default="builtins"/><xs:attribute name="path" use="required"/><xs:attribute name="getter-name"/><xs:attribute name="setter-name"/><xs:attribute name="static-length" type="xs:nonNegativeInteger"/><xs:attribute name="static-intrinsic"/><xs:attribute name="static-result"/><xs:attribute name="prototype-length" type="xs:nonNegativeInteger"/><xs:attribute name="same-as"/><xs:attribute name="status" use="required"><xs:simpleType><xs:restriction base="xs:string">
               <xs:enumeration value="partial"/><xs:enumeration value="implemented"/><xs:enumeration value="planned"/><xs:enumeration value="excluded"/>
             </xs:restriction></xs:simpleType></xs:attribute><xs:attribute name="evidence"/>
           </xs:extension></xs:simpleContent></xs:complexType></xs:element>
         </xs:sequence><xs:attribute name="catalog" use="required"/></xs:complexType></xs:element>
         <xs:element name="array-visitors"><xs:complexType><xs:sequence>
-          <xs:element name="species" type="xs:string"/>
           <xs:element name="method" maxOccurs="unbounded"><xs:complexType><xs:sequence>
             <xs:element name="initial" type="xs:string" minOccurs="0"/>
             <xs:element name="visit" type="xs:string" minOccurs="0"/>
             <xs:element name="finish" type="xs:string" minOccurs="0"/>
-            <xs:element name="body" type="xs:string" minOccurs="0"/><xs:element name="helpers" type="xs:string" minOccurs="0"/>
           </xs:sequence><xs:attribute name="name" use="required"/><xs:attribute name="result" use="required"/>
-          <xs:attribute name="holes" fixed="visit"/><xs:attribute name="reverse" type="xs:boolean"/><xs:attribute name="direct" type="xs:boolean"/><xs:attribute name="lowered" type="xs:boolean"/><xs:attribute name="native"/><xs:attribute name="path"/></xs:complexType></xs:element>
+          <xs:attribute name="holes" fixed="visit"/><xs:attribute name="reverse" type="xs:boolean"/><xs:attribute name="direct" type="xs:boolean"/><xs:attribute name="native"/><xs:attribute name="path"/></xs:complexType></xs:element>
         </xs:sequence></xs:complexType></xs:element>
         <xs:element name="number-members"><xs:complexType><xs:sequence>
           <xs:element name="constant" maxOccurs="unbounded"><xs:complexType><xs:attribute name="name" use="required"/><xs:attribute name="bits" use="required"/></xs:complexType></xs:element>
@@ -47,20 +45,12 @@
         </xs:sequence></xs:complexType></xs:element>
         <xs:element name="modules"><xs:complexType><xs:sequence><xs:element name="module" maxOccurs="unbounded"><xs:complexType><xs:simpleContent><xs:extension base="xs:string"><xs:attribute name="path" use="required"/><xs:attribute name="layer" use="required"/><xs:attribute name="needs" type="xs:string"/><xs:attribute name="uses" type="xs:string"/></xs:extension></xs:simpleContent></xs:complexType></xs:element></xs:sequence></xs:complexType></xs:element>
         <xs:element name="dependencies"><xs:complexType><xs:sequence><xs:element name="dependency" type="named-text" maxOccurs="unbounded"/></xs:sequence></xs:complexType></xs:element>
-        <xs:element name="api"><xs:complexType><xs:sequence><xs:element name="function" maxOccurs="unbounded"><xs:complexType><xs:simpleContent><xs:extension base="named-text"><xs:attribute name="header" type="xs:string"/><xs:attribute name="returns" type="xs:string"/></xs:extension></xs:simpleContent></xs:complexType></xs:element></xs:sequence></xs:complexType></xs:element>
         <xs:element name="host-protocol"><xs:complexType><xs:sequence>
-          <xs:element name="frame" maxOccurs="2"><xs:complexType><xs:simpleContent><xs:extension base="xs:string">
-            <xs:attribute name="kind" use="required"/>
-          </xs:extension></xs:simpleContent></xs:complexType></xs:element>
           <xs:element name="rule" type="xs:string" maxOccurs="unbounded"/>
-          <xs:element name="method" maxOccurs="unbounded"><xs:complexType><xs:simpleContent><xs:extension base="xs:string">
-            <xs:attribute name="name" use="required"/>
-            <xs:attribute name="arguments" use="required"/>
-            <xs:attribute name="result" use="required"/>
-          </xs:extension></xs:simpleContent></xs:complexType></xs:element>
         </xs:sequence>
-          <xs:attribute name="version" type="xs:unsignedByte" use="required"/>
+          <xs:attribute name="version" type="xs:positiveInteger" use="required"/>
           <xs:attribute name="encoding" use="required" fixed="CBOR"/>
+          <xs:attribute name="specification" type="xs:anyURI" use="required"/>
         </xs:complexType></xs:element>
         <xs:element name="type-names"><xs:complexType><xs:sequence>
           <xs:element name="atom" maxOccurs="unbounded"><xs:complexType>
@@ -81,13 +71,23 @@
             <xs:attribute name="source" use="required"/><xs:attribute name="spec" type="xs:anyURI" use="required"/>
           </xs:complexType></xs:element>
           <xs:element name="intrinsic-object" minOccurs="0" maxOccurs="unbounded"><xs:complexType>
-            <xs:attribute name="name" use="required"/><xs:attribute name="spec" type="xs:anyURI" use="required"/>
+            <xs:attribute name="name" use="required"/><xs:attribute name="spec" type="xs:anyURI" use="required"/><xs:attribute name="function-name" type="xs:string" use="required"/><xs:attribute name="length" type="xs:unsignedByte" use="required"/><xs:attribute name="result-kind" type="xs:string"/><xs:attribute name="owner" type="xs:string"/>
           </xs:complexType></xs:element>
         </xs:sequence></xs:complexType></xs:element>
         <xs:element name="native-abi"><xs:complexType><xs:sequence>
           <xs:element name="entry" maxOccurs="unbounded"><xs:complexType>
             <xs:attribute name="id" type="xs:positiveInteger" use="required"/>
             <xs:attribute name="name" use="required"/>
+            <xs:attribute name="restartable" type="xs:boolean"/>
+            <xs:attribute name="proxy">
+              <xs:simpleType>
+                <xs:restriction base="xs:token">
+                  <xs:enumeration value="keep"/>
+                  <xs:enumeration value="iterator"/>
+                  <xs:enumeration value="own"/>
+                </xs:restriction>
+              </xs:simpleType>
+            </xs:attribute>
           </xs:complexType></xs:element>
         </xs:sequence></xs:complexType></xs:element>
         <xs:element name="well-known-symbols"><xs:complexType><xs:sequence>
@@ -117,7 +117,7 @@
         <xs:element name="wasm-intrinsics"><xs:complexType><xs:sequence>
           <xs:element name="intrinsic" maxOccurs="unbounded"><xs:complexType>
             <xs:attribute name="coerce-hint"/><xs:attribute name="coerce-mask" type="xs:unsignedByte"/>
-            <xs:attribute name="preserves-intrinsics" type="xs:boolean"/><xs:attribute name="id" type="xs:unsignedByte" use="required"/>
+            <xs:attribute name="preserves-intrinsics" type="xs:boolean"/><xs:attribute name="privileged" type="xs:boolean"/><xs:attribute name="id" type="xs:unsignedShort" use="required"/>
             <xs:attribute name="name" use="required"/>
             <xs:attribute name="method"/>
             <xs:attribute name="member"/><xs:attribute name="result-kind"/><xs:attribute name="function-length" type="xs:nonNegativeInteger"/>
@@ -180,7 +180,29 @@
             </xs:complexType></xs:element>
             <xs:any processContents="skip" maxOccurs="unbounded"/>
           </xs:sequence><xs:attribute name="name" use="required"/><xs:attribute name="parameters" use="required"/><xs:attribute name="result" use="required"/><xs:attribute name="replaces"/></xs:complexType></xs:element>
-        </xs:sequence></xs:complexType></xs:element>
+        <xs:element name="rewrites" minOccurs="0">
+    <xs:annotation><xs:documentation>Declarative local IR rewrite rules (docs/ir.md): matched bottom-up over ta_ir and compiled by spec/ir-rewrite.xsl into build/ir-rewrite.inc.</xs:documentation></xs:annotation>
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element name="rewrite" minOccurs="0" maxOccurs="unbounded">
+          <xs:complexType>
+            <xs:sequence>
+              <xs:element name="about" type="xs:string"/>
+              <xs:element name="match" type="ir-rewrite-match"/>
+              <xs:element name="replace">
+                <xs:complexType>
+                  <xs:attribute name="call" type="xs:string"/>
+                  <xs:attribute name="args" type="xs:string"/>
+                  <xs:attribute name="splice" type="xs:string"/>
+                </xs:complexType>
+              </xs:element>
+            </xs:sequence>
+            <xs:attribute name="name" type="xs:string" use="required"/>
+          </xs:complexType>
+        </xs:element>
+      </xs:sequence>
+    </xs:complexType>
+  </xs:element></xs:sequence></xs:complexType></xs:element>
         <xs:element name="estree"><xs:annotation><xs:documentation>The ESTree projection (d-estree, d-ir-generated): the ESTree types with their properties, and for each grammar symbol or named rule a map of variants, each writing its node as an object of a type with properties drawn from the tree. spec/estree.xq generates build/estree.inc from it and checks its symbols and fields against the grammars; validate.xq checks its types, properties and rules.</xs:documentation></xs:annotation><xs:complexType><xs:sequence>
           <xs:element name="about" type="xs:string"/>
           <xs:element name="type" maxOccurs="unbounded"><xs:complexType><xs:attribute name="name" use="required"/><xs:attribute name="properties" use="required"/></xs:complexType></xs:element>
@@ -295,4 +317,14 @@
     <xs:attributeGroup ref="estree-condition"/>
   </xs:complexType>
   <xs:complexType name="named-text"><xs:simpleContent><xs:extension base="xs:string"><xs:attribute name="name" use="required"/></xs:extension></xs:simpleContent></xs:complexType>
-</xs:schema>
+<xs:complexType name="ir-rewrite-match">
+    <xs:sequence>
+      <xs:element name="child" type="ir-rewrite-match" minOccurs="0" maxOccurs="unbounded"/>
+    </xs:sequence>
+    <xs:attribute name="kind" type="xs:string"/>
+    <xs:attribute name="opcode" type="xs:string"/>
+    <xs:attribute name="intrinsic" type="xs:string"/>
+    <xs:attribute name="type" type="xs:string"/>
+    <xs:attribute name="pure" type="xs:boolean"/>
+    <xs:attribute name="bind" type="xs:string"/>
+  </xs:complexType></xs:schema>

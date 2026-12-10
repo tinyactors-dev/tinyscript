@@ -10,7 +10,7 @@ typedef struct {
 } ta_control;
 
 typedef struct {
-    ta_tinyscript_module *module;
+    const ta_tinyscript_module *module;
     ta_prepared_function *function;
     ta_instruction *instructions;
     uint8_t *jump_top; /* Temporary destinations grow down in the reserved instruction space. */
@@ -19,6 +19,7 @@ typedef struct {
     uint32_t value_count;
     uint32_t control_count;
     uint32_t count;
+    bool writes_memory; /* The body stores to linear memory. */
 } ta_validation;
 
 uint8_t ta_byte(ta_input *input)
@@ -149,7 +150,7 @@ static bool ta_decode_types(ta_input *input, ta_tinyscript_module *module, ta_ar
     module->types = ta_allocate(arena, module->type_count * sizeof *module->types, _Alignof(ta_type));
     if (module->type_count && !module->types) return false;
     for (uint32_t index = 0; index < module->type_count; ++index) {
-        ta_type *type = &module->types[index];
+        ta_type *type = &ta_preparing_types(module)[index];
         if (ta_byte(input) != 0x60) return false;
         uint32_t count = ta_unsigned(input);
         if (count > TA_LITERAL_FIELDS + 1) return false;
@@ -173,7 +174,9 @@ static bool ta_decode_types(ta_input *input, ta_tinyscript_module *module, ta_ar
 static bool ta_reserve_functions(ta_tinyscript_module *module, uint32_t count, ta_arena *arena)
 {
     size_t bytes = (size_t)count * sizeof *module->functions;
-    ta_prepared_function *table = module->functions;
+    /* A declaration of a byte takes a whole record. */
+    if (bytes > module->decoding_need) module->decoding_need = bytes;
+    ta_prepared_function *table = ta_preparing_functions(module);
     uint32_t kept = module->function_count;
     if (table && (const uint8_t *)(table + kept) == arena->data + arena->used) {
         if (count - kept > (arena->capacity - arena->used) / sizeof *table) return false;
@@ -194,14 +197,26 @@ static bool ta_decode_imports(ta_input *input, ta_tinyscript_module *module, ta_
     module->import_count = ta_unsigned(input);
     if (module->import_count > TA_ALL_INTRINSICS + TA_LITERAL_FIELDS ||
         !ta_reserve_functions(module, module->import_count, arena)) return false;
+    uint32_t hint = 0;
     for (uint32_t index = 0; index < module->import_count; ++index) {
         if (!ta_equal(ta_read_name(input), ta_text("tinyscript"))) return false;
         ta_bytes name = ta_read_name(input);
-        uint32_t intrinsic = 0;
-        while (intrinsic < TA_ALL_INTRINSICS && !ta_equal(name, ta_text(ta_intrinsics[intrinsic].name)))
-            ++intrinsic;
+        uint32_t intrinsic = TA_ALL_INTRINSICS;
+        if (name.length > 0) {
+            uint8_t first = name.data[0];
+            for (uint32_t step = 0; step < TA_ALL_INTRINSICS; ++step) {
+                uint32_t candidate = hint + step;
+                if (candidate >= TA_ALL_INTRINSICS) candidate -= TA_ALL_INTRINSICS;
+                if ((uint8_t)ta_intrinsics[candidate].name[0] == first &&
+                    ta_equal(name, ta_text(ta_intrinsics[candidate].name))) {
+                    intrinsic = candidate;
+                    hint = candidate + 1u < TA_ALL_INTRINSICS ? candidate + 1u : 0u;
+                    break;
+                }
+            }
+        }
         if (intrinsic == TA_ALL_INTRINSICS || ta_byte(input) != 0) return false;
-        module->imports[index] = (uint8_t)intrinsic;
+        module->imports[index] = (uint16_t)intrinsic;
         uint32_t type_index = ta_unsigned(input);
         if (type_index >= module->type_count) return false;
         const ta_type *type = &module->types[type_index];
@@ -223,8 +238,8 @@ static bool ta_decode_imports(ta_input *input, ta_tinyscript_module *module, ta_
             !ta_equal((ta_bytes){type->arguments, type->count},
                       (ta_bytes){ta_signatures[expected].arguments, ta_signatures[expected].count}))
             return false;
-        module->functions[index].type = type;
-        module->functions[index].name = name;
+        ta_preparing_functions(module)[index].type = type;
+        ta_preparing_functions(module)[index].name = name;
     }
     module->function_count = module->import_count;
     return true;
@@ -241,7 +256,7 @@ static bool ta_decode_functions(ta_input *input, ta_tinyscript_module *module, t
     for (uint32_t index = module->import_count; index < module->function_count; ++index) {
         uint32_t type = ta_unsigned(input);
         if (type >= module->type_count || module->types[type].count > TA_MAX_PARAMETERS) return false;
-        module->functions[index].type = &module->types[type];
+        ta_preparing_functions(module)[index].type = &module->types[type];
     }
     return true;
 }
@@ -261,13 +276,14 @@ static bool ta_decode_tables(ta_input *input, ta_tinyscript_module *module, ta_a
         uint32_t size = ta_unsigned(input);
         if (limits > 1 || (limits == 1 && ta_unsigned(input) < size) || input->failed ||
             size > (arena->capacity - arena->used) / sizeof(uint32_t)) return false;
-        ta_funcref_table *table = &module->tables[i];
+        ta_funcref_table *table = &ta_preparing_tables(module)[i];
         table->length = size;
         table->slots = NULL;
         if (size) {
-            table->slots = ta_allocate(arena, (size_t)size * sizeof(uint32_t), _Alignof(uint32_t));
-            if (table->slots == NULL) return false;
-            ta_zero(table->slots, (size_t)size * sizeof(uint32_t));
+            uint32_t *slots = ta_allocate(arena, (size_t)size * sizeof(uint32_t), _Alignof(uint32_t));
+            if (slots == NULL) return false;
+            ta_zero(slots, (size_t)size * sizeof(uint32_t));
+            table->slots = slots;
         }
     }
     return true;
@@ -285,7 +301,7 @@ static bool ta_decode_elements(ta_input *input, ta_tinyscript_module *module)
         if (ta_byte(input) != TA_OP_END) return false;
         if ((flags & 2) && ta_byte(input) != (flags == 2 ? 0 : 0x70)) return false;
         uint32_t count = ta_unsigned(input);
-        ta_funcref_table *table = &module->tables[index];
+        ta_funcref_table *table = &ta_preparing_tables(module)[index];
         if (offset > table->length || count > table->length - offset) return false;
         for (uint32_t j = 0; j < count; ++j) {
             uint8_t opcode = flags & 4 ? ta_byte(input) : 0xd2;
@@ -297,23 +313,32 @@ static bool ta_decode_elements(ta_input *input, ta_tinyscript_module *module)
             } else if (opcode != 0xd0 || ta_byte(input) != 0x70) return false;
             if ((flags & 4) && ta_byte(input) != TA_OP_END) return false;
             if (input->failed) return false;
-            table->slots[offset + j] = slot;
+            ((uint32_t *)(uintptr_t)table->slots)[offset + j] = slot; /* Its slots, which ta_decode_tables allocated. */
         }
     }
     return !input->failed;
 }
 
-static bool ta_decode_exports(ta_input *input, ta_tinyscript_module *module)
+/* The exports, each function's name in the module's export index: a table of at least twice their
+ * count, so a probe ends at an empty slot. */
+static bool ta_decode_exports(ta_input *input, ta_tinyscript_module *module, ta_arena *arena)
 {
     uint32_t count = ta_unsigned(input);
     if (count > module->function_count - module->import_count + 2u) return false; /* Each function once, memory, the tag. */
+    uint32_t capacity = 4;
+    while (capacity < 2 * (uint64_t)count) capacity *= 2;
+    size_t bytes = (size_t)capacity * sizeof(uint32_t);
+    if (bytes > module->decoding_need) module->decoding_need = bytes;
+    uint32_t *exports = ta_allocate(arena, bytes, _Alignof(uint32_t));
+    if (!exports) return false;
+    ta_zero(exports, bytes);
+    module->export_index = exports;
+    module->export_mask = capacity - 1;
     for (uint32_t export_index = 0; export_index < count; ++export_index) {
         ta_bytes name = ta_read_name(input);
         uint8_t kind = ta_byte(input);
         uint32_t index = ta_unsigned(input);
-        if (name.length == 0) return false;
-        for (uint32_t other = module->import_count; other < module->function_count; ++other)
-            if (ta_equal(module->functions[other].name, name)) return false;
+        if (name.length == 0 || ta_find_export(module, name)) return false;
         if (ta_equal(name, ta_text("tinyscript.exception"))) {
             if (kind != 4 || module->exception_tag || index >= module->tag_count ||
                 module->tags[index]->count != 1 || module->tags[index]->arguments[0] != TA_I64) return false;
@@ -329,7 +354,10 @@ static bool ta_decode_exports(ta_input *input, ta_tinyscript_module *module)
             return false;
         if (index < module->import_count || index >= module->function_count ||
             module->functions[index].name.length != 0) return false;
-        module->functions[index].name = name;
+        ta_preparing_functions(module)[index].name = name;
+        uint32_t slot = ta_export_hash(name) & module->export_mask;
+        while (exports[slot]) slot = (slot + 1) & module->export_mask;
+        exports[slot] = index + 1;
     }
     return true;
 }
@@ -436,7 +464,7 @@ static bool ta_validate_instruction(ta_validation *state, ta_instruction *instru
         uint8_t lane = ta_memory_ops[opcode - TA_OP_I32_LOAD].lane;
         if (!state->module->memory_declared) return false;
         if (opcode >= TA_OP_I32_STORE) {
-            state->module->memory_writable = true;
+            state->writes_memory = true;
             return ta_pop_type(state, lane) && ta_pop_type(state, TA_BOOLEAN);
         }
         return ta_pop_type(state, TA_BOOLEAN) && ta_push_type(state, lane);
@@ -458,33 +486,9 @@ static bool ta_validate_instruction(ta_validation *state, ta_instruction *instru
         case TA_OP_TRY_TABLE: case TA_OP_UNREACHABLE: case TA_OP_BLOCK: case TA_OP_LOOP: case TA_OP_IF:
         case TA_OP_ELSE: case TA_OP_END: case TA_OP_BR: case TA_OP_BR_IF: case TA_OP_BR_TABLE: case TA_OP_RETURN:
             return ta_control_instruction(state, instruction);
-        case TA_OP_CALL: {
+        case TA_OP_CALL:
             if (argument >= state->module->function_count) return false;
-            if (argument < state->module->import_count) {
-                switch (state->module->imports[argument]) {
-                    case TA_INTRINSIC_NUMBER_INT32: instruction->register_opcode = TA_REG_TO_INT32; break;
-                    case TA_INTRINSIC_NUMBER_CASE_INDEX: instruction->register_opcode = TA_REG_CASE_INDEX; break;
-                    case TA_INTRINSIC_NUMBER_REMAINDER: instruction->register_opcode = TA_REG_REMAINDER; break;
-                    case TA_INTRINSIC_READ_INTRINSIC_BINDING: instruction->register_opcode = TA_REG_INTRINSIC_BINDING; break;
-                    case TA_INTRINSIC_CALL_UNARY: instruction->register_opcode = TA_REG_CALL_UNARY; break;
-                    case TA_INTRINSIC_VALUE_ADD: instruction->register_opcode = TA_REG_VALUE_ADD; break;
-                    case TA_INTRINSIC_VALUE_ARITHMETIC: instruction->register_opcode = TA_REG_VALUE_ARITHMETIC; break;
-                    case TA_INTRINSIC_VALUE_RELATIONAL: instruction->register_opcode = TA_REG_VALUE_RELATIONAL; break;
-                    case TA_INTRINSIC_VALUE_NUMBER: instruction->register_opcode = TA_REG_BOX_NUMBER; break;
-                    case TA_INTRINSIC_VALUE_DEFAULT: instruction->register_opcode = TA_REG_DEFAULT; break;
-                    case TA_INTRINSIC_VALUE_NUMERIC_PLUS: case TA_INTRINSIC_VALUE_TO_NUMBER: instruction->register_opcode = TA_REG_TO_NUMBER; break;
-                    case TA_INTRINSIC_VALUE_READ_FIELD: instruction->register_opcode = TA_REG_VALUE_FIELD_READ; break;
-                    case TA_INTRINSIC_OBJECT_READ_FIELD: instruction->register_opcode = TA_REG_FIELD_READ; break;
-                    case TA_INTRINSIC_MAP_GET: instruction->register_opcode = TA_REG_MAP_GET; break;
-                    case TA_INTRINSIC_MAP_HAS: instruction->register_opcode = TA_REG_MAP_HAS; break;
-                    case TA_INTRINSIC_ITER_STEP: instruction->register_opcode = TA_REG_ITER_STEP; break;
-                    case TA_INTRINSIC_ARRAY_WRITE: instruction->register_opcode = TA_REG_ARRAY_WRITE; break;
-                    case TA_INTRINSIC_ARRAY_READ: instruction->register_opcode = TA_REG_ARRAY_READ; break;
-                    default: break;
-                }
-            }
             return ta_validate_call(state, state->module->functions[argument].type);
-        }
         case TA_OP_CALL_INDIRECT:
             return argument < state->module->type_count && instruction->table_index < state->module->table_count &&
                 ta_pop_type(state, TA_BOOLEAN) && ta_validate_call(state, &state->module->types[argument]);
@@ -619,8 +623,7 @@ static bool ta_decode_instruction(ta_input *input, ta_validation *state, ta_aren
 {
     uint8_t opcode = ta_byte(input);
     if (ta_instructions[opcode].name == NULL) return false;
-    ta_instruction instruction = {.opcode = opcode, .target = TA_NO_TARGET,
-                                  .starts_empty = state->value_count == 0};
+    ta_instruction instruction = {.opcode = opcode, .target = TA_NO_TARGET};
     switch (ta_instructions[opcode].operand) {
         case TA_LABELS:
             if (!ta_decode_jump_table(input, state, &instruction)) return false;
@@ -662,10 +665,10 @@ static uint32_t ta_label_destination(const ta_validation *state, uint32_t openin
     return label->opcode == TA_OP_LOOP ? opening + 1 : label->block_end;
 }
 
-static bool ta_decode_body(ta_input *input, ta_validation *state, ta_arena *arena)
+/* A function body's locals: their types, exactly as many as it declares; the runs are read once to
+ * count them. */
+static bool ta_decode_locals(ta_input *input, ta_prepared_function *function, ta_arena *arena)
 {
-    ta_prepared_function *function = state->function;
-    /* Its locals' types, exactly as many as it declares: the runs are read once to count them. */
     size_t start = input->position;
     uint32_t runs = ta_unsigned(input), total = function->type->count;
     if (runs > TA_MAX_LOCALS) return false;
@@ -679,15 +682,23 @@ static bool ta_decode_body(ta_input *input, ta_validation *state, ta_arena *aren
     input->position = start;
     function->local_types = types;
     function->local_count = function->type->count;
+    function->root_count = function->frame_width = function->local_count;
     ta_copy(types, function->type->arguments, function->type->count);
     runs = ta_unsigned(input);
     for (uint32_t run = 0; run < runs; ++run) {
         uint32_t count = ta_unsigned(input);
         uint8_t type = ta_byte(input);
         while (count-- != 0) types[function->local_count++] = type;
+        function->root_count = function->local_count;
         function->frame_width = function->local_count;
     }
-    if (input->failed) return false;
+    return !input->failed;
+}
+
+/* A function body's instructions, after its locals. */
+static bool ta_decode_body(ta_input *input, ta_validation *state, ta_arena *arena)
+{
+    ta_prepared_function *function = state->function;
     size_t capacity = input->bytes.length - input->position;
     if (capacity > UINT32_MAX || capacity > SIZE_MAX / sizeof(ta_instruction)) return false;
     size_t mark = arena->used;
@@ -713,7 +724,6 @@ static bool ta_decode_body(ta_input *input, ta_validation *state, ta_arena *aren
         for (uint32_t j = 0; j <= op->argument; ++j) {
             ta_jump dest = op->jumps[j];
             dest.target = ta_label_destination(state, dest.target);
-            state->instructions[dest.target].block_entry = true;
             packed_jumps[j] = dest;
         }
         op->jumps = packed_jumps;
@@ -723,10 +733,8 @@ static bool ta_decode_body(ta_input *input, ta_validation *state, ta_arena *aren
         ta_handler *packed = (ta_handler *)(void *)packed_jumps;
         ta_copy(packed, function->handlers, function->handler_count * sizeof *packed);
         function->handlers = packed;
-        for (uint32_t i = 0; i < function->handler_count; ++i) {
+        for (uint32_t i = 0; i < function->handler_count; ++i)
             packed[i].target = ta_label_destination(state, packed[i].target);
-            state->instructions[packed[i].target].block_entry = true;
-        }
     }
     arena->used -= (capacity - state->count) * sizeof(ta_instruction) - jump_bytes;
     if (arena->used < mark) return false;
@@ -740,13 +748,75 @@ static bool ta_decode_code(ta_input *input, ta_tinyscript_module *module, ta_are
     uint32_t count = ta_unsigned(input);
     if (module->function_count < module->import_count || count != module->function_count - module->import_count)
         return false;
+    module->bodies = ta_allocate(arena, (count ? count : 1) * sizeof *module->bodies, _Alignof(ta_bytes));
+    if (module->bodies == NULL) return false;
+    /* The locals now; the instructions once tinyscript.bc says which functions run without them
+     * (ta_decode_bodies). */
     for (uint32_t index = module->import_count; index < module->function_count; ++index) {
         uint32_t length = ta_unsigned(input);
         ta_input body = {ta_slice(input, length), 0, false};
-        ta_validation state = {.module = module, .function = &module->functions[index]};
-        module->decoding_length = length;
-        if (input->failed || !ta_decode_body(&body, &state, arena)) return false;
+        module->decoding_need = (size_t)length + TA_MAX_LOCALS; /* A run's count can name thousands in a few bytes. */
+        if (input->failed || !ta_decode_locals(&body, &ta_preparing_functions(module)[index], arena)) return false;
+        ta_preparing_bodies(module)[index - module->import_count] = (ta_bytes){body.bytes.data + body.position, length - body.position};
     }
+    return true;
+}
+
+/* A function's instructions, decoded and validated on first need; nothing for one already decoded. */
+static bool ta_decode_pending(ta_tinyscript_module *module, uint32_t index, ta_arena *arena)
+{
+    ta_bytes *pending = &ta_preparing_bodies(module)[index - module->import_count];
+    if (pending->data == NULL) return true;
+    ta_input body = {*pending, 0, false};
+    ta_validation state = {.module = module, .function = &ta_preparing_functions(module)[index]};
+    module->decoding_need = (pending->length + 1) * sizeof(ta_instruction);
+    if (!ta_decode_body(&body, &state, arena)) return false;
+    module->memory_writable |= state.writes_memory;
+    *pending = (ta_bytes){0};
+    return true;
+}
+
+/* Marks in listed the functions tinyscript.bc carries register code for. A malformed section marks
+ * what it reached: its loader refuses it later. */
+static void ta_bc_listed(const ta_tinyscript_module *module, uint8_t *listed)
+{
+    ta_input input = {module->bc_records, 0, false};
+    uint32_t defined_count = module->function_count - module->import_count;
+    uint32_t entry_count = ta_unsigned(&input);
+    for (uint32_t entry = 0; entry < entry_count && !input.failed; ++entry) {
+        uint32_t fields[9]; /* The header ta_load_bc_section reads; the last two, suspended_width and dropped lanes, unused here. */
+        for (uint32_t k = 0; k < 9u; ++k) fields[k] = ta_unsigned(&input);
+        uint32_t def_index = fields[0], const_count = fields[2], op_count = fields[3], arg_count = fields[4];
+        uint32_t handler_count = fields[5], pool_count = fields[6];
+        if (input.failed || def_index >= defined_count || handler_count > op_count) return;
+        listed[def_index] = 1;
+        input.position += ((size_t)const_count + pool_count) * 8u + (size_t)op_count * 8u + (size_t)arg_count;
+        if (input.position > input.bytes.length) return;
+        for (uint32_t k = 0; k < handler_count * 3u; ++k) ta_unsigned(&input);
+        input.position += handler_count * 2u;
+        if (input.position > input.bytes.length) return;
+    }
+}
+
+/* The instructions of every function without register code, and of those prepare.c reads as
+ * patterns: the dispatch and each table's slot 1 (ta_plain_dispatch). A function with register code
+ * keeps its body undecoded unless its loader declines it (ta_prepare_module). */
+static bool ta_decode_bodies(ta_tinyscript_module *module, ta_arena *arena)
+{
+    uint32_t defined_count = module->function_count - module->import_count;
+    if (defined_count == 0) return true;
+    uint8_t *listed = ta_allocate(arena, defined_count, 1);
+    if (listed == NULL) return false;
+    ta_zero(listed, defined_count);
+    if (module->bc_records.length) ta_bc_listed(module, listed);
+    if (module->dispatch > module->import_count && module->dispatch <= module->function_count)
+        listed[module->dispatch - 1 - module->import_count] = 0;
+    for (uint32_t t = 0; t < module->table_count; ++t) {
+        uint32_t entry = module->tables[t].length > 1 ? module->tables[t].slots[1] : 0;
+        if (entry > module->import_count && entry <= module->function_count) listed[entry - 1 - module->import_count] = 0;
+    }
+    for (uint32_t def = 0; def < defined_count; ++def)
+        if (!listed[def] && !ta_decode_pending(module, module->import_count + def, arena)) return false;
     return true;
 }
 
@@ -754,28 +824,10 @@ static bool ta_custom_section(ta_input *section, ta_tinyscript_module *module)
 {
     ta_bytes name = ta_read_name(section);
     if (section->failed) return false;
-    if (ta_equal(name, ta_text("tinyscript.array-visitor"))) {
-        uint8_t version = ta_byte(section); /* 1: five parameters; 2: the wide form (d-visitor-version). */
-        if (module->array_visitor || (version != 1 && version != 2)) return false;
-        module->array_visitor_version = version;
-        uint32_t index = ta_unsigned(section);
-        if (index == UINT32_MAX) return false;
-        module->array_visitor = index + 1;
-        return !section->failed && section->position == section->bytes.length;
-    }
-    if (ta_equal(name, ta_text("tinyscript.promise"))) {
-        /* Version 1: the promise driver's index; version 2: then the async generator driver's. */
-        uint8_t version = ta_byte(section);
-        if (module->promise_driver || (version != 1 && version != 2)) return false;
-        uint32_t index = ta_unsigned(section);
-        if (index == UINT32_MAX) return false;
-        module->promise_driver = index + 1;
-        if (version == 2) {
-            index = ta_unsigned(section);
-            if (index == UINT32_MAX) return false;
-            module->async_generator_driver = index + 1;
-        }
-        return !section->failed && section->position == section->bytes.length;
+    if (ta_equal(name, ta_text("tinyscript.modules"))) {
+        if (module->module_texts.data || ta_byte(section) != 1) return false;
+        module->module_texts = ta_slice(section, section->bytes.length - section->position);
+        return !section->failed;
     }
     if (ta_equal(name, ta_text("tinyscript.sources"))) {
         if (module->source_records.data || ta_byte(section) != 1) return false;
@@ -812,7 +864,8 @@ static bool ta_custom_section(ta_input *section, ta_tinyscript_module *module)
     }
     if (ta_equal(name, ta_text("tinyscript.functions"))) {
         module->callable_version = ta_byte(section);
-        if (module->callable_records.data || module->callable_version < 1 || module->callable_version > 2) return false;
+        /* 2: each callable's argument reach follows its name, as the compiler writes it. */
+        if (module->callable_records.data || module->callable_version != 2) return false;
         module->callable_records = ta_slice(section, section->bytes.length - section->position);
         return !section->failed && module->callable_records.length != 0;
     }
@@ -841,6 +894,17 @@ static bool ta_custom_section(ta_input *section, ta_tinyscript_module *module)
         module->position_records = ta_slice(section, section->bytes.length - section->position);
         ta_throw_position probe = {.function = UINT32_MAX};
         return !section->failed && ta_find_position(module->position_records, &probe);
+    }
+    if (ta_equal(name, ta_text("tinyscript.bc"))) {
+        if (module->bc_records.data || ta_byte(section) != 1) return false;
+        module->bc_records = ta_slice(section, section->bytes.length - section->position);
+        return !section->failed && module->bc_records.length != 0;
+    }
+    if (ta_equal(name, ta_text("tinyscript.bc-positions"))) {
+        if (module->bc_position_records.data || ta_byte(section) != 1) return false;
+        module->bc_position_records = ta_slice(section, section->bytes.length - section->position);
+        ta_throw_position probe = {.function = UINT32_MAX};
+        return !section->failed && ta_find_position(module->bc_position_records, &probe);
     }
     if (ta_equal(name, ta_text("tinyscript.session-variables"))) {
         if (module->session_variable_records.data || ta_byte(section) != 1) return false;
@@ -930,7 +994,7 @@ static bool ta_decode_globals(ta_input *input, ta_tinyscript_module *module, ta_
             default: return false;
         }
         if (ta_byte(input) != TA_OP_END || input->failed) return false;
-        module->globals[i] = (ta_global){value, writable ? ++module->mutable_globals : 0, type};
+        ta_preparing_globals(module)[i] = (ta_global){value, writable ? ++module->mutable_globals : 0, type};
     }
     return !input->failed;
 }
@@ -946,7 +1010,7 @@ static bool ta_decode_module(ta_input *input, ta_tinyscript_module *module, ta_a
         uint32_t length = ta_unsigned(input);
         ta_input section = {ta_slice(input, length), 0, false};
         if (input->failed) return false;
-        module->decoding_length = length;
+        module->decoding_need = ((size_t)length + 1) * sizeof(ta_instruction);
         if (kind == 0) {
             if (!ta_custom_section(&section, module)) return false;
             continue;
@@ -977,18 +1041,19 @@ static bool ta_decode_module(ta_input *input, ta_tinyscript_module *module, ta_a
                 if (count > (section.bytes.length - section.position) / 2 ||
                     count > (arena->capacity - arena->used) / sizeof *module->tags) return false;
                 module->tag_count = count;
-                module->tags = ta_allocate(arena, count * sizeof *module->tags, _Alignof(const ta_type *));
-                if (count && !module->tags) return false;
+                const ta_type **tags = ta_allocate(arena, count * sizeof *tags, _Alignof(const ta_type *));
+                if (count && !tags) return false;
+                module->tags = tags;
                 for (uint32_t i = 0; i < count; ++i) {
                     if (ta_byte(&section) != 0) return false;
                     uint32_t type = ta_unsigned(&section);
                     if (type >= module->type_count || module->types[type].result != TA_VOID) return false;
-                    module->tags[i] = &module->types[type];
+                    tags[i] = &module->types[type];
                 }
                 break;
             }
             case 6: if (!ta_decode_globals(&section, module, arena)) return false; break;
-            case 7: if (!ta_decode_exports(&section, module)) return false; break;
+            case 7: if (!ta_decode_exports(&section, module, arena)) return false; break;
             case 8: {
                 uint32_t start = ta_unsigned(&section);
                 if (start < module->import_count || start >= module->function_count) return false;
@@ -1007,7 +1072,8 @@ static bool ta_decode_module(ta_input *input, ta_tinyscript_module *module, ta_a
         }
         if (section.failed || section.position != section.bytes.length) return false;
     }
-    return (code || module->function_count == module->import_count) && !input->failed && ta_finish_abi(module) &&
+    return (code || module->function_count == module->import_count) && !input->failed &&
+        (!code || ta_decode_bodies(module, arena)) && ta_finish_abi(module) &&
         ta_bind_source_text(module, arena) && ta_prepare_layouts(module, arena);
 }
 
@@ -1115,10 +1181,456 @@ static bool ta_index_namespaces(ta_tinyscript_module *module, ta_arena *arena)
     return true;
 }
 
-ta_tinyscript_status ta_tinyscript_prepare(const ta_tinyscript_prepare_request *request,
-                                          ta_tinyscript_prepare_result *result)
+typedef struct {
+    ta_prepared_function *function;
+    const ta_bc_op *ops;
+    double *constants;
+    double *pool;
+    uint32_t root_count;
+    uint32_t constant_count;
+    uint32_t constant_capacity;
+    uint32_t pool_count;
+    uint32_t pool_capacity;
+    uint32_t op_count;
+    uint32_t arg_count;
+    uint32_t dispatch_arity;
+    bool usable;
+} ta_bc_load_state;
+
+static uint16_t ta_read_u16_le(ta_input *input)
 {
-    return ta_prepare_module(&(ta_prepare_call){.request = request, .result = result});
+    uint16_t low = ta_byte(input);
+    uint16_t high = ta_byte(input);
+    return (uint16_t)(low | (uint16_t)(high << 8));
+}
+
+static uint64_t ta_read_u64_le(ta_input *input)
+{
+    uint64_t value = 0;
+    for (uint32_t shift = 0; shift < 64u; shift += 8u)
+        value |= (uint64_t)ta_byte(input) << shift;
+    return value;
+}
+
+/* The operands a WebAssembly scalar operator takes, as TA_BC_SCALAR runs it: 1 for a load or a
+ * unary operator, 2 for a binary one, 0 for anything else. */
+static uint32_t ta_bc_scalar_arity(uint8_t opcode)
+{
+    if (opcode >= TA_OP_I32_LOAD && opcode <= TA_OP_I64_LOAD32_U) return 1;
+    if (opcode < TA_OP_I32_EQZ || opcode > TA_OP_I64_EXTEND32_S) return 0;
+    if (opcode == TA_OP_I32_EQZ || opcode == TA_OP_I64_EQZ || (opcode >= TA_OP_I32_CLZ && opcode <= TA_OP_I32_POPCNT) ||
+        (opcode >= TA_OP_I64_CLZ && opcode <= TA_OP_I64_POPCNT) || (opcode >= TA_OP_F32_ABS && opcode <= TA_OP_F32_SQRT) ||
+        (opcode >= TA_OP_F64_ABS && opcode <= TA_OP_F64_SQRT) || opcode >= TA_OP_I32_WRAP_I64) return 1;
+    return 2;
+}
+
+/* A call's operand list: count registers at its offset, inside the function's list. */
+static bool ta_bc_valid_args(const ta_bc_load_state *state, const ta_bc_op *op, uint32_t count)
+{
+    return ta_bc_args_offset(op) + count <= state->arg_count;
+}
+
+/* A jump's or a catch's target: an instruction of the function that runs, not a far jump's target. */
+static bool ta_bc_valid_target(const ta_bc_load_state *state, uint32_t target)
+{
+    return target < state->op_count && state->ops[target].opcode != TA_BC_FAR_TARGET;
+}
+
+/* The jump a far target at at belongs to, past the run of targets before it: a far jump right
+ * before it, or a table whose targets reach it. UINT32_MAX for none. */
+static uint32_t ta_bc_target_owner(const ta_bc_op *ops, uint32_t at)
+{
+    uint32_t head = at;
+    while (head > 0 && ops[head].opcode == TA_BC_FAR_TARGET) --head;
+    uint8_t opcode = ops[head].opcode;
+    if (opcode == TA_BC_JMP_TABLE && at - head <= ops[head].aux) return head;
+    if (opcode >= TA_BC_JMP_FAR && opcode <= TA_BC_JMP_I32_CMP_FAR && at - head == 1u) return head;
+    return UINT32_MAX;
+}
+
+static bool ta_bc_validate_op(const ta_tinyscript_module *module, ta_bc_load_state *state, ta_bc_op *op)
+{
+    uint32_t width = state->root_count + state->constant_count;
+    if (op->cost == 0 || op->opcode >= TA_BC_OPCODE_COUNT) return false;
+    switch (op->opcode) {
+        case TA_BC_NOP:
+            return true;
+        case TA_BC_MOV:
+            return op->dst < width && op->a < width && (op->c == 0 || op->b < width);
+        case TA_BC_GLOBAL_GET: {
+            if (op->dst >= width || op->aux >= module->global_count) return false;
+            uint32_t slot = module->globals[op->aux].slot;
+            if (slot == 0) { /* An immutable global: its value a constant, in a register or the pool. */
+                double value = module->globals[op->aux].initial.number;
+                if (state->constant_count < state->constant_capacity && width < 255u) {
+                    uint32_t index = state->constant_count++;
+                    state->constants[index] = value;
+                    op->opcode = TA_BC_MOV;
+                    op->a = (uint8_t)(state->root_count + index);
+                    op->aux = 0;
+                    return true;
+                }
+                if (state->pool_count >= state->pool_capacity) {
+                    state->usable = false;
+                    return true;
+                }
+                state->pool[state->pool_count] = value;
+                op->opcode = TA_BC_CONST;
+                uint32_t index = state->pool_count++;
+                op->aux = (uint16_t)index;
+                op->b = (uint8_t)(index >> 16);
+                op->c = (uint8_t)(index >> 24);
+                return true;
+            }
+            if (slot > UINT16_MAX) { state->usable = false; return true; }
+            op->aux = (uint16_t)slot;
+            return true;
+        }
+        case TA_BC_GLOBAL_SET: {
+            if (op->a >= width || op->aux >= module->global_count) return false;
+            uint32_t slot = module->globals[op->aux].slot;
+            if (slot == 0 || slot > UINT16_MAX) return false;
+            op->aux = (uint16_t)slot;
+            return true;
+        }
+        case TA_BC_GLOBAL_INIT_GET: {
+            if (op->dst >= width || op->a >= module->global_count || op->aux >= module->global_count) return false;
+            uint32_t flag_slot = module->globals[op->a].slot;
+            uint32_t value_slot = module->globals[op->aux].slot;
+            if (flag_slot == 0 || flag_slot > UINT16_MAX || value_slot == 0 || value_slot > UINT16_MAX) {
+                state->usable = false;
+                return true;
+            }
+            /* The flag's slot in b (low byte) and c (high byte): a realm has more than 255. */
+            op->b = (uint8_t)(flag_slot & 0xffu);
+            op->c = (uint8_t)(flag_slot >> 8);
+            op->aux = (uint16_t)value_slot;
+            return true;
+        }
+        case TA_BC_CONST:
+            return op->dst < width && ta_bc_wide_operand(op) < state->pool_count;
+        case TA_BC_WIDE_GET:
+            return op->dst < width && op->aux >= 255u && op->aux < state->root_count;
+        case TA_BC_WIDE_SET:
+            return op->a < width && op->aux >= 255u && op->aux < state->root_count;
+        case TA_BC_PACK_WORD:
+        case TA_BC_F64_ADD: case TA_BC_F64_SUB: case TA_BC_F64_MUL: case TA_BC_F64_DIV:
+        case TA_BC_I64_EQ: case TA_BC_I64_NE: case TA_BC_I64_OR:
+        case TA_BC_F64_CMP: case TA_BC_I32_ARITH: case TA_BC_I32_CMP:
+            return op->dst < width && op->a < width && op->b < width;
+        case TA_BC_F64_NEG: case TA_BC_I32_EQZ: case TA_BC_I64_EXTEND_I32_U:
+        case TA_BC_I32_WRAP_I64: case TA_BC_F64_CONVERT_I32_S:
+            return op->dst < width && op->a < width;
+        case TA_BC_JMP:
+            return ta_bc_valid_target(state, op->aux) && (op->c == 0 || (op->dst < width && op->a < width));
+        case TA_BC_JMP_FALSE: case TA_BC_JMP_TRUE:
+            return ta_bc_valid_target(state, op->aux) && op->a < width;
+        case TA_BC_JMP_I64_CMP: case TA_BC_JMP_F64_CMP: case TA_BC_JMP_I32_CMP:
+            return ta_bc_valid_target(state, op->aux) && op->a < width && op->b < width;
+        case TA_BC_JMP_FAR: case TA_BC_JMP_FALSE_FAR: case TA_BC_JMP_TRUE_FAR:
+        case TA_BC_JMP_I64_CMP_FAR: case TA_BC_JMP_F64_CMP_FAR: case TA_BC_JMP_I32_CMP_FAR: {
+            uint32_t at = (uint32_t)(op - state->ops);
+            if (at + 1u >= state->op_count || op[1].opcode != TA_BC_FAR_TARGET || !ta_bc_valid_target(state, ta_bc_wide_operand(op + 1)))
+                return false;
+            if (op->opcode == TA_BC_JMP_FAR) return op->c == 0 || (op->dst < width && op->a < width);
+            if (op->opcode == TA_BC_JMP_FALSE_FAR || op->opcode == TA_BC_JMP_TRUE_FAR) return op->a < width;
+            return op->a < width && op->b < width;
+        }
+        case TA_BC_JMP_TABLE: {
+            uint32_t at = (uint32_t)(op - state->ops);
+            if (op->aux == 0 || at + op->aux >= state->op_count || op->a >= width) return false;
+            for (uint32_t k = 1; k <= op->aux; ++k)
+                if (op[k].opcode != TA_BC_FAR_TARGET || !ta_bc_valid_target(state, ta_bc_wide_operand(op + k))) return false;
+            return true;
+        }
+        case TA_BC_FAR_TARGET:
+            return ta_bc_target_owner(state->ops, (uint32_t)(op - state->ops)) != UINT32_MAX;
+        case TA_BC_RETURN: {
+            bool has_result = state->function->type->result != TA_VOID;
+            if ((op->a != 0) != has_result) return false;
+            return !has_result || op->dst < width;
+        }
+        case TA_BC_SHAPE_WRITE:
+        case TA_BC_SHAPE_LITERAL:
+            if (op->dst >= width || op->aux >= module->import_count) return false;
+            return ta_bc_valid_args(state, op, op->a) && op->a == module->functions[op->aux].type->count;
+        case TA_BC_DISPATCH_CALL: {
+            /* The dispatch, or the native frame import in its place, of the generic call's signature. */
+            if (op->dst >= width || op->aux >= module->function_count) return false;
+            const ta_type *type = module->functions[op->aux].type;
+            if (op->aux < module->import_count && (op->aux >= TA_ALL_INTRINSICS + TA_LITERAL_FIELDS ||
+                module->imports[op->aux] != TA_INTRINSIC_CALL_NATIVE_FRAME)) return false;
+            if (op->aux >= module->import_count && op->aux + 1u != module->dispatch) return false;
+            return type->count >= 3u && op->a <= type->count - 3u && type->result != TA_VOID &&
+                   ta_bc_valid_args(state, op, (uint32_t)op->a + 2u);
+        }
+        case TA_BC_SCALAR: {
+            uint32_t arity = ta_bc_scalar_arity(op->c);
+            return arity != 0 && op->aux == arity && op->dst < width && op->a < width && (arity < 2u || op->b < width);
+        }
+        case TA_BC_CALL_INDIRECT: {
+            if (module->table_count == 0 || op->aux >= module->type_count) return false;
+            const ta_type *type = &module->types[op->aux];
+            uint32_t argc = op->c & 0x7fu;
+            bool has_result = (op->c & 0x80u) != 0;
+            if (argc != type->count + 1u || has_result != (type->result != TA_VOID)) return false;
+            if (has_result && op->dst >= width) return false;
+            if (argc > 2u) return ta_bc_valid_args(state, op, argc);
+            return op->a < width && (argc < 2u || op->b < width);
+        }
+        case TA_BC_CALL_GUEST: {
+            if (op->aux < module->import_count || op->aux >= module->function_count) return false;
+            const ta_type *type = module->functions[op->aux].type;
+            uint32_t argc = op->c & 0x7fu;
+            bool has_result = (op->c & 0x80u) != 0;
+            if (argc != type->count || has_result != (type->result != TA_VOID)) return false;
+            if (has_result && op->dst >= width) return false;
+            if (argc > 2u) return ta_bc_valid_args(state, op, argc);
+            return (argc < 1u || op->a < width) && (argc < 2u || op->b < width);
+        }
+        case TA_BC_THROW:
+            if (op->aux >= module->tag_count) return false;
+            if ((op->b != 0) != (module->tags[op->aux]->count == 1u)) return false;
+            return op->b == 0 || op->a < width;
+        case TA_BC_TRAP:
+            return true;
+        case TA_BC_CALL_INTRINSIC: {
+            if (op->aux >= module->import_count) return false;
+            const ta_type *type = module->functions[op->aux].type;
+            uint32_t argc = op->c & 0x7fu;
+            bool has_result = (op->c & 0x80u) != 0;
+            if (argc != type->count || has_result != (type->result != TA_VOID)) return false;
+            if (has_result && op->dst >= width) return false;
+            if (argc > 2u) return ta_bc_valid_args(state, op, argc);
+            return (argc < 1u || op->a < width) && (argc < 2u || op->b < width);
+        }
+        default: {
+            if (op->aux >= module->import_count) return false;
+            const ta_type *type = module->functions[op->aux].type;
+            uint32_t argc = type->count;
+            if (argc > 3u) return false;
+            if (type->result != TA_VOID && op->dst >= width) return false;
+            return (argc < 1u || op->a < width) && (argc < 2u || op->b < width) &&
+                   (argc < 3u || op->c < width);
+        }
+    }
+}
+
+/* Whether a function with register code can run as a transactional fast call (ta_run_fast_function): a
+ * generic entry, few registers, loop-free, and only instructions whose fast paths read or write a
+ * cell. */
+static bool ta_bc_fast_shape(const ta_prepared_function *fn)
+{
+    enum { TA_BC_FAST_OPS = 96 };
+    if (fn->type->count < 4 || fn->type->result != TA_I64 || fn->frame_width > TA_FAST_REGISTERS ||
+        fn->bc_count > TA_BC_FAST_OPS) return false;
+    for (uint32_t k = 0; k < fn->bc_count; ++k) {
+        const ta_bc_op *op = &fn->bc[k];
+        switch (op->opcode) {
+            case TA_BC_JMP: case TA_BC_JMP_FALSE: case TA_BC_JMP_TRUE:
+            case TA_BC_JMP_I64_CMP: case TA_BC_JMP_F64_CMP: case TA_BC_JMP_I32_CMP:
+                if (op->aux <= k) return false;
+                break;
+            case TA_BC_NOP: case TA_BC_MOV: case TA_BC_PACK_WORD: case TA_BC_GLOBAL_GET: case TA_BC_GLOBAL_INIT_GET:
+            case TA_BC_MODULE_INITIALIZED: case TA_BC_F64_ADD: case TA_BC_F64_SUB: case TA_BC_F64_MUL: case TA_BC_F64_DIV:
+            case TA_BC_F64_NEG: case TA_BC_F64_CMP: case TA_BC_I32_ARITH: case TA_BC_I32_CMP: case TA_BC_I32_EQZ:
+            case TA_BC_I64_EQ: case TA_BC_I64_NE: case TA_BC_I64_OR: case TA_BC_I64_EXTEND_I32_U: case TA_BC_I32_WRAP_I64:
+            case TA_BC_F64_CONVERT_I32_S: case TA_BC_RETURN: case TA_BC_VALUE_NUMBER: case TA_BC_NUMBER_INT32:
+            case TA_BC_VALUE_ADD: case TA_BC_VALUE_ARITH: case TA_BC_VALUE_REL: case TA_BC_VALUE_EQUAL:
+            case TA_BC_STRING_EQUAL: case TA_BC_VALUE_TRUTH: case TA_BC_VALUE_TYPEOF: case TA_BC_VALUE_READ_FIELD:
+            case TA_BC_OBJECT_READ_FIELD: case TA_BC_SHAPE_READ: case TA_BC_CELL_READ: case TA_BC_CELL_WRITE:
+            case TA_BC_CLOSURE_CELL: case TA_BC_INTRINSIC_BINDING: case TA_BC_REQUIRE_OBJECT: case TA_BC_CASE_INDEX:
+            case TA_BC_REMAINDER: case TA_BC_DEFAULT: case TA_BC_TO_NUMBER: case TA_BC_MAP_GET: case TA_BC_MAP_HAS:
+            case TA_BC_ARRAY_READ: case TA_BC_DISPATCH_CALL:
+                break;
+            default:
+                return false;
+        }
+    }
+    return true;
+}
+
+/* Validates and loads Backend A register bytecode from tinyscript.bc for every function carried in
+ * the section: INVALID for a malformed one, LIMIT when the arena cannot hold a function's. */
+static ta_tinyscript_status ta_load_bc_section(ta_tinyscript_module *module, ta_arena *arena, uint32_t dispatch_arity)
+{
+    ta_input input = {module->bc_records, 0, false};
+    uint32_t defined_count = module->function_count - module->import_count;
+    uint32_t entry_count = ta_unsigned(&input);
+    if (input.failed || entry_count > defined_count) return TA_TINYSCRIPT_INVALID;
+    for (uint32_t entry = 0; entry < entry_count; ++entry) {
+        uint32_t def_index = ta_unsigned(&input);
+        uint32_t root_count = ta_unsigned(&input);
+        uint32_t const_count = ta_unsigned(&input);
+        uint32_t op_count = ta_unsigned(&input);
+        uint32_t arg_count = ta_unsigned(&input);
+        uint32_t handler_count = ta_unsigned(&input);
+        uint32_t pool_count = ta_unsigned(&input);
+        uint32_t suspended_width = ta_unsigned(&input);
+        uint32_t dropped = ta_unsigned(&input);
+        if (input.failed || def_index >= defined_count || op_count == 0 || arg_count > 0xffffu ||
+            handler_count > op_count || pool_count > op_count)
+            return TA_TINYSCRIPT_INVALID;
+        ta_prepared_function *fn = &ta_preparing_functions(module)[module->import_count + def_index];
+        /* A root count past the register window: a function with wide slots, whose window ends with its
+         * constants and whose slots from 255 on are roots too (emit-bc.c). A generic entry's dropped
+         * lanes are lanes of its type before the callee, its last three parameters. */
+        bool wide = root_count > 255u;
+        uint32_t kept = fn->local_count - dropped;
+        if (fn->bc != NULL || (dropped && (wide || fn->type->count < dropped + 4u)) || dropped > fn->local_count || dropped > UINT8_MAX ||
+            root_count < kept || const_count > 255u || root_count > 0xffffu ||
+            suspended_width < kept || suspended_width > root_count ||
+            (!wide && root_count + const_count > 255u))
+            return TA_TINYSCRIPT_INVALID;
+        size_t payload_bytes = ((size_t)const_count + pool_count) * 8u + (size_t)op_count * 8u + (size_t)arg_count;
+        if (input.position + payload_bytes > input.bytes.length) return TA_TINYSCRIPT_INVALID;
+        uint32_t constant_capacity = const_count + 16u;
+        if (wide) constant_capacity = const_count;
+        else if (root_count + constant_capacity > 255u) constant_capacity = 255u - root_count;
+        size_t before = arena->used;
+        double *constants = constant_capacity ? ta_allocate(arena, constant_capacity * sizeof *constants, _Alignof(double)) : NULL;
+        /* Room for the value of each global its GLOBAL_GETs read, should the registers' room run out:
+         * a function with register code runs on nothing else. */
+        uint32_t global_reads = 0;
+        const uint8_t *op_bytes = input.bytes.data + input.position + ((size_t)const_count + pool_count) * 8u;
+        for (uint32_t k = 0; k < op_count; ++k) global_reads += op_bytes[(size_t)k * 8u] == TA_BC_GLOBAL_GET;
+        uint32_t pool_capacity = pool_count + global_reads;
+        double *pool = pool_capacity ? ta_allocate(arena, pool_capacity * sizeof *pool, _Alignof(double)) : NULL;
+        ta_bc_op *ops = ta_allocate(arena, op_count * sizeof *ops, _Alignof(ta_bc_op));
+        uint8_t *args = arg_count ? ta_allocate(arena, arg_count, 1) : NULL;
+        ta_bc_handler *handlers = handler_count ? ta_allocate(arena, handler_count * sizeof *handlers, _Alignof(ta_bc_handler)) : NULL;
+        if ((constant_capacity && !constants) || (pool_capacity && !pool) || !ops || (arg_count && !args) || (handler_count && !handlers)) {
+            /* Register code is what runs the function: a prepare workspace too small for it is a
+             * limit a larger one meets. */
+            return TA_TINYSCRIPT_LIMIT;
+        }
+        for (uint32_t k = 0; k < const_count; ++k) {
+            ta_binary64 value = {.bits = ta_read_u64_le(&input)};
+            constants[k] = value.number;
+        }
+        for (uint32_t k = 0; k < pool_count; ++k) pool[k] = ((ta_binary64){.bits = ta_read_u64_le(&input)}).number;
+        for (uint32_t k = 0; k < op_count; ++k) {
+            ops[k].opcode = ta_byte(&input);
+            ops[k].cost = ta_byte(&input);
+            ops[k].dst = ta_byte(&input);
+            ops[k].a = ta_byte(&input);
+            ops[k].b = ta_byte(&input);
+            ops[k].c = ta_byte(&input);
+            ops[k].aux = ta_read_u16_le(&input);
+        }
+        for (uint32_t k = 0; k < arg_count; ++k) args[k] = ta_byte(&input);
+        for (uint32_t k = 0; k < handler_count; ++k) {
+            uint32_t start = ta_unsigned(&input), end = ta_unsigned(&input), target = ta_unsigned(&input);
+            uint8_t destination = ta_byte(&input), tag = ta_byte(&input);
+            /* A catch of a tag with one payload, into a register of the function's own. */
+            if (start >= end || end > op_count || target >= op_count || ops[target].opcode == TA_BC_FAR_TARGET || destination >= root_count ||
+                tag >= module->tag_count || module->tags[tag]->count != 1) return TA_TINYSCRIPT_INVALID;
+            handlers[k] = (ta_bc_handler){start, end, target, destination, tag};
+        }
+        if (input.failed) return TA_TINYSCRIPT_INVALID;
+        uint32_t initial_width = root_count + const_count;
+        for (uint32_t k = 0; k < arg_count; ++k)
+            if (args[k] >= initial_width) return TA_TINYSCRIPT_INVALID;
+        /* A far target ends the function as the jump it belongs to would: a far jump or a table. */
+        uint8_t last_opcode = ops[op_count - 1u].opcode;
+        if (last_opcode == TA_BC_FAR_TARGET) {
+            uint32_t owner = ta_bc_target_owner(ops, op_count - 1u);
+            last_opcode = owner != UINT32_MAX && (ops[owner].opcode == TA_BC_JMP_FAR || ops[owner].opcode == TA_BC_JMP_TABLE) ?
+                TA_BC_JMP : TA_BC_FAR_TARGET;
+        }
+        if (last_opcode != TA_BC_RETURN && last_opcode != TA_BC_JMP &&
+            last_opcode != TA_BC_THROW && last_opcode != TA_BC_TRAP)
+            return TA_TINYSCRIPT_INVALID;
+
+        ta_bc_load_state state = {
+            .function = fn,
+            .ops = ops,
+            .constants = constants,
+            .root_count = root_count,
+            .constant_count = const_count,
+            .constant_capacity = constant_capacity,
+            .pool = pool,
+            .pool_count = pool_count,
+            .pool_capacity = pool_capacity,
+            .op_count = op_count,
+            .arg_count = arg_count,
+            .dispatch_arity = dispatch_arity,
+            .usable = true,
+        };
+        for (uint32_t k = 0; k < op_count; ++k)
+            if (!ta_bc_validate_op(module, &state, &ops[k])) return TA_TINYSCRIPT_INVALID;
+        if (!state.usable) {
+            arena->used = before;
+            continue;
+        }
+        fn->bc = ops;
+        fn->bc_args = args;
+        fn->bc_count = op_count;
+        fn->bc_handlers = handlers;
+        fn->bc_handler_count = handler_count;
+        fn->constants = state.constant_count ? constants : NULL;
+        fn->constant_count = state.constant_count;
+        fn->pool = pool;
+        fn->pool_count = state.pool_count;
+        fn->root_count = root_count;
+        uint32_t lanes = fn->type->count >= dropped + 4u ? fn->type->count - 4u - dropped : 0;
+        fn->dropped_lanes = (uint8_t)dropped;
+        fn->lanes = (uint8_t)(lanes < UINT8_MAX ? lanes : UINT8_MAX);
+        fn->suspended_width = suspended_width;
+        fn->const_base = wide ? 255u - const_count : root_count;
+        fn->frame_width = wide ? root_count : root_count + state.constant_count;
+        fn->fast_entry = ta_bc_fast_shape(fn);
+    }
+    return !input.failed && input.position == input.bytes.length ? TA_TINYSCRIPT_OK : TA_TINYSCRIPT_INVALID;
+}
+
+/* A program in a block of the request's allocator: sized from the image, and up to twice four times
+ * that when the image's tables need more. The block is kept whole, since the module points into it. */
+static ta_tinyscript_status ta_prepare_owned(const ta_tinyscript_program_request *request, ta_tinyscript_prepare_result *result)
+{
+    ta_tinyscript_allocator allocator = request->allocator;
+    if (request->image.length > (SIZE_MAX - 262144) / 1024) return TA_TINYSCRIPT_LIMIT;
+    size_t bytes = request->image.length * 32 + 262144;
+    ta_tinyscript_status status = TA_TINYSCRIPT_LIMIT;
+    for (unsigned attempt = 0; attempt < 3 && status == TA_TINYSCRIPT_LIMIT; ++attempt, bytes *= 4) {
+        uint8_t *block = allocator.allocate(allocator.context, bytes, 8);
+        if (!block) return TA_TINYSCRIPT_LIMIT;
+        status = ta_prepare_module(&(ta_prepare_call){.request = &(ta_tinyscript_prepare_request){request->image, {block, bytes, 0}},
+            .result = result});
+        if (status == TA_TINYSCRIPT_OK) {
+            result->module->owner = allocator;
+            result->module->owned_bytes = bytes;
+            return status;
+        }
+        allocator.release(allocator.context, block, bytes);
+    }
+    return status;
+}
+
+ta_tinyscript_status ta_tinyscript_program_open(const ta_tinyscript_program_request *request,
+                                                ta_tinyscript_program **program,
+                                                ta_tinyscript_diagnostic *diagnostic)
+{
+    if (!program) return TA_TINYSCRIPT_INVALID;
+    *program = NULL;
+    if (!request || !request->image.data ||
+        (!request->workspace.data && (!request->allocator.allocate || !request->allocator.release)))
+        return TA_TINYSCRIPT_INVALID;
+    ta_tinyscript_prepare_result result = {0};
+    ta_tinyscript_status status = request->workspace.data ?
+        ta_prepare_module(&(ta_prepare_call){.request = &(ta_tinyscript_prepare_request){request->image, request->workspace},
+            .result = &result}) :
+        ta_prepare_owned(request, &result);
+    if (diagnostic) *diagnostic = result.diagnostic;
+    if (status == TA_TINYSCRIPT_OK) ta_program_fingerprint(result.module, request->image);
+    if (status == TA_TINYSCRIPT_OK) *program = result.module;
+    return status;
+}
+
+void ta_tinyscript_program_close(ta_tinyscript_program *program)
+{
+    /* The module is the block's first allocation, at its start. */
+    if (program && program->owned_bytes) program->owner.release(program->owner.context, program, program->owned_bytes);
 }
 
 ta_tinyscript_status ta_prepare_module(ta_prepare_call *call)
@@ -1134,10 +1646,10 @@ ta_tinyscript_status ta_prepare_module(ta_prepare_call *call)
     ta_zero(module, sizeof *module);
     ta_input image = {request->image, 0, false};
     if (!ta_decode_module(&image, module, &arena)) {
-        /* A byte decodes to at most one instruction: with less room left than that, the
-         * workspace ran out, and a larger one prepares the image. */
+        /* With less room left than the failing step may take, the workspace ran out, and a larger
+         * one prepares the image. */
         if (!module->refused_section.data &&
-            arena.capacity - arena.used < (module->decoding_length + 1) * sizeof(ta_instruction)) {
+            arena.capacity - arena.used < module->decoding_need) {
             result->diagnostic = (ta_tinyscript_diagnostic){
                 "the prepare workspace is too small for this image", 0, (uint32_t)image.position, {0}};
             return TA_TINYSCRIPT_LIMIT;
@@ -1145,6 +1657,13 @@ ta_tinyscript_status ta_prepare_module(ta_prepare_call *call)
         result->diagnostic = (ta_tinyscript_diagnostic){ta_refusal(module, &arena), 0, (uint32_t)image.position, {0}};
         return TA_TINYSCRIPT_INVALID;
     }
+    /* A privileged intrinsic is the built-ins' own (d-bc-builtins): no other image imports one. */
+    for (uint32_t i = 0; !call->builtins && i < module->import_count; ++i)
+        for (uint32_t k = 0; k < TA_PRIVILEGED_INTRINSICS; ++k)
+            if (module->imports[i] == ta_privileged_intrinsics[k]) {
+                result->diagnostic = (ta_tinyscript_diagnostic){"the image imports an intrinsic only the built-ins may import", 0, 0, {0}};
+                return TA_TINYSCRIPT_INVALID;
+            }
     if (!ta_index_regexps(module, &arena)) {
         result->diagnostic = (ta_tinyscript_diagnostic){"invalid regular expression program in the image", 0, 0, {0}};
         return TA_TINYSCRIPT_INVALID;
@@ -1153,23 +1672,46 @@ ta_tinyscript_status ta_prepare_module(ta_prepare_call *call)
         result->diagnostic = (ta_tinyscript_diagnostic){"invalid module namespace descriptor in the image", 0, 0, {0}};
         return TA_TINYSCRIPT_INVALID;
     }
-    for (uint32_t i = module->import_count; i < module->function_count; ++i)
-        module->functions[i].return_table = ta_return_table(&module->functions[i]);
+    uint32_t dispatch_arity = module->plain_dispatch ? module->functions[module->dispatch - 1].type->count - 3u : 0;
+    ta_tinyscript_status loaded = module->bc_records.length ? ta_load_bc_section(module, &arena, dispatch_arity) : TA_TINYSCRIPT_OK;
+    if (loaded != TA_TINYSCRIPT_OK) {
+        result->diagnostic = (ta_tinyscript_diagnostic){loaded == TA_TINYSCRIPT_LIMIT ?
+            "the prepare workspace is too small for this image" : "invalid tinyscript.bc section", 0, 0, {0}};
+        return loaded;
+    }
+    /* The functions without register code are decoded (disassemble reads them; a WebAssembly host
+     * runs them), unless their body is the stub of a function only register code runs
+     * (ta_tree_attempt): never prepare a stub. */
+    static const uint8_t stub[] = {TA_OP_UNREACHABLE, TA_OP_END};
     for (uint32_t i = module->import_count; i < module->function_count; ++i) {
-        ta_prepared_function *fn = &module->functions[i];
-        for (uint32_t j = 0; j < fn->count; ++j) {
-            ta_instruction *op = &fn->instructions[j];
-            /* This common NaN-boxing expression has one input and no effects.
-             * Keep the four decoded instructions addressable for fuel yields. */
-            if (fn->count - j >= 4 && (op->opcode == TA_OP_LOCAL_GET || op->opcode == TA_OP_I32_CONST) &&
-                op[1].opcode == TA_OP_I64_EXTEND_I32_U && op[2].opcode == TA_OP_I64_CONST &&
-                op[3].opcode == TA_OP_I64_OR) op->packs_word = true;
-            if (op->opcode == TA_OP_CALL && module->functions[op->argument].return_table) {
-                op->register_opcode = TA_REG_LOOKUP_RETURN;
-                op->block_end = module->functions[op->argument].return_table + 3;
-            }
+        ta_bytes pending = module->bodies ? module->bodies[i - module->import_count] : (ta_bytes){0};
+        bool stubbed = module->functions[i].bc == NULL && ta_equal(pending, (ta_bytes){stub, sizeof stub});
+        if (!stubbed && (module->functions[i].bc != NULL || ta_decode_pending(module, i, &arena))) continue;
+        if (stubbed || arena.capacity - arena.used < module->decoding_need) {
+            result->diagnostic = (ta_tinyscript_diagnostic){"the prepare workspace is too small for this image", 0, 0, {0}};
+            return TA_TINYSCRIPT_LIMIT;
         }
-        ta_prepare_regions(fn, &arena);
+        result->diagnostic = (ta_tinyscript_diagnostic){"invalid function body in the image", 0, 0, {0}};
+        return TA_TINYSCRIPT_INVALID;
+    }
+    ta_prepare_literal_index(module, &arena);
+    for (uint32_t i = module->import_count; i < module->function_count; ++i) {
+        ta_prepared_function *fn = &ta_preparing_functions(module)[i];
+        if (fn->bc != NULL) continue;
+        fn->root_count = fn->local_count;
+        fn->frame_width = fn->local_count;
+    }
+    /* The plain dispatch's calls get their opcode. */
+    for (uint32_t i = module->import_count; module->plain_dispatch && i < module->function_count; ++i) {
+        ta_prepared_function *fn = &ta_preparing_functions(module)[i];
+        const ta_type *actual = fn->type, *expected = &module->types[module->plain_dispatch->argument];
+        fn->dispatch_match = actual == expected || (actual->result == expected->result &&
+            ta_equal((ta_bytes){actual->arguments, actual->count}, (ta_bytes){expected->arguments, expected->count}));
+        for (uint32_t j = 0; j < fn->count; ++j) {
+            ta_instruction *op = &ta_preparing_instructions(fn)[j];
+            if (op->opcode != TA_OP_CALL || op->argument + 1 != module->dispatch) continue;
+            op->opcode = TA_OP_DISPATCH_CALL;
+        }
     }
     if (!call->linked && !ta_build_image(module, &arena)) {
         result->diagnostic = (ta_tinyscript_diagnostic){"the prepare workspace is too small for this image", 0, 0, {0}};
@@ -1181,6 +1723,107 @@ ta_tinyscript_status ta_prepare_module(ta_prepare_call *call)
     return TA_TINYSCRIPT_OK;
 }
 
+/* The exact bits of a number, as hexadecimal: no hosted formatter renders the float. */
+static void ta_write_bits(ta_writer *writer, ta_binary64 value)
+{
+    static const char digits[] = "0123456789abcdef";
+    ta_write_text(writer, "0x");
+    for (int shift = 60; shift >= 0; shift -= 4) ta_write_byte(writer, (uint8_t)digits[(value.bits >> shift) & 15]);
+}
+
+static const char *const ta_bc_names[TA_BC_OPCODE_COUNT] = {
+    [TA_BC_NOP] = "nop", [TA_BC_MOV] = "mov", [TA_BC_GLOBAL_GET] = "global_get", [TA_BC_GLOBAL_SET] = "global_set",
+    [TA_BC_GLOBAL_INIT_GET] = "global_init_get", [TA_BC_PACK_WORD] = "pack_word", [TA_BC_F64_ADD] = "f64_add",
+    [TA_BC_F64_SUB] = "f64_sub", [TA_BC_F64_MUL] = "f64_mul", [TA_BC_F64_DIV] = "f64_div", [TA_BC_F64_NEG] = "f64_neg",
+    [TA_BC_F64_CMP] = "f64_cmp", [TA_BC_I32_ARITH] = "i32_arith", [TA_BC_I32_CMP] = "i32_cmp", [TA_BC_I32_EQZ] = "i32_eqz",
+    [TA_BC_I64_EQ] = "i64_eq", [TA_BC_I64_NE] = "i64_ne", [TA_BC_I64_OR] = "i64_or",
+    [TA_BC_I64_EXTEND_I32_U] = "i64_extend_i32_u", [TA_BC_I32_WRAP_I64] = "i32_wrap_i64",
+    [TA_BC_F64_CONVERT_I32_S] = "f64_convert_i32_s", [TA_BC_JMP] = "jmp", [TA_BC_JMP_FALSE] = "jmp_false",
+    [TA_BC_JMP_TRUE] = "jmp_true", [TA_BC_JMP_I64_CMP] = "jmp_i64_cmp", [TA_BC_JMP_F64_CMP] = "jmp_f64_cmp",
+    [TA_BC_JMP_I32_CMP] = "jmp_i32_cmp", [TA_BC_RETURN] = "return", [TA_BC_VALUE_NUMBER] = "value_number",
+    [TA_BC_VALUE_ADD] = "value_add", [TA_BC_VALUE_ARITH] = "value_arith", [TA_BC_VALUE_REL] = "value_rel",
+    [TA_BC_VALUE_EQUAL] = "value_equal", [TA_BC_VALUE_TRUTH] = "value_truth", [TA_BC_NUMBER_INT32] = "number_int32",
+    [TA_BC_VALUE_READ_FIELD] = "value_read_field", [TA_BC_OBJECT_READ_FIELD] = "object_read_field",
+    [TA_BC_SHAPE_READ] = "shape_read", [TA_BC_SHAPE_WRITE] = "shape_write", [TA_BC_CELL_READ] = "cell_read",
+    [TA_BC_CELL_WRITE] = "cell_write", [TA_BC_CLOSURE_CELL] = "closure_cell", [TA_BC_INTRINSIC_BINDING] = "intrinsic_binding",
+    [TA_BC_STATIC_ORIGINAL] = "static_original", [TA_BC_GLOBAL_OBJECT] = "global_object",
+    [TA_BC_REQUIRE_OBJECT] = "require_object", [TA_BC_RESUME_KIND] = "resume_kind", [TA_BC_DISPATCH_SLOT] = "dispatch_slot",
+    [TA_BC_CASE_INDEX] = "case_index", [TA_BC_MODULE_INITIALIZED] = "module_initialized",
+    [TA_BC_PROPERTY_READ] = "property_read", [TA_BC_PROPERTY_WRITE] = "property_write", [TA_BC_PROPERTY_HAS] = "property_has",
+    [TA_BC_REMAINDER] = "remainder", [TA_BC_CALL_UNARY] = "call_unary", [TA_BC_DEFAULT] = "default",
+    [TA_BC_TO_NUMBER] = "to_number", [TA_BC_MAP_GET] = "map_get", [TA_BC_MAP_HAS] = "map_has", [TA_BC_ITER_STEP] = "iter_step",
+    [TA_BC_ARRAY_NEW] = "array_new", [TA_BC_ARRAY_APPEND] = "array_append", [TA_BC_ARRAY_READ] = "array_read",
+    [TA_BC_ARRAY_WRITE] = "array_write", [TA_BC_ARRAY_LENGTH] = "array_length", [TA_BC_SHAPE_LITERAL] = "shape_literal",
+    [TA_BC_OBJECT_LITERAL] = "object_literal", [TA_BC_STRING_EQUAL] = "string_equal", [TA_BC_VALUE_TYPEOF] = "value_typeof",
+    [TA_BC_INSTANCE_METHOD] = "instance_method", [TA_BC_ORDINARY_INSTANCE] = "ordinary_instance",
+    [TA_BC_CELL_NEW] = "cell_new", [TA_BC_CELL_INIT] = "cell_init", [TA_BC_CLOSURE_NEW] = "closure_new",
+    [TA_BC_CLOSURE_CAPTURE] = "closure_capture", [TA_BC_OBJECT_DEFINE] = "object_define",
+    [TA_BC_CALL_INTRINSIC] = "call_intrinsic", [TA_BC_CALL_GUEST] = "call_guest", [TA_BC_DISPATCH_CALL] = "dispatch_call",
+    [TA_BC_THROW] = "throw", [TA_BC_TRAP] = "trap", [TA_BC_SCALAR] = "scalar", [TA_BC_CALL_INDIRECT] = "call_indirect",
+    [TA_BC_CONST] = "const", [TA_BC_WIDE_GET] = "wide_get", [TA_BC_WIDE_SET] = "wide_set",
+    [TA_BC_JMP_FAR] = "jmp_far", [TA_BC_JMP_FALSE_FAR] = "jmp_false_far", [TA_BC_JMP_TRUE_FAR] = "jmp_true_far",
+    [TA_BC_JMP_I64_CMP_FAR] = "jmp_i64_cmp_far", [TA_BC_JMP_F64_CMP_FAR] = "jmp_f64_cmp_far",
+    [TA_BC_JMP_I32_CMP_FAR] = "jmp_i32_cmp_far", [TA_BC_JMP_TABLE] = "jmp_table", [TA_BC_FAR_TARGET] = "far_target",
+};
+
+/* A function's register code, as prepare loaded it: its constants by register, its catches, then
+ * each instruction's fields (what they name depends on the opcode) and a jump's target. */
+static void ta_disassemble_register_code(ta_writer *writer, const ta_prepared_function *function)
+{
+    ta_write_text(writer, "  registers=");
+    ta_write_decimal(writer, function->frame_width);
+    ta_write_text(writer, " constants=");
+    ta_write_decimal(writer, function->constant_count);
+    ta_write_text(writer, "\n");
+    for (uint32_t k = 0; k < function->constant_count; ++k) {
+        ta_write_text(writer, "  r");
+        ta_write_decimal(writer, function->const_base + k);
+        ta_write_text(writer, " = ");
+        ta_write_bits(writer, (ta_binary64){.number = function->constants[k]});
+        ta_write_text(writer, "\n");
+    }
+    for (uint32_t k = 0; k < function->pool_count; ++k) {
+        ta_write_text(writer, "  pool ");
+        ta_write_decimal(writer, k);
+        ta_write_text(writer, " = ");
+        ta_write_bits(writer, (ta_binary64){.number = function->pool[k]});
+        ta_write_text(writer, "\n");
+    }
+    for (uint32_t k = 0; k < function->bc_handler_count; ++k) {
+        const ta_bc_handler *handler = &function->bc_handlers[k];
+        ta_write_text(writer, "  catch ");
+        ta_write_decimal(writer, handler->start);
+        ta_write_text(writer, "..");
+        ta_write_decimal(writer, handler->end);
+        ta_write_text(writer, " tag=");
+        ta_write_decimal(writer, handler->tag);
+        ta_write_text(writer, " into r");
+        ta_write_decimal(writer, handler->destination);
+        ta_write_text(writer, " -> ");
+        ta_write_decimal(writer, handler->target);
+        ta_write_text(writer, "\n");
+    }
+    for (uint32_t pc = 0; pc < function->bc_count; ++pc) {
+        const ta_bc_op *op = &function->bc[pc];
+        const uint8_t fields[] = {op->dst, op->a, op->b, op->c};
+        static const char *const labels[] = {" d=", " a=", " b=", " c="};
+        ta_write_text(writer, "  ");
+        ta_write_decimal(writer, pc);
+        ta_write_text(writer, "  ");
+        ta_write_text(writer, ta_bc_names[op->opcode]);
+        for (unsigned f = 0; f < 4; ++f) {
+            ta_write_text(writer, labels[f]);
+            ta_write_decimal(writer, fields[f]);
+        }
+        bool jump = op->opcode >= TA_BC_JMP && op->opcode <= TA_BC_JMP_I32_CMP;
+        bool far = op->opcode >= TA_BC_JMP_FAR && op->opcode <= TA_BC_JMP_I32_CMP_FAR;
+        ta_write_text(writer, jump || far ? " -> " : " aux=");
+        ta_write_decimal(writer, far ? ta_bc_wide_operand(op + 1) : op->aux);
+        ta_write_text(writer, "\n");
+    }
+}
+
+/* A function that runs on register code shows it; any other its stack instructions. */
 static void ta_disassemble_function(ta_writer *writer, const ta_prepared_function *function, uint32_t index)
 {
     ta_write_text(writer, "func ");
@@ -1190,13 +1833,18 @@ static void ta_disassemble_function(ta_writer *writer, const ta_prepared_functio
         ta_write(writer, function->name);
     }
     ta_write_text(writer, "\n");
+    if (function->bc != NULL) {
+        ta_disassemble_register_code(writer, function);
+        return;
+    }
     for (uint32_t offset = 0; offset < function->count; ++offset) {
         const ta_instruction *instruction = &function->instructions[offset];
         ta_write_text(writer, "  ");
         ta_write_decimal(writer, offset);
         ta_write_text(writer, "  ");
-        ta_write_text(writer, ta_instructions[instruction->opcode].name);
-        uint8_t operand = ta_instructions[instruction->opcode].operand;
+        uint8_t opcode = instruction->opcode == TA_OP_DISPATCH_CALL ? (uint8_t)TA_OP_CALL : instruction->opcode;
+        ta_write_text(writer, ta_instructions[opcode].name);
+        uint8_t operand = ta_instructions[opcode].operand;
         if (operand == TA_LABELS) {
             for (uint32_t i = 0; i <= instruction->argument; ++i) {
                 ta_write_text(writer, i == instruction->argument ? " default->" : " ->");
@@ -1246,9 +1894,12 @@ ta_tinyscript_status ta_tinyscript_disassemble(const ta_tinyscript_module *modul
     ta_writer writer = {output, false};
     for (uint32_t index = 0; index < module->function_count; ++index)
         ta_disassemble_function(&writer, &module->functions[index], index);
-    if (writer.failed) {
-        output->length = 0;
-        return TA_TINYSCRIPT_LIMIT;
-    }
-    return TA_TINYSCRIPT_OK;
+    if (!writer.failed) return TA_TINYSCRIPT_OK;
+    /* Short: the listing counted, its length the capacity it needs. */
+    ta_buffer counted = ta_counting_buffer();
+    writer = (ta_writer){&counted, false};
+    for (uint32_t index = 0; index < module->function_count; ++index)
+        ta_disassemble_function(&writer, &module->functions[index], index);
+    output->length = ta_counted(&counted);
+    return TA_TINYSCRIPT_LIMIT;
 }

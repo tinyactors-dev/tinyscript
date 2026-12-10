@@ -4,12 +4,15 @@
 
 static ta_tinyscript_status ta_import_value(ta_tinyscript_executor *state, uint8_t expected,
                                             const ta_tinyscript_value *value);
+typedef struct { ta_bytes message; ta_buffer scratch; } ta_cbor_import;
+static ta_tinyscript_status ta_import_cbor(ta_tinyscript_executor *realm, ta_cbor_import source, ta_binary64 *value);
+static ta_tinyscript_status ta_utf8_string_value(ta_tinyscript_executor *state, ta_bytes bytes, ta_binary64 *value);
 
-typedef struct {
-    const ta_tinyscript_module *module;
-    const ta_tinyscript_invoke_request *request;
-    bool typed, program;
-} ta_invocation_call;
+/* The CBOR exchanges' arguments, with the engine's scratch they are read or written through. */
+typedef struct { uint32_t slot; ta_bytes message; ta_buffer scratch; } ta_slot_write;
+typedef struct { uint32_t slot; ta_buffer scratch; } ta_slot_read;
+typedef struct { ta_buffer scratch; ta_buffer *refused; } ta_globals_read;
+typedef struct { ta_bytes message; ta_buffer scratch; } ta_globals_write;
 
 static ta_tinyscript_invocation *ta_spill_session(ta_arena_spill *spill)
 {
@@ -88,7 +91,7 @@ static bool ta_spill_relocate(ta_arena *arena, size_t bytes)
 {
     ta_arena_spill *spill = arena->spill;
     ta_tinyscript_executor *state = ta_spill_session(spill)->executor;
-    size_t memory = state->module->memory_writable ? (size_t)state->pages * TA_PAGE_BYTES : 0;
+    size_t memory = state->program->memory_writable ? (size_t)state->pages * TA_PAGE_BYTES : 0;
     uint32_t count = state->hot.object_count;
     size_t handles = (size_t)count * sizeof(ta_object), keep = handles + memory;
     if (bytes > SIZE_MAX / 4 - keep - TA_HEAP_MINIMUM_FREE) return false;
@@ -98,6 +101,7 @@ static bool ta_spill_relocate(ta_arena *arena, size_t bytes)
     size_t left = spill->ceiling - spill->total;
     if (total > left) total = left - left % 8;
     if (total < keep + bytes) return false;
+    spill->spare_handles = true;
     uint8_t *old = spill->main;
     uintptr_t header = ((uintptr_t)(old + spill->main_bytes) - sizeof(ta_overflow)) & ~(uintptr_t)7;
     /* A main block without handles or linear memory may have payloads up to its end (a packed
@@ -154,7 +158,7 @@ __attribute__((noinline)) bool ta_spill_lower_top(ta_arena *arena, size_t bytes)
 
 enum {
     TA_KEPT_READ_ONLY_FIELDS = 1, TA_KEPT_GUEST_ACCESSORS = 2, TA_KEPT_HOST_GLOBALS = 4,
-    TA_KEPT_STARTED = 8, TA_KEPT_LAYOUTS = 16, TA_KEPT_RESULT = 32, TA_KEPT_WORKSPACE = 64, TA_KEPT_PACKED = 128,
+    TA_KEPT_STARTED = 8, TA_KEPT_RESULT = 32, TA_KEPT_WORKSPACE = 64, TA_KEPT_PACKED = 128,
 };
 
 static const char ta_default_input[] = "undefined";
@@ -180,8 +184,8 @@ static bool ta_at_rest(const ta_tinyscript_executor *executor)
     return ta_heap_packed(executor) &&
         (status == TA_TINYSCRIPT_OK || status == TA_TINYSCRIPT_DONE || status == TA_TINYSCRIPT_THROWN) &&
         !executor->hot.value_count && !executor->frame_count && !executor->hot.pending_error &&
-        !executor->hot.importing_data && !executor->effect_truth_result && !executor->effect_undefined_result &&
-        !executor->effect_date_result && !executor->promise_jobs && !executor->pending_requests &&
+        !executor->hot.importing_data && !executor->effect_truth_result && !executor->effect_result &&
+        !executor->effect_date_result && !executor->promise_jobs && !executor->pending_requests && !executor->rejections_queued &&
         executor->resume_kind == TA_TINYSCRIPT_NEXT &&
         !executor->cli_arguments.count && !executor->effect.request && !executor->effect.instructions &&
         !executor->effect.message.length && executor->input.data == (const uint8_t *)ta_default_input;
@@ -196,7 +200,7 @@ static void ta_keep(const ta_tinyscript_executor *executor, ta_tinyscript_invoca
         session->workspace.end = executor->workspace_end;
     }
     const ta_hot_state *hot = &executor->hot;
-    *kept = (ta_session_kept){.module = executor->module, .root = hot->root, .symbols = executor->symbols,
+    *kept = (ta_session_kept){.module = executor->program, .root = hot->root, .symbols = executor->symbols,
         .result_bits = executor->result_bits, .next_request = executor->next_request,
         .result_number = executor->effect.number, .used = (uint32_t)hot->managed.used,
         .capacity = (uint32_t)hot->managed.capacity, /* A heap's capacity is at most TA_HEAP_CEILING. */
@@ -205,13 +209,18 @@ static void ta_keep(const ta_tinyscript_executor *executor, ta_tinyscript_invoca
         .slot_count = executor->slot_count, .pages = executor->pages, .kept_head = executor->kept_head,
         .initializing = executor->initializing, .nonextensible_natives = executor->nonextensible_natives,
         .iterator_result_layout = executor->iterator_result_layout,
-        .overrides = executor->overrides, .host_buffers = executor->host_buffers, .status = (uint8_t)hot->status, .result_type = executor->result_type,
+        .overrides = executor->overrides, .layout_head = executor->layout_head,
+        .read_only_mask = hot->read_only_mask, .status = (uint8_t)hot->status, .result_type = executor->result_type,
         .flags = (uint8_t)((hot->has_read_only_fields ? TA_KEPT_READ_ONLY_FIELDS : 0) |
             (hot->has_guest_accessors ? TA_KEPT_GUEST_ACCESSORS : 0) | (executor->host_globals ? TA_KEPT_HOST_GLOBALS : 0) |
-            (executor->started ? TA_KEPT_STARTED : 0) | (executor->has_layouts ? TA_KEPT_LAYOUTS : 0) |
+            (executor->started ? TA_KEPT_STARTED : 0) |
             (executor->effect.has_result ? TA_KEPT_RESULT : 0) | (hot->managed.spill ? 0 : TA_KEPT_WORKSPACE) |
             (executor->packed ? TA_KEPT_PACKED : 0)),
-        .protocol_v2 = executor->protocol == 2};
+        .builtins_patched = hot->builtins_patched,
+        .has_proxies = hot->has_proxies,
+        .has_prototype_proxies = hot->has_prototype_proxies,
+        .has_shared = hot->has_shared,
+        .has_read_only_index = hot->has_read_only_index};
 }
 
 /* The executor's session part from a session at rest. */
@@ -232,7 +241,15 @@ static void ta_unkeep(ta_tinyscript_executor *executor, ta_tinyscript_invocation
     hot->object_count = kept->object_count;
     hot->free_head = kept->free_head;
     hot->has_read_only_fields = kept->flags & TA_KEPT_READ_ONLY_FIELDS;
+    hot->has_read_only_index = kept->has_read_only_index;
+    hot->read_only_mask = kept->read_only_mask;
     hot->has_guest_accessors = kept->flags & TA_KEPT_GUEST_ACCESSORS;
+    hot->builtins_patched = kept->builtins_patched;
+    hot->has_proxies = kept->has_proxies;
+    hot->has_prototype_proxies = kept->has_prototype_proxies;
+    hot->has_shared = kept->has_shared;
+    hot->image_top = module->image.top;
+    hot->image_count = module->image.count;
     hot->root = kept->root;
     hot->managed = (ta_arena){main, kept->capacity, kept->used, workspace ? NULL : &session->spill};
     if (!workspace) executor->overflow.blocks = session->spill.tail;
@@ -240,7 +257,7 @@ static void ta_unkeep(ta_tinyscript_executor *executor, ta_tinyscript_invocation
         hot->image_slots = module->tables[0].slots;
         hot->image_slot_count = module->tables[0].length;
     }
-    executor->module = module;
+    executor->module = executor->program = module;
     executor->slots = ta_session_slots(session, module);
     executor->slot_count = kept->slot_count;
     executor->globals = module->mutable_globals ? executor->slots + kept->slot_count : NULL;
@@ -262,17 +279,9 @@ static void ta_unkeep(ta_tinyscript_executor *executor, ta_tinyscript_invocation
     executor->call_overflow = 0;
     executor->iterator_result_layout = kept->iterator_result_layout;
     executor->overrides = kept->overrides;
-    executor->has_layouts = kept->flags & TA_KEPT_LAYOUTS;
+    ta_load_override_mask(executor);
+    executor->layout_head = kept->layout_head;
     executor->packed = kept->flags & TA_KEPT_PACKED;
-    executor->protocol = kept->protocol_v2 ? 2 : 1;
-    executor->host_buffers = kept->host_buffers;
-    if (kept->host_buffers) {
-        /* The host buffers come back from the store the session keeps them in. */
-        ta_buffer buffers[2];
-        ta_copy(buffers, ta_handle_slot(executor, kept->host_buffers)->value.string.storage->data, sizeof buffers);
-        executor->host_packet = buffers[0];
-        executor->host_scratch = buffers[1];
-    }
 }
 
 /* A session parked with no frames or values gives its heap's gap back (d-heap-sizing-small): when
@@ -284,11 +293,13 @@ static void ta_pack_parked(ta_tinyscript_executor *executor)
 {
     ta_arena *heap = &executor->hot.managed;
     if (!heap->spill || executor->hot.value_count || executor->frame_count) return;
-    size_t memory = executor->module->memory_writable ? (size_t)executor->pages * TA_PAGE_BYTES : 0;
+    size_t memory = executor->program->memory_writable ? (size_t)executor->pages * TA_PAGE_BYTES : 0;
     size_t held = heap->used + executor->hot.object_count * sizeof(ta_object) + memory;
     size_t gap = heap->spill->main_bytes > held ? heap->spill->main_bytes - held : 0;
-    size_t bound = held / 4 > TA_HEAP_PACK_MINIMUM ? held / 4 : TA_HEAP_PACK_MINIMUM;
-    if (ta_heap_packed(executor) && gap <= bound) return;
+    size_t bound = held < TA_HEAP_PACK_HEADROOM_MIN
+        ? (held / 4 > TA_HEAP_PACK_MINIMUM ? held / 4 : TA_HEAP_PACK_MINIMUM)
+        : TA_HEAP_PACK_ACTIVE_GAP + TA_HEAP_PACK_ACTIVE_GAP / 2;
+    if (ta_heap_packed(executor) && !heap->spill->pressed && gap <= bound) return;
     executor->packing = true;
     ta_heap_settle(executor);
     executor->packing = false;
@@ -301,10 +312,18 @@ static void ta_pack_parked(ta_tinyscript_executor *executor)
 static bool ta_park(ta_tinyscript_executor *executor)
 {
     ta_tinyscript_invocation *session = executor->current;
-    const ta_image_heap *image = &executor->module->image;
+    const ta_image_heap *image = &executor->program->image;
+    /* A session parked in another guest realm keeps the program's ids in its tail and root, and
+     * the realm it was in, which ta_swap_in enters again (p4-realms). */
+    uint16_t guest_realm = executor->guest_realm;
+    if (__builtin_expect(guest_realm != 0, 0) && !ta_guest_realm_switch(executor, 0)) return false;
+    executor->guest_realm = guest_realm;
     for (uint32_t i = 0; i < image->session_well_known_count; ++i)
         session->well_known[i] = executor->hot.well_known[image->session_well_known[i]];
     session->kept.parked_block = false;
+    /* The outcome's message is a view valid until the next call into the executor, which this is:
+     * the session runs again with it empty, never pointing at bytes another session wrote since. */
+    executor->effect.message = (ta_bytes){0};
     ta_pack_parked(executor);
     if (ta_at_rest(executor)) {
         ta_keep(executor, session);
@@ -347,13 +366,388 @@ static bool ta_park(ta_tinyscript_executor *executor)
     return true;
 }
 
-/* The caches name one session's handles, layouts and image: they start empty for the next. */
-static void ta_clear_caches(ta_tinyscript_executor *executor)
+/* The caches name one session's handles, layouts and image: they start empty for the next.
+ * Image keys belong to the immutable module image, so switching between sessions of the same
+ * module keeps them warm. */
+static void ta_clear_session_layouts(ta_tinyscript_executor *executor)
+{
+    if (++executor->layout_epoch == 0) {
+        ta_zero(executor->layout_fields, sizeof executor->layout_fields);
+        ta_zero(executor->image_overrides, sizeof executor->image_overrides);
+        executor->layout_epoch = 1;
+    }
+}
+
+static void ta_clear_caches(ta_tinyscript_executor *executor, bool same_module)
 {
     ta_invalidate_fields(executor);
-    for (unsigned i = 0; i < TA_IMAGE_KEY_CACHE; ++i) executor->hot.image_keys[i].name = -1;
-    ta_zero(executor->layout_fields, sizeof executor->layout_fields);
+    if (same_module) {
+        ta_clear_session_layouts(executor);
+    } else {
+        for (unsigned i = 0; i < TA_IMAGE_KEY_CACHE; ++i) executor->hot.image_keys[i].name = -1;
+        ta_zero(executor->layout_fields, sizeof executor->layout_fields);
+        ta_zero(executor->image_overrides, sizeof executor->image_overrides);
+        ta_zero(executor->native_fields, sizeof executor->native_fields);
+        ta_zero(executor->hot.namespace_reads, sizeof executor->hot.namespace_reads);
+        executor->layout_epoch = 1;
+    }
     executor->layouts_indexed = false;
+}
+
+/* Guest realms (p4-realms). The table is an array of realm records, the program's first; a record is
+ * an array of the realm's well-known ids, then its root, each tagged so the collector traces it. Every
+ * realm's function registry holds the table under ta_guest_realms_key, a key no function's record
+ * takes, so whichever realm is current reaches it. */
+/* After the ids and the root, an array of the realm's function object for each native (VOID for a
+ * native it holds none of; ta_realm_natives_own); the program's record has none. */
+enum { TA_GUEST_REALM_ROOT = TA_WELL_KNOWN_COUNT, TA_GUEST_REALM_NATIVES, TA_GUEST_REALM_WORDS };
+
+static ta_key ta_guest_realms_key(void)
+{
+    return ta_index_key(-0.5);
+}
+
+static uint32_t ta_guest_realm_table(const ta_tinyscript_executor *state)
+{
+    uint32_t registry = ta_well_known_id(state, TA_WELL_KNOWN_FUNCTION_REGISTRY);
+    ta_key key = ta_guest_realms_key();
+    uint64_t word;
+    if (!registry || !ta_record_own(ta_record_at(state, registry), &key, &word)) return 0;
+    return (uint32_t)word;
+}
+
+uint32_t ta_guest_realm_count(const ta_tinyscript_executor *state)
+{
+    uint32_t table = ta_guest_realm_table(state);
+    const ta_array *realms = table ? ta_array_at(state, table) : NULL;
+    return realms && realms->elements.dense ? realms->elements.size : 0;
+}
+
+/* The handle of a realm's record; 0 for one the table lacks. */
+static uint32_t ta_guest_realm_handle(const ta_tinyscript_executor *state, ta_guest_realm_query query)
+{
+    const ta_array *table = query.id ? ta_array_at(state, query.id) : NULL;
+    if (!table || !table->elements.dense || query.realm >= table->elements.size) return 0;
+    uint32_t handle = (uint32_t)table->elements.values[query.realm];
+    const ta_array *record = ta_array_at(state, handle);
+    return record && record->elements.dense && record->elements.size == TA_GUEST_REALM_WORDS ? handle : 0;
+}
+
+/* The record of a realm, writable (a session array is never copied); NULL for one the table lacks. */
+static ta_array *ta_guest_realm_record(ta_tinyscript_executor *state, ta_guest_realm_query query)
+{
+    uint32_t handle = ta_guest_realm_handle(state, query);
+    return handle ? ta_writable_array(state, ta_array_at(state, handle), handle) : NULL;
+}
+
+uint32_t ta_program_well_known(const ta_tinyscript_executor *state, uint32_t id)
+{
+    if (__builtin_expect(!state->guest_realm, 1)) return state->hot.well_known[id];
+    /* The program realm's record holds its ids as they were when another realm became current, and
+     * only the running realm makes intrinsics, so they are its ids still. */
+    uint32_t handle = ta_guest_realm_handle(state, (ta_guest_realm_query){0, ta_guest_realm_table(state)});
+    return handle ? (uint32_t)ta_array_at(state, handle)->elements.values[id] : 0;
+}
+
+static void ta_guest_realm_save(const ta_tinyscript_executor *state, ta_array *record)
+{
+    for (uint32_t i = 0; i < TA_WELL_KNOWN_COUNT; ++i)
+        record->elements.values[i] = ta_pack_value(TA_RECORD, state->hot.well_known[i]).bits;
+    record->elements.values[TA_GUEST_REALM_ROOT] = ta_record_ref(state->hot.root).bits;
+}
+
+static void ta_guest_realm_load(ta_tinyscript_executor *state, const ta_array *record)
+{
+    for (uint32_t i = 0; i < TA_WELL_KNOWN_COUNT; ++i) state->hot.well_known[i] = (uint32_t)record->elements.values[i];
+    uint64_t root = record->elements.values[TA_GUEST_REALM_ROOT];
+    state->hot.root = ta_tag_kind(root) == TA_RECORD ? ta_record_at(state, (uint32_t)root) : NULL;
+    ta_clear_caches(state, true);
+    ta_zero(state->native_fields, sizeof state->native_fields); /* A native's record is its realm's. */
+}
+
+bool ta_guest_realm_switch(ta_tinyscript_executor *state, uint32_t target)
+{
+    if (target == state->guest_realm) return true;
+    uint32_t table = ta_guest_realm_table(state);
+    ta_array *from = ta_guest_realm_record(state, (ta_guest_realm_query){state->guest_realm, table});
+    const ta_array *to = ta_guest_realm_record(state, (ta_guest_realm_query){target, table});
+    if (!from || !to) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    ta_guest_realm_save(state, from);
+    ta_guest_realm_load(state, to);
+    /* The program realm's Array.prototype stays an implicit prototype's while another realm runs. */
+    if (!target) state->hot.program_array_prototype = 0;
+    else if (!state->guest_realm) state->hot.program_array_prototype = (uint32_t)from->elements.values[TA_WELL_KNOWN_ARRAY_PROTOTYPE];
+    state->guest_realm = (uint16_t)target;
+    state->hot.guest_intrinsics = target != 0;
+    return true;
+}
+
+uint32_t ta_guest_realm_well_known(ta_tinyscript_executor *state, ta_guest_realm_query query)
+{
+    if (query.realm == state->guest_realm) return query.id < TA_WELL_KNOWN_COUNT ? state->hot.well_known[query.id] : 0;
+    const ta_array *record = ta_guest_realm_record(state, (ta_guest_realm_query){query.realm, ta_guest_realm_table(state)});
+    return record && query.id < TA_WELL_KNOWN_COUNT ? (uint32_t)record->elements.values[query.id] : 0;
+}
+
+uint32_t ta_constructor_realm_root(ta_tinyscript_executor *state, ta_binary64 constructor)
+{
+    uint32_t realm = state->linked ? ta_function_realm(state, constructor) : state->guest_realm;
+    if (realm == state->guest_realm) return 0;
+    const ta_array *record = ta_guest_realm_record(state, (ta_guest_realm_query){realm, ta_guest_realm_table(state)});
+    return record ? (uint32_t)record->elements.values[TA_GUEST_REALM_ROOT] : 0;
+}
+
+uint32_t ta_running_realm(const ta_tinyscript_executor *state)
+{
+    return state->guest_realm;
+}
+
+void ta_realm_array_prototype(const ta_tinyscript_executor *state, ta_array *array)
+{
+    uint32_t prototype = state->hot.well_known[TA_WELL_KNOWN_ARRAY_PROTOTYPE];
+    if (__builtin_expect(state->guest_realm != 0, 0) && prototype) array->prototype = ta_pack_value(TA_ARRAY, prototype);
+}
+
+/* An error of a kind with a message, made as a value in the running realm. */
+typedef struct { uint32_t kind; const char *message; } ta_error_made;
+
+static bool ta_error_value(ta_tinyscript_executor *state, const ta_error_made *error, ta_binary64 *value)
+{
+    if (!ta_ascii_value(state, ta_text(error->message))) return false;
+    ta_binary64 text = ta_pop_slot(state);
+    if (!ta_push(state, error->kind) || !ta_push_slot(state, text) || !ta_push_slot(state, ta_pack_value(TA_VOID, 0)) ||
+        !ta_error_operation(state, TA_INTRINSIC_ERROR_NEW)) return false;
+    *value = ta_pack_value(TA_RECORD, ta_pop(state));
+    return true;
+}
+
+/* The constructor's frame is the top one; when the call crossed realms, the bridge below it gives
+ * the caller's realm back, where the error is made. A built-in's frames (a driver's) may lie between:
+ * the first frame below them is the one that tells. */
+bool ta_construct_error(ta_tinyscript_executor *state, unsigned kind, const char *message)
+{
+    const ta_frame *below = NULL;
+    for (uint32_t depth = state->frame_count; depth >= 2 && below == NULL; --depth) {
+        const ta_frame *candidate = ta_frame_at(state, depth - 2);
+        if (candidate->function != &ta_driver_function) below = candidate;
+    }
+    uint32_t running = state->guest_realm;
+    if (!below || below->function != &ta_bridge_function || below->guest_realm == running)
+        return ta_language_error(state, kind, message);
+    ta_binary64 value;
+    if (!ta_guest_realm_switch(state, below->guest_realm)) return false;
+    bool made = ta_error_value(state, &(ta_error_made){kind, message}, &value);
+    if (!ta_guest_realm_switch(state, running) || !made) return false;
+    return ta_throw_pending(state, value);
+}
+
+ta_binary64 ta_realm_intrinsic(ta_tinyscript_executor *state, uint32_t native, uint32_t realm)
+{
+    ta_binary64 shared = ta_pack_value(TA_NATIVE, native);
+    if (__builtin_expect(!realm, 1)) return shared;
+    const ta_array *record = ta_guest_realm_record(state, (ta_guest_realm_query){realm, ta_guest_realm_table(state)});
+    uint64_t list = record ? record->elements.values[TA_GUEST_REALM_NATIVES] : 0;
+    const ta_array *natives = ta_tag_kind(list) == TA_ARRAY ? ta_array_at(state, (uint32_t)list) : NULL;
+    if (!natives || !natives->elements.dense || native >= natives->elements.size) return shared;
+    uint64_t word = natives->elements.values[native];
+    return ta_tag_kind(word) == TA_FUNCTION ? (ta_binary64){.bits = word} : shared;
+}
+
+bool ta_push_realm_native(ta_tinyscript_executor *state, uint32_t native)
+{
+    uint32_t realm = state->guest_realm;
+    ta_binary64 held = ta_realm_intrinsic(state, native, realm);
+    if (!realm || ta_tag_kind(held.bits) == TA_FUNCTION) return ta_push_slot(state, held);
+    ta_array *record = ta_guest_realm_record(state, (ta_guest_realm_query){realm, ta_guest_realm_table(state)});
+    uint64_t list = record ? record->elements.values[TA_GUEST_REALM_NATIVES] : 0;
+    if (ta_tag_kind(list) != TA_ARRAY) return ta_push_slot(state, held);
+    if (!ta_make_realm_native(state, native, realm)) return false;
+    /* Read again: making the function object may have moved the array. */
+    ta_array *natives = ta_writable_array(state, ta_array_at(state, (uint32_t)list), (uint32_t)list);
+    if (!natives || !natives->elements.dense || native >= natives->elements.size) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    natives->elements.values[native] = ta_peek(state, 0)->bits;
+    /* Its record's [[Prototype]], a native (%Function%, %Error%, %Function.prototype%), is the realm's
+     * function object for it, as the realm's build left those it walked (ta_realm_natives_own). */
+    const ta_bound_function *made = ta_bound_at(state, *ta_peek(state, 0));
+    const ta_record *properties = made ? ta_record_at(state, made->properties) : NULL;
+    if (!properties) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    if (ta_tag_kind(properties->prototype.bits) != TA_NATIVE) return true;
+    uint32_t handle = properties->identity;
+    if (!ta_push_realm_native(state, (uint32_t)properties->prototype.bits)) return false;
+    ta_record *writable = ta_writable_record(state, ta_record_at(state, handle));
+    if (!writable) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    writable->prototype = ta_pop_slot(state);
+    return true;
+}
+
+uint32_t ta_well_known_realm(ta_tinyscript_executor *state, uint32_t id, uint32_t handle)
+{
+    if (handle && id < TA_WELL_KNOWN_COUNT && state->hot.well_known[id] == handle) return state->guest_realm;
+    uint32_t table = ta_guest_realm_table(state);
+    const ta_array *realms = handle && id < TA_WELL_KNOWN_COUNT && table ? ta_array_at(state, table) : NULL;
+    for (uint32_t realm = 0; realms && realms->elements.dense && realm < realms->elements.size; ++realm) {
+        if (realm == state->guest_realm) continue;
+        const ta_array *record = ta_guest_realm_record(state, (ta_guest_realm_query){realm, table});
+        if (record && (uint32_t)record->elements.values[id] == handle) return realm;
+    }
+    return state->guest_realm;
+}
+
+bool ta_enter_realm(ta_tinyscript_executor *state, uint32_t realm, uint32_t *previous)
+{
+    *previous = state->guest_realm;
+    return ta_guest_realm_switch(state, realm);
+}
+
+bool ta_enter_function_realm(ta_tinyscript_executor *state, ta_binary64 function, uint32_t *previous)
+{
+    /* A guest realm's built-in is its own even in a session that never compiled code. */
+    return ta_enter_realm(state, ta_function_realm(state, function), previous);
+}
+
+bool ta_leave_function_realm(ta_tinyscript_executor *state, uint32_t previous)
+{
+    return ta_guest_realm_switch(state, previous);
+}
+
+/* A realm record of the current realm's ids and its natives' array, and the realms key in its
+ * function registry. */
+static bool ta_guest_realm_enrol(ta_tinyscript_executor *state, uint32_t *table, ta_binary64 natives)
+{
+    ta_binary64 words[TA_GUEST_REALM_WORDS] = {0};
+    words[TA_GUEST_REALM_NATIVES] = natives;
+    if (!ta_array_from_arguments(state, (ta_native_arguments){words, TA_GUEST_REALM_WORDS}, false)) return false;
+    ta_binary64 record = ta_pop_slot(state);
+    if (!*table) {
+        if (!ta_array_from_arguments(state, (ta_native_arguments){&record, 1}, false)) return false;
+        *table = (uint32_t)ta_pop_slot(state).bits;
+    } else {
+        ta_array *realms = ta_writable_array(state, ta_array_at(state, *table), *table);
+        if (!realms || realms->elements.size >= UINT16_MAX) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+        ta_map_pair entry = {.key = ta_index_key(realms->elements.size), .value = record.bits};
+        if (!ta_array_put(state, realms, &entry)) return false;
+        realms->length = realms->elements.size;
+    }
+    ta_record *registry = ta_get_function_registry(state);
+    ta_map_pair entry = {.key = ta_guest_realms_key(), .value = ta_pack_value(TA_ARRAY, *table).bits};
+    if (!registry || !ta_record_put(registry, &entry, ta_heap_arena(state))) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    ta_array *made = ta_writable_array(state, ta_array_at(state, ta_unpack_scalar(record)), ta_unpack_scalar(record));
+    if (!made) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    ta_guest_realm_save(state, made);
+    return true;
+}
+
+/* The first handle of a new realm's build, its index, each native's function object of the realm
+ * made so far (VOID for none yet), and whether the record walked holds an accessor made. */
+typedef struct { uint32_t first, realm; ta_binary64 *made; bool accessors; } ta_realm_natives;
+
+/* A word of the new realm's objects: a shared native becomes the realm's function object for it. */
+static bool ta_realm_native_word(ta_tinyscript_executor *state, ta_realm_natives *natives, uint64_t *word)
+{
+    if (ta_tag_kind(*word) != TA_NATIVE) return true;
+    uint32_t native = (uint32_t)*word;
+    if (!native || native >= TA_NATIVE_COUNT) return true;
+    if (ta_tag_kind(natives->made[native].bits) != TA_FUNCTION) {
+        if (!ta_make_realm_native(state, native, natives->realm)) return false;
+        natives->made[native] = ta_pop_slot(state);
+    }
+    *word = natives->made[native].bits;
+    return true;
+}
+
+/* A property's value: a native, as a word is; a virtual accessor (__proto__, a RegExp flag's getter)
+ * becomes an accessor of the realm's natives, so its getter is the realm's too. */
+static bool ta_realm_native_value(ta_tinyscript_executor *state, ta_realm_natives *natives, uint64_t *word)
+{
+    ta_accessor_descriptor accessor;
+    if (ta_tag_kind(*word) != 0 || !ta_accessor_pair(state, *word, &accessor)) return ta_realm_native_word(state, natives, word);
+    if (!ta_realm_native_word(state, natives, &accessor.get.bits) || !ta_realm_native_word(state, natives, &accessor.set.bits) ||
+        !ta_store_object(state, (ta_object){.kind = TA_OBJECT_ACCESSOR, .value.accessor = accessor})) return false;
+    *word = ta_pack_value(TA_ACCESSOR, ta_pop(state)).bits;
+    natives->accessors = true;
+    return true;
+}
+
+/* Every value of a table of properties or elements. */
+static bool ta_realm_native_table(ta_tinyscript_executor *state, ta_realm_natives *natives, ta_ordered_table *table)
+{
+    for (uint32_t i = 0; table->mapped && i < table->used; ++i)
+        if ((table->dense || table->entries[i].key.type) && !ta_realm_native_value(state, natives, &table->values[i])) return false;
+    return true;
+}
+
+/* Every value word of a record: its prototype and its properties' values, in each of its forms. A
+ * word is read again after each change, as making a function object may add a record. */
+static bool ta_realm_native_record(ta_tinyscript_executor *state, ta_realm_natives *natives, ta_record *record)
+{
+    natives->accessors = false;
+    if (!ta_realm_native_word(state, natives, &record->prototype.bits)) return false;
+    if (record->field_count == TA_RECORD_SHAPED) {
+        for (uint32_t i = 0; i < record->compact.shape->count; ++i)
+            if (!ta_realm_native_value(state, natives, ta_field_address(record, i))) return false;
+    } else if (record->field_count == TA_RECORD_TABLE) {
+        if (!ta_realm_native_table(state, natives, record->table)) return false;
+    } else {
+        for (uint32_t i = 0; i < record->field_count; ++i)
+            if (!ta_realm_native_value(state, natives, &ta_record_pairs(record)[i].value)) return false;
+    }
+    if (natives->accessors) record->has_own_accessors = true; /* Its virtual accessors are real ones now. */
+    return true;
+}
+
+/* A new realm's built-ins become its own (p4-realms): every native its records and accessors hold,
+ * so other.Array !== Array and a call of one runs in the realm. The walk takes the handles the build
+ * made, which follow the last one, and those the walk makes itself (a native's record). Natives made
+ * later in the realm take theirs from the array the walk leaves on the stack (ta_realm_intrinsic). */
+static bool ta_realm_natives_own(ta_tinyscript_executor *state, ta_realm_natives *natives)
+{
+    natives->made = ta_allocate(ta_heap_arena(state), TA_NATIVE_COUNT * sizeof *natives->made, _Alignof(ta_binary64));
+    if (!natives->made) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    for (uint32_t native = 0; native < TA_NATIVE_COUNT; ++native) natives->made[native] = ta_pack_value(TA_VOID, 0);
+    for (uint32_t id = natives->first; id <= state->hot.object_count; ++id) {
+        ta_object *object = &state->hot.objects[-(ptrdiff_t)id];
+        if (object->kind == TA_OBJECT_RECORD) {
+            if (!ta_realm_native_record(state, natives, object->value.ordinary.record)) return false;
+        } else if (object->kind == TA_OBJECT_ARRAY) { /* Array.prototype is an array. */
+            if (!ta_realm_native_table(state, natives, &object->value.array->elements)) return false;
+        } else if (object->kind == TA_OBJECT_ACCESSOR) {
+            ta_accessor_descriptor accessor = object->value.accessor;
+            if (!ta_realm_native_word(state, natives, &accessor.get.bits) || !ta_realm_native_word(state, natives, &accessor.set.bits))
+                return false;
+            state->hot.objects[-(ptrdiff_t)id].value.accessor = accessor;
+        }
+    }
+    return ta_array_from_arguments(state, (ta_native_arguments){natives->made, TA_NATIVE_COUNT}, false);
+}
+
+bool ta_guest_realm_create(ta_tinyscript_executor *state, uint32_t *realm)
+{
+    uint32_t table = ta_guest_realm_table(state), caller = state->guest_realm;
+    if (!table && (caller || !ta_guest_realm_enrol(state, &table, ta_pack_value(TA_VOID, 0))))
+        return caller ? ta_runtime_error(state, TA_TINYSCRIPT_TRAP) : false;
+    ta_array *from = ta_guest_realm_record(state, (ta_guest_realm_query){caller, table});
+    if (!from) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    ta_guest_realm_save(state, from);
+    /* A pristine realm: every intrinsic made again, in the session's heap. Bare names now read the
+     * running realm's global (ta_read_intrinsic_binding), not the shared natives. */
+    ta_zero(state->hot.well_known, sizeof state->hot.well_known);
+    state->hot.root = NULL;
+    state->hot.builtins_patched = true;
+    ta_clear_caches(state, true);
+    ta_zero(state->native_fields, sizeof state->native_fields);
+    uint32_t depth = state->hot.value_count, free_head = state->hot.free_head;
+    state->hot.free_head = 0; /* The build's handles follow the last one, for the walk. */
+    ta_realm_natives natives = {state->hot.object_count + 1, ta_array_at(state, table)->elements.size, NULL, false};
+    bool built = ta_build_intrinsics(state) && ta_global_object(state) && state->hot.value_count == depth + 1;
+    state->hot.value_count = depth;
+    built = built && ta_realm_natives_own(state, &natives);
+    state->hot.free_head = free_head;
+    built = built && ta_guest_realm_enrol(state, &table, ta_pop_slot(state));
+    *realm = built ? ta_array_at(state, table)->elements.size - 1 : 0;
+    const ta_array *back = ta_guest_realm_record(state, (ta_guest_realm_query){caller, table});
+    if (!back) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    ta_guest_realm_load(state, back);
+    return built;
 }
 
 ta_tinyscript_executor *ta_swap_in(ta_tinyscript_invocation *session)
@@ -361,6 +755,7 @@ ta_tinyscript_executor *ta_swap_in(ta_tinyscript_invocation *session)
     ta_tinyscript_executor *executor = session->executor;
     /* The current session stays as it is: parking it would collect its heap under the caches. */
     if (executor->current == session) return executor;
+    const ta_tinyscript_module *previous = executor->program;
     if (executor->current && !ta_park(executor)) return NULL;
     if (session->parked) {
         const uint8_t *parked = session->parked_at;
@@ -390,12 +785,17 @@ ta_tinyscript_executor *ta_swap_in(ta_tinyscript_invocation *session)
         ta_unkeep(executor, session);
         ta_clear_frames(executor); /* At rest: no frames, and its next locals start at the inline segment. */
     }
-    const ta_image_heap *image = &executor->module->image;
+    const ta_image_heap *image = &executor->program->image;
     ta_copy(executor->hot.well_known, image->well_known, sizeof executor->hot.well_known);
     for (uint32_t i = 0; i < image->session_well_known_count; ++i)
         executor->hot.well_known[image->session_well_known[i]] = session->well_known[i];
-    ta_clear_caches(executor);
+    ta_clear_caches(executor, previous != NULL && previous == executor->program);
     executor->current = session;
+    if (__builtin_expect(executor->guest_realm != 0, 0)) {
+        uint16_t guest_realm = executor->guest_realm;
+        executor->guest_realm = 0;
+        if (!ta_guest_realm_switch(executor, guest_realm)) return NULL;
+    }
     return executor;
 }
 
@@ -404,14 +804,42 @@ static ta_tinyscript_executor *ta_executor_in(ta_arena *arena)
     ta_tinyscript_executor *executor = ta_allocate(arena, sizeof *executor, _Alignof(ta_tinyscript_executor));
     if (executor) {
         executor->current = NULL;
+        executor->module = executor->program = NULL;
+        for (unsigned i = 0; i < TA_IMAGE_KEY_CACHE; ++i) executor->hot.image_keys[i].name = -1;
+        ta_zero(executor->hot.fields, sizeof executor->hot.fields);
+        ta_zero(executor->hot.cached_records, sizeof executor->hot.cached_records);
+        executor->hot.cached_sets = 0;
+        ta_zero(executor->hot.array_fields, sizeof executor->hot.array_fields);
+        ta_zero(executor->hot.string_fields, sizeof executor->hot.string_fields);
+        ta_zero(executor->hot.has_fields, sizeof executor->hot.has_fields);
+        ta_load_native_routes(executor);
+        ta_zero(executor->hot.typed_lengths, sizeof executor->hot.typed_lengths);
+        executor->hot.keyless.prototype = 0;
+        executor->hot.regexp_exec_epoch = 0;
+        executor->hot.collection_plain[0] = executor->hot.collection_plain[1] = 0;
+        executor->hot.plain_chain.parent = 0;
+        executor->hot.array_methods.parent = 0;
+        ta_zero(executor->hot.inherited, sizeof executor->hot.inherited);
+        ta_zero(executor->hot.plain_adds, sizeof executor->hot.plain_adds);
+        ta_zero(executor->hot.namespace_reads, sizeof executor->hot.namespace_reads);
+        executor->hot.field_epoch = 1;
+        ta_zero(executor->layout_fields, sizeof executor->layout_fields);
+        ta_zero(executor->native_fields, sizeof executor->native_fields);
+        ta_zero(executor->image_overrides, sizeof executor->image_overrides);
+        executor->layout_epoch = 1;
         executor->thrown.owner = NULL; /* no throw recorded yet: ta_unwind compares it */
         executor->thrown.bits = 0;
         executor->thrown.below[0].function = NULL;
         executor->allocator = (ta_tinyscript_allocator){0};
         executor->linked = NULL;
+        executor->external_call = NULL; /* A native run's: the wasm-host runtime sets its own. */
+        executor->replay = NULL;
         executor->realms = 0;
         executor->frame_chunks = NULL;
         executor->rest_base = executor->rest_top = executor->rest_end = NULL;
+        executor->effect_packet = (ta_buffer){0};
+        executor->host_packet = executor->host_scratch = (ta_buffer){0};
+        executor->host_owned = 0;
         executor->local_chunks = NULL;
         executor->local_chunk_count = executor->local_chunk_capacity = 0;
         executor->regexp_stack = NULL;
@@ -423,19 +851,95 @@ static ta_tinyscript_executor *ta_executor_in(ta_arena *arena)
     return executor;
 }
 
-ta_tinyscript_status ta_tinyscript_open_executor(const ta_tinyscript_executor_request *request,
-                                                 ta_tinyscript_executor **executor)
+/* Whether two of the caller's buffers share a byte. */
+static bool ta_buffers_overlap(ta_buffer a, ta_buffer b)
 {
-    if (!executor) return TA_TINYSCRIPT_INVALID;
-    *executor = NULL;
-    if (!request || !request->workspace.data || !request->allocator.allocate != !request->allocator.release)
+    uintptr_t p = (uintptr_t)a.data, q = (uintptr_t)b.data;
+    return p && q && a.capacity && b.capacity && p < q + b.capacity && q < p + a.capacity;
+}
+
+/* The bytes a host buffer of the engine request's takes from the allocator: none when it has data, or
+ * without an allocator; else its capacity. */
+static size_t ta_host_buffer_bytes(const ta_tinyscript_engine_request *request, ta_buffer buffer)
+{
+    if (buffer.data || !request->allocator.allocate) return 0;
+    return buffer.capacity;
+}
+
+/* Whether a host buffer of the engine request's resolves to some bytes: its own, or a block of the
+ * allocator's. A host hook needs both, so that its reports never stop a run with LIMIT for want of
+ * them. */
+static bool ta_host_buffer_given(const ta_tinyscript_engine_request *request, ta_buffer buffer)
+{
+    return buffer.capacity && (buffer.data || request->allocator.allocate);
+}
+
+enum { TA_HOST_HOOKS_KNOWN = TA_TINYSCRIPT_HOOK_PROMISE_REJECTION | TA_TINYSCRIPT_HOOK_COMPILE_STRINGS };
+
+enum { TA_HOST_PACKET_OWNED = 1, TA_HOST_SCRATCH_OWNED = 2 };
+
+static void ta_release_host_buffers(ta_tinyscript_executor *engine)
+{
+    ta_tinyscript_allocator *allocator = &engine->allocator;
+    if (engine->host_owned & TA_HOST_PACKET_OWNED)
+        allocator->release(allocator->context, engine->host_packet.data, engine->host_packet.capacity);
+    if (engine->host_owned & TA_HOST_SCRATCH_OWNED)
+        allocator->release(allocator->context, engine->host_scratch.data, engine->host_scratch.capacity);
+    engine->host_owned = 0;
+    engine->host_packet = engine->host_scratch = (ta_buffer){0};
+}
+
+ta_tinyscript_version_number ta_tinyscript_version(void)
+{
+    return (ta_tinyscript_version_number){TA_TINYSCRIPT_VERSION_MAJOR, TA_TINYSCRIPT_VERSION_MINOR, TA_TINYSCRIPT_VERSION_PATCH};
+}
+
+uint32_t ta_tinyscript_host_protocol_version(void)
+{
+    enum { host_protocol_version = 1 }; /* spec/host-protocol.xml's version. */
+    return host_protocol_version;
+}
+
+ta_tinyscript_status ta_tinyscript_engine_open(const ta_tinyscript_engine_request *request,
+                                               ta_tinyscript_engine **engine)
+{
+    if (!engine) return TA_TINYSCRIPT_INVALID;
+    *engine = NULL;
+    ta_tinyscript_executor **executor = engine;
+    const ta_tinyscript_shared_memory *shared = request ? &request->shared : NULL;
+    if (!request || !request->workspace.data || !request->allocator.allocate != !request->allocator.release ||
+        !shared->create != !shared->open || !shared->create != !shared->release ||
+        ta_buffers_overlap(request->host_packet, request->host_scratch) ||
+        ta_buffers_overlap(request->host_packet, request->workspace) ||
+        ta_buffers_overlap(request->host_scratch, request->workspace) ||
+        (request->host_hooks & ~(uint32_t)TA_HOST_HOOKS_KNOWN) ||
+        (request->host_hooks && (!ta_host_buffer_given(request, request->host_packet) ||
+                                 !ta_host_buffer_given(request, request->host_scratch))))
         return TA_TINYSCRIPT_INVALID;
     ta_arena arena = {request->workspace.data, request->workspace.capacity, 0, NULL};
     *executor = ta_executor_in(&arena);
     if (!*executor) return TA_TINYSCRIPT_LIMIT;
+    ta_tinyscript_allocator allocator = request->allocator;
+    size_t packet = ta_host_buffer_bytes(request, request->host_packet);
+    size_t scratch = ta_host_buffer_bytes(request, request->host_scratch);
+    (*executor)->host_packet = packet ? (ta_buffer){allocator.allocate(allocator.context, packet, 8), packet, 0} :
+        request->host_packet.data ? request->host_packet : (ta_buffer){0};
+    (*executor)->host_scratch = scratch ? (ta_buffer){allocator.allocate(allocator.context, scratch, 8), scratch, 0} :
+        request->host_scratch.data ? request->host_scratch : (ta_buffer){0};
+    (*executor)->allocator = allocator;
+    (*executor)->host_owned = (uint8_t)((packet && (*executor)->host_packet.data ? TA_HOST_PACKET_OWNED : 0) |
+        (scratch && (*executor)->host_scratch.data ? TA_HOST_SCRATCH_OWNED : 0));
+    if ((packet && !(*executor)->host_packet.data) || (scratch && !(*executor)->host_scratch.data)) {
+        ta_release_host_buffers(*executor);
+        *executor = NULL;
+        return TA_TINYSCRIPT_LIMIT;
+    }
     (*executor)->rest_base = (*executor)->rest_top = arena.data + arena.used;
     (*executor)->rest_end = arena.data + arena.capacity;
     (*executor)->allocator = request->allocator;
+    (*executor)->shared = request->shared;
+    (*executor)->track_rejections = (request->host_hooks & TA_TINYSCRIPT_HOOK_PROMISE_REJECTION) != 0;
+    (*executor)->vet_compile = (request->host_hooks & TA_TINYSCRIPT_HOOK_COMPILE_STRINGS) != 0;
     (*executor)->compile_cache_bytes = request->allocator.allocate ? request->compile_cache_bytes : 0;
     /* Two frames per guest call (the callee's and the call's return). */
     uint32_t depth = request->max_call_depth;
@@ -458,21 +962,62 @@ static ta_binary64 *ta_session_slots(ta_tinyscript_invocation *session, const ta
 typedef struct {
     ta_tinyscript_executor *executor; /* NULL: the record arena holds one of its own. */
     ta_bytes input;
+    ta_wire_join cli_arguments;
+    /* An offload's arguments (a u32 count, then each as a u32 length and its bytes, little-endian),
+     * copied with the request's input into the record, which are borrowed for the call only; NULL
+     * for a session that borrows them. */
+    const ta_bytes *owned;
     ta_arena record;   /* The session record, its slots and globals; and its heap, without heap. */
     uint8_t *heap;     /* A block of the allocator's for the heap, or NULL. */
     size_t heap_bytes;
 } ta_session_setup;
 
+static uint32_t ta_little32(const uint8_t *bytes)
+{
+    return (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 | (uint32_t)bytes[2] << 16 | (uint32_t)bytes[3] << 24;
+}
+
+/* The record's bytes for copies of the input and the encoded arguments (checked by the reload). */
+static size_t ta_owned_bytes(const ta_tinyscript_session_request *request, ta_bytes arguments)
+{
+    uint32_t count = arguments.length >= 4 ? ta_little32(arguments.data) : 0;
+    return request->input.length + arguments.length + 16 + (size_t)count * sizeof(ta_bytes);
+}
+
+static bool ta_own_inputs(ta_arena *arena, const ta_tinyscript_session_request *request, ta_session_setup *setup)
+{
+    if (request->input.data) {
+        uint8_t *input = ta_allocate(arena, request->input.length, 1);
+        if (!input) return false;
+        ta_copy(input, request->input.data, request->input.length);
+        setup->input = (ta_bytes){input, request->input.length};
+    }
+    ta_bytes encoded = *setup->owned;
+    uint32_t count = ta_little32(encoded.data);
+    if (!count) return true;
+    ta_bytes *arguments = ta_allocate(arena, count * sizeof *arguments, _Alignof(ta_bytes));
+    uint8_t *copy = ta_allocate(arena, encoded.length, 1);
+    if (!arguments || !copy) return false;
+    ta_copy(copy, encoded.data, encoded.length);
+    size_t at = 4;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t length = ta_little32(copy + at);
+        arguments[i] = (ta_bytes){copy + at + 4, length};
+        at += 4 + (size_t)length;
+    }
+    setup->cli_arguments = (ta_wire_join){arguments, count};
+    return true;
+}
+
 /* Opens a session and leaves it swapped in. */
-static ta_tinyscript_status ta_open_state(const ta_tinyscript_realm_request *request, ta_session_setup setup,
+static ta_tinyscript_status ta_open_state(const ta_tinyscript_session_request *request, ta_session_setup setup,
                                           ta_tinyscript_invocation **invocation)
 {
-    const ta_tinyscript_module *module = request->module;
+    const ta_tinyscript_module *module = request->program;
     uint32_t slot_count = request->slot_count;
-    ta_bytes input = setup.input;
     ta_arena arena = setup.record;
     ta_tinyscript_executor *state = setup.executor ? setup.executor : ta_executor_in(&arena);
-    ta_tinyscript_invocation *session = ta_allocate(&arena, ta_session_bytes(request->module), _Alignof(ta_tinyscript_invocation));
+    ta_tinyscript_invocation *session = ta_allocate(&arena, ta_session_bytes(request->program), _Alignof(ta_tinyscript_invocation));
     if (state == NULL || session == NULL) return TA_TINYSCRIPT_LIMIT;
     if (state->current && !ta_park(state)) return TA_TINYSCRIPT_LIMIT;
     session->executor = state; /* Its saved state is written when it is parked. */
@@ -485,11 +1030,12 @@ static ta_tinyscript_status ta_open_state(const ta_tinyscript_realm_request *req
     if (slot_count > (arena.capacity - arena.used) / sizeof *state->slots) return TA_TINYSCRIPT_LIMIT;
     ta_zero(state, offsetof(ta_tinyscript_executor, hot.values));
     ta_zero((uint8_t *)state + sizeof state->hot, offsetof(ta_tinyscript_executor, current) - sizeof state->hot);
+    /* The caches' entries are empty now; epoch 0 is the one an invalidated entry carries. */
+    state->layout_epoch = 1;
     state->workspace_start = setup.heap ? setup.heap : setup.record.data;
     state->slots = ta_allocate(&arena, slot_count * sizeof *state->slots, _Alignof(ta_binary64));
     if (!state->slots) return TA_TINYSCRIPT_LIMIT;
     state->slot_count = slot_count;
-    state->protocol = request->host_protocol == 2 ? 2 : 1;
     for (uint32_t i = 0; i < slot_count; ++i) state->slots[i].bits = ta_tag_prefix(TA_VOID);
     if (module->mutable_globals) {
         if (module->mutable_globals > (arena.capacity - arena.used) / sizeof *state->globals) return TA_TINYSCRIPT_LIMIT;
@@ -500,10 +1046,15 @@ static ta_tinyscript_status ta_open_state(const ta_tinyscript_realm_request *req
             if (global->slot) state->globals[global->slot - 1] = global->initial;
         }
     }
-    state->module = module;
+    if (setup.owned && !ta_own_inputs(&arena, request, &setup)) return TA_TINYSCRIPT_LIMIT;
+    ta_bytes input = setup.input;
+    state->cli_arguments = setup.cli_arguments;
+    state->module = state->program = module;
     ta_copy(state->hot.well_known, module->image.well_known, sizeof state->hot.well_known);
     state->hot.root = module->image.root;
     state->hot.has_guest_accessors = module->image.has_guest_accessors;
+    state->hot.image_top = module->image.top;
+    state->hot.image_count = module->image.count;
     if (module->table_count) {
         state->hot.image_slots = module->tables[0].slots;
         state->hot.image_slot_count = module->tables[0].length;
@@ -543,22 +1094,26 @@ static ta_tinyscript_status ta_open_state(const ta_tinyscript_realm_request *req
 
 /* A realm whose heap is the allocator's: a record block that never moves (the session, its slots
  * and globals) and a main heap block the safe points resize. The ceiling counts every block. */
-static ta_tinyscript_status ta_open_growing(const ta_tinyscript_realm_request *request, ta_bytes input,
+static ta_tinyscript_status ta_open_growing(const ta_tinyscript_session_request *request, const ta_bytes *owned,
                                              ta_tinyscript_invocation **realm)
 {
-    ta_tinyscript_executor *executor = request->executor;
+    ta_tinyscript_executor *executor = request->engine;
     ta_tinyscript_allocator allocator = executor->allocator;
-    const ta_tinyscript_module *module = request->module;
+    const ta_tinyscript_module *module = request->program;
     if (!allocator.allocate) return TA_TINYSCRIPT_INVALID;
     /* The record, its slots aligned after it (the allocator's blocks are 8-aligned), and globals. */
-    size_t record = ((ta_session_bytes(module) + 7) & ~(size_t)7) + ((size_t)request->slot_count + module->mutable_globals) * 8;
+    size_t record = ((ta_session_bytes(module) + 7) & ~(size_t)7) + ((size_t)request->slot_count + module->mutable_globals) * 8 +
+        (owned ? ta_owned_bytes(request, *owned) : 0);
     size_t heap = TA_HEAP_INITIAL + (module->memory_writable ? (size_t)module->pages * TA_PAGE_BYTES : 0);
-    size_t ceiling = request->workspace.capacity < TA_HEAP_CEILING ? request->workspace.capacity : TA_HEAP_CEILING;
+    /* The embedder's cap, or none for capacity 0: then only what the session record counts bounds it. */
+    size_t cap = request->workspace.capacity;
+    size_t ceiling = cap && cap < TA_HEAP_CEILING ? cap : TA_HEAP_CEILING;
     if (record > ceiling || heap > ceiling - record) return TA_TINYSCRIPT_LIMIT;
     uint8_t *record_block = allocator.allocate(allocator.context, record, 8);
     uint8_t *heap_block = record_block ? allocator.allocate(allocator.context, heap, 8) : NULL;
     ta_tinyscript_status status = TA_TINYSCRIPT_LIMIT;
-    if (heap_block) status = ta_open_state(request, (ta_session_setup){.executor = executor, .input = input,
+    if (heap_block) status = ta_open_state(request, (ta_session_setup){.executor = executor, .input = request->input,
+        .cli_arguments = {request->cli_arguments, request->cli_argument_count}, .owned = owned,
         .record = {record_block, record, 0, NULL}, .heap = heap_block, .heap_bytes = heap}, realm);
     if (status != TA_TINYSCRIPT_OK) {
         if (heap_block) allocator.release(allocator.context, heap_block, heap);
@@ -575,30 +1130,56 @@ static ta_tinyscript_status ta_open_growing(const ta_tinyscript_realm_request *r
     return TA_TINYSCRIPT_OK;
 }
 
-ta_tinyscript_status ta_tinyscript_open_realm(const ta_tinyscript_realm_request *request,
-                                              ta_tinyscript_invocation **realm)
+static ta_tinyscript_status ta_session_open(const ta_tinyscript_session_request *request, const ta_bytes *owned,
+                                           ta_tinyscript_session **session)
 {
-    if (!realm) return TA_TINYSCRIPT_INVALID;
-    *realm = NULL;
-    if (!request || !request->module || !request->executor || request->host_protocol > TA_HOST_PROTOCOL_NEWEST)
-        return TA_TINYSCRIPT_INVALID;
-    if (!request->module->explicit_abi) return TA_TINYSCRIPT_UNSUPPORTED;
+    if (!session) return TA_TINYSCRIPT_INVALID;
+    *session = NULL;
+    if (!request || !request->program || !request->engine ||
+        (request->input.length != 0 && request->input.data == NULL) || request->input.length > TA_PAGE_BYTES - 4 ||
+        (request->cli_argument_count != 0 && request->cli_arguments == NULL) ||
+        ta_buffers_overlap(request->workspace, request->engine->host_packet) ||
+        ta_buffers_overlap(request->workspace, request->engine->host_scratch)) return TA_TINYSCRIPT_INVALID;
+    for (uint32_t i = 0; i < request->cli_argument_count; ++i)
+        if (request->cli_arguments[i].length != 0 && request->cli_arguments[i].data == NULL) return TA_TINYSCRIPT_INVALID;
     ta_buffer workspace = request->workspace;
-    ta_tinyscript_status status = !workspace.data ? ta_open_growing(request, (ta_bytes){0}, realm) :
-        ta_open_state(request, (ta_session_setup){.executor = request->executor,
-            .record = {workspace.data, workspace.capacity, 0, NULL}}, realm);
-    if (status == TA_TINYSCRIPT_OK) ++request->executor->realms;
-    return status;
+    ta_tinyscript_status status = !workspace.data ? ta_open_growing(request, owned, session) :
+        ta_open_state(request, (ta_session_setup){.executor = request->engine, .input = request->input,
+            .cli_arguments = {request->cli_arguments, request->cli_argument_count}, .owned = owned,
+            .record = {workspace.data, workspace.capacity, 0, NULL}}, session);
+    if (status != TA_TINYSCRIPT_OK) return status;
+    ++request->engine->realms;
+    (*session)->executor->fresh = true;
+    return TA_TINYSCRIPT_OK;
 }
 
-uint32_t ta_host_protocol(const ta_tinyscript_executor *state)
+ta_tinyscript_status ta_tinyscript_session_open(const ta_tinyscript_session_request *request,
+                                                ta_tinyscript_session **session)
 {
-    return state->protocol;
+    return ta_session_open(request, NULL, session);
 }
 
-uint32_t ta_tinyscript_host_protocol_version(void)
+ta_tinyscript_status ta_session_open_owned(const ta_tinyscript_session_request *request, ta_bytes arguments,
+                                           ta_tinyscript_session **session)
 {
-    return TA_HOST_PROTOCOL_NEWEST;
+    return ta_session_open(request, &arguments, session);
+}
+
+bool ta_input_is_default(const ta_tinyscript_executor *state)
+{
+    return state->input.data == (const uint8_t *)ta_default_input;
+}
+
+void ta_session_reloaded(ta_tinyscript_executor *state)
+{
+    ta_clear_session_layouts(state);
+    ta_load_override_mask(state);
+    ta_invalidate_fields(state);
+    state->layouts_indexed = false;
+    state->iterator_result_layout = 0;
+    /* compiler.allow approvals name the source engine's compile cache entries: asked again here,
+     * once the overrides make the session's copy of the registry the one it reads. */
+    ta_compile_vets_forget(state);
 }
 
 ta_tinyscript_time_zone ta_realm_time_zone(const ta_tinyscript_executor *state)
@@ -607,19 +1188,76 @@ ta_tinyscript_time_zone ta_realm_time_zone(const ta_tinyscript_executor *state)
     return zone ? *zone : (ta_tinyscript_time_zone){0};
 }
 
-ta_tinyscript_status ta_tinyscript_close_executor(ta_tinyscript_executor *executor)
+ta_tinyscript_status ta_tinyscript_engine_close(ta_tinyscript_engine *engine)
 {
+    ta_tinyscript_executor *executor = engine;
     if (!executor) return TA_TINYSCRIPT_INVALID;
-    /* A realm still open may hold code the cache owns (a parked one is not current). */
+    /* A session still open may hold code the cache owns (a parked one is not current). */
     if (executor->current || executor->realms || (executor->linked && executor->linked->link_count)) return TA_TINYSCRIPT_INVALID;
     if (executor->linked) ta_linked_close(executor);
     ta_release_frames(executor);
+    ta_release_host_buffers(executor);
     return TA_TINYSCRIPT_OK;
 }
 
-ta_tinyscript_status ta_tinyscript_close_realm(ta_tinyscript_invocation *realm)
+void ta_release_shared(ta_tinyscript_executor *state, uint32_t id)
+{
+    const ta_object *object = state->hot.objects - id;
+    if (object->kind == TA_OBJECT_SHARED) state->shared.release(state->shared.context, object->value.shared);
+}
+
+bool ta_new_shared(ta_tinyscript_executor *state, ta_tinyscript_shared_block *block)
+{
+    state->hot.has_shared = true;
+    return ta_store_object(state, (ta_object){.kind = TA_OBJECT_SHARED, .value.shared = block});
+}
+
+/* The block as a handle, which holds the reference just taken; a handle that cannot be made gives
+ * it back. */
+static bool ta_hold_shared(ta_tinyscript_executor *state, ta_tinyscript_shared_block *block, uint32_t *store)
+{
+    if (!ta_new_shared(state, block)) {
+        state->shared.release(state->shared.context, block);
+        return false;
+    }
+    *store = (uint32_t)ta_pop(state);
+    return true;
+}
+
+bool ta_new_shared_block(ta_tinyscript_executor *state, const ta_tinyscript_shared_request *request, uint32_t *store)
+{
+    if (!state->shared.create) return ta_unsupported(state, "SharedArrayBuffer needs the host's shared memory (ta_tinyscript_shared_memory)");
+    ta_tinyscript_shared_block *block = state->shared.create(state->shared.context, request);
+    if (!block) return ta_language_error(state, TA_ERROR_RANGEERROR, "Array buffer allocation failed");
+    return ta_hold_shared(state, block, store);
+}
+
+bool ta_open_shared(ta_tinyscript_executor *state, uint64_t id, uint32_t *store)
+{
+    ta_tinyscript_shared_block *block = state->shared.open ? state->shared.open(state->shared.context, id) : NULL;
+    return block && ta_hold_shared(state, block, store);
+}
+
+/* Whether a session has held shared memory, read where its state lies: the executor while it is
+ * current, its parked copy, or what it keeps at rest. */
+static bool ta_session_has_shared(const ta_tinyscript_invocation *realm)
+{
+    if (realm->executor->current == realm) return realm->executor->hot.has_shared;
+    if (realm->parked) return ((const ta_hot_state *)(const void *)realm->parked_at)->has_shared;
+    return realm->kept.has_shared;
+}
+
+ta_tinyscript_status ta_tinyscript_session_close(ta_tinyscript_session *realm)
 {
     if (!realm) return TA_TINYSCRIPT_INVALID;
+    /* Every shared block the session still holds goes back to the host first; a session that cannot
+     * be swapped in to read its handles stays open (INVALID: the session the engine runs could not park). */
+    if (ta_session_has_shared(realm)) {
+        ta_tinyscript_executor *state = ta_swap_in(realm);
+        if (!state) return TA_TINYSCRIPT_INVALID;
+        for (uint32_t id = state->hot.object_count; id > 0; --id) ta_release_shared(state, id);
+        state->hot.has_shared = false;
+    }
     ta_tinyscript_executor *executor = realm->executor;
     if (executor->realms) --executor->realms;
     if (executor->linked) ta_linked_forget(executor, realm);
@@ -649,102 +1287,6 @@ ta_tinyscript_status ta_tinyscript_close_realm(ta_tinyscript_invocation *realm)
     return TA_TINYSCRIPT_OK;
 }
 
-static ta_tinyscript_status ta_invoke(ta_invocation_call arguments, ta_tinyscript_invocation **invocation)
-{
-    if (invocation == NULL) return TA_TINYSCRIPT_INVALID;
-    *invocation = NULL;
-    const ta_tinyscript_module *module = arguments.module;
-    const ta_tinyscript_invoke_request *request = arguments.request;
-    if (module == NULL || request == NULL ||
-        (request->workspace.data == NULL && (request->executor == NULL || !request->executor->allocator.allocate)) ||
-        (!request->name.length && !arguments.program) ||
-        (request->name.length && !request->name.data) ||
-        (arguments.typed && request->arguments != NULL) ||
-        (!arguments.typed && request->values != NULL) ||
-        (request->argument_count != 0 && request->arguments == NULL && request->values == NULL) ||
-        (request->input.length != 0 && request->input.data == NULL) ||
-        request->input.length > TA_PAGE_BYTES - 4 ||
-        (request->cli_argument_count != 0 && request->cli_arguments == NULL)) return TA_TINYSCRIPT_INVALID;
-    const ta_prepared_function *function = ta_find_export(module, request->name);
-    if ((!function && !arguments.program) || (function && function->type->count != request->argument_count)) return TA_TINYSCRIPT_INVALID;
-    if (!arguments.typed) {
-        /* Source-tagged dynamic results can expose their scalar Number payload
-         * or be read through read_result. Raw wasm i64 is a distinct ABI. */
-        bool tagged_result = function->source_signature && function->source_signature[0] == TA_DYNAMIC;
-        if (function->source_signature) {
-            if (!tagged_result) return TA_TINYSCRIPT_UNSUPPORTED;
-            for (uint32_t i = 0; i < function->type->count; ++i)
-                if (function->source_signature[i + 1] != function->type->arguments[i]) return TA_TINYSCRIPT_UNSUPPORTED;
-        }
-        if (function->type->result == TA_I64 && !tagged_result) return TA_TINYSCRIPT_UNSUPPORTED;
-        for (uint32_t i = 0; i < function->type->count; ++i)
-            if (function->type->arguments[i] == TA_I64) return TA_TINYSCRIPT_UNSUPPORTED;
-    }
-    for (uint32_t index = 0; index < request->cli_argument_count; ++index) {
-        ta_bytes argument = request->cli_arguments[index];
-        if (argument.length != 0 && argument.data == NULL) return TA_TINYSCRIPT_INVALID;
-    }
-    if (request->host_protocol > TA_HOST_PROTOCOL_NEWEST) return TA_TINYSCRIPT_INVALID;
-    ta_tinyscript_invocation *session;
-    ta_tinyscript_realm_request realm = {.module = module, .workspace = request->workspace, .executor = request->executor,
-        .host_protocol = request->host_protocol};
-    /* No data: a heap from the executor's allocator, growing up to the workspace's capacity, as a realm's. */
-    ta_tinyscript_status init = !request->workspace.data ? ta_open_growing(&realm, request->input, &session) :
-        ta_open_state(&realm, (ta_session_setup){.executor = request->executor, .input = request->input,
-            .record = {request->workspace.data, request->workspace.capacity, 0, NULL}}, &session);
-    if (init != TA_TINYSCRIPT_OK) return init;
-    if (!request->workspace.data) ++request->executor->realms; /* ta_tinyscript_close_realm closes it. */
-    ta_tinyscript_executor *state = session->executor;
-    state->hot.status = TA_TINYSCRIPT_YIELD;
-    if (function) state->result_type = function->source_signature ? function->source_signature[0] : function->type->result;
-    state->cli_arguments = (ta_wire_join){request->cli_arguments, request->cli_argument_count};
-    for (uint32_t index = 0; index < request->argument_count; ++index) {
-        if (arguments.typed) {
-            uint8_t type = function->source_signature == NULL ? function->type->arguments[index] : function->source_signature[index + 1];
-            ta_tinyscript_status status = ta_import_value(state, type, &request->values[index]);
-            if (status != TA_TINYSCRIPT_OK) return status;
-            continue;
-        }
-        double value = request->arguments[index];
-        if (function->type->arguments[index] == TA_BOOLEAN) {
-            if (module->scalar_abi && value != 0 && value != 1) return TA_TINYSCRIPT_INVALID;
-            if (!(value >= INT32_MIN && value <= INT32_MAX) || (double)(int32_t)value != value)
-                return TA_TINYSCRIPT_INVALID;
-            value = (double)(int32_t)value; /* An i32 has only one zero. */
-        }
-        if (function->type->arguments[index] == TA_F32) state->hot.values[state->hot.value_count++].bits = ta_demote_f64(value);
-        else state->hot.values[state->hot.value_count++].number = value;
-    }
-    if (!ta_enter_export(state, function)) return TA_TINYSCRIPT_LIMIT;
-    *invocation = session;
-    return TA_TINYSCRIPT_OK;
-}
-
-ta_tinyscript_status ta_tinyscript_start_program(const ta_tinyscript_module *module,
-                                                const ta_tinyscript_invoke_request *request,
-                                                ta_tinyscript_invocation **invocation)
-{
-    if (request && request->argument_count) {
-        if (invocation) *invocation = NULL;
-        return TA_TINYSCRIPT_INVALID;
-    }
-    return ta_invoke((ta_invocation_call){.module = module, .request = request, .typed = true, .program = true}, invocation);
-}
-
-ta_tinyscript_status ta_tinyscript_invoke(const ta_tinyscript_module *module,
-                                         const ta_tinyscript_invoke_request *request,
-                                         ta_tinyscript_invocation **invocation)
-{
-    return ta_invoke((ta_invocation_call){.module = module, .request = request}, invocation);
-}
-
-ta_tinyscript_status ta_tinyscript_invoke_values(const ta_tinyscript_module *module,
-                                                const ta_tinyscript_invoke_request *request,
-                                                ta_tinyscript_invocation **invocation)
-{
-    return ta_invoke((ta_invocation_call){.module = module, .request = request, .typed = true}, invocation);
-}
-
 ta_tinyscript_status ta_import_concrete_value(ta_tinyscript_executor *state, uint8_t expected,
                                             const ta_tinyscript_value *value)
 {
@@ -766,7 +1308,7 @@ ta_tinyscript_status ta_import_concrete_value(ta_tinyscript_executor *state, uin
             break;
         case TA_BOOLEAN:
             scalar = value->number;
-            if (state->module->scalar_abi) {
+            if (state->program->scalar_abi) {
                 if (value->kind != TA_TINYSCRIPT_BOOLEAN_VALUE || (scalar != 0 && scalar != 1))
                     return TA_TINYSCRIPT_INVALID;
             } else if (value->kind != TA_TINYSCRIPT_NUMBER_VALUE || !(scalar >= INT32_MIN && scalar <= INT32_MAX) ||
@@ -794,13 +1336,10 @@ ta_tinyscript_status ta_import_concrete_value(ta_tinyscript_executor *state, uin
                 if (bytes.length == 2) scalar += 1u + bytes.data[0] + ((uint32_t)bytes.data[1] << 8);
                 break;
             }
-            ta_buffer *storage = ta_allocate(&state->hot.managed, sizeof *storage, _Alignof(ta_buffer));
             uint8_t *copy = ta_allocate(&state->hot.managed, bytes.length, 1);
-            if (storage == NULL || copy == NULL) return TA_TINYSCRIPT_LIMIT;
+            if (copy == NULL) return TA_TINYSCRIPT_LIMIT;
             ta_copy(copy, bytes.data, bytes.length);
-            *storage = (ta_buffer){copy, bytes.length, bytes.length};
-            ta_object obj = {.kind = TA_OBJECT_STRING, .value.string = {storage, bytes.length}};
-            return ta_store_object(state, obj) ? TA_TINYSCRIPT_OK : (ta_tinyscript_status)state->hot.status;
+            return ta_store_object(state, ta_flat_string(copy, (uint32_t)bytes.length)) ? TA_TINYSCRIPT_OK : (ta_tinyscript_status)state->hot.status;
         }
         default: return TA_TINYSCRIPT_INVALID;
     }
@@ -838,25 +1377,47 @@ static ta_tinyscript_status ta_import_value(ta_tinyscript_executor *state, uint8
  * paused is dropped, and a generator whose body was on the stack reads as
  * completed (ta_generator_resume). What the run wrote stays. A stopped
  * module start leaves the start failed (TRAP), as a trap in it does. */
+static void ta_abandon(ta_tinyscript_executor *realm)
+{
+    ta_clear_frames(realm);
+    realm->hot.value_count = 0;
+    realm->hot.pending = 0;
+    realm->hot.pending_error = 0;
+    ta_native_journal_end(realm);
+    realm->promise_draining = false;
+    realm->fuel_credit = 0;
+    realm->module = realm->program;
+    ta_guest_realm_home(realm);
+    realm->effect = (ta_tinyscript_outcome){0};
+    realm->pending_intrinsic = 0;
+    realm->effect_truth_result = false;
+    realm->effect_result = 0;
+    realm->effect_date_result = 0;
+    realm->effect_intl_result = false;
+    realm->effect_atomics = 0;
+    realm->compile_vet = TA_VET_NONE;
+    realm->compile_vet_failed = 0;
+    realm->resume_kind = TA_TINYSCRIPT_NEXT;
+    realm->result_type = TA_VOID;
+    realm->result_bits = 0;
+    realm->hot.status = realm->initializing ? TA_TINYSCRIPT_TRAP : TA_TINYSCRIPT_OK;
+}
+
 static bool ta_between_calls(ta_tinyscript_executor *realm)
 {
-    /* A run paused on a notification is abandoned as one its fuel stopped is. */
-    if (realm && (realm->hot.status == TA_TINYSCRIPT_YIELD || realm->hot.status == TA_TINYSCRIPT_NOTIFY)) {
-        ta_clear_frames(realm);
-        realm->hot.value_count = 0;
-        realm->hot.pending = 0;
-        realm->hot.pending_error = 0;
-        ta_native_journal_end(realm);
-        realm->promise_draining = false;
-        realm->module = ta_linked_program(realm->module);
-        realm->effect = (ta_tinyscript_outcome){0};
-        realm->effect_truth_result = realm->effect_undefined_result = false;
-        realm->effect_date_result = 0;
-        realm->resume_kind = TA_TINYSCRIPT_NEXT;
-        realm->hot.status = realm->initializing ? TA_TINYSCRIPT_TRAP : TA_TINYSCRIPT_OK;
-    }
+    /* A run paused on a notification, or a start waiting on async replies, is abandoned as one its fuel stopped is. */
+    if (realm && (realm->hot.status == TA_TINYSCRIPT_YIELD || realm->hot.status == TA_TINYSCRIPT_NOTIFY ||
+                  realm->hot.status == TA_TINYSCRIPT_WAITING))
+        ta_abandon(realm);
     return realm && (realm->hot.status == TA_TINYSCRIPT_OK || realm->hot.status == TA_TINYSCRIPT_DONE ||
                      realm->hot.status == TA_TINYSCRIPT_THROWN || realm->hot.status == TA_TINYSCRIPT_TRAP);
+}
+
+/* ta_tinyscript_cancel: any call in flight is abandoned; a session between calls stays as it is. */
+static ta_tinyscript_status ta_executor_cancel(ta_tinyscript_executor *realm)
+{
+    if (realm->hot.status == TA_TINYSCRIPT_EFFECT || realm->hot.status == TA_TINYSCRIPT_SUSPENDED) ta_abandon(realm);
+    return ta_between_calls(realm) ? TA_TINYSCRIPT_OK : TA_TINYSCRIPT_INVALID;
 }
 
 static ta_tinyscript_status ta_executor_write_slot(ta_tinyscript_executor *realm, uint32_t slot,
@@ -881,39 +1442,159 @@ static ta_tinyscript_status ta_executor_write_slot(ta_tinyscript_executor *realm
     return status;
 }
 
+/* Whether a session value suits argument i of function: its source type, any for a dynamic one. */
+static bool ta_argument_fits(const ta_prepared_function *function, uint32_t i, ta_binary64 value)
+{
+    uint8_t expected = function->source_signature ? function->source_signature[i + 1] : function->type->arguments[i];
+    if (expected == TA_F32) expected = TA_NUMBER;
+    if (expected == TA_ITER_RESULT) expected = TA_RECORD;
+    return expected == TA_DYNAMIC || ta_tag_kind(value.bits) == expected;
+}
+
+/* A session value as argument i's WebAssembly lane. */
+static ta_binary64 ta_argument_lane(const ta_prepared_function *function, uint32_t i, ta_binary64 value)
+{
+    uint8_t lane = function->type->arguments[i];
+    if (lane == TA_F32) return (ta_binary64){.bits = ta_demote_f64(value.number)};
+    return lane == TA_I64 ? value : (ta_binary64){.number = ta_unpack_scalar(value)};
+}
+
+/* The arguments of a call on the value stack, from the request's one source: slots (checked before
+ * any is placed, so placing cannot fail), values (imported as their lanes take them), or cbor_args
+ * (each item imported through the engine's scratch, then checked as a slot's value is). */
+static ta_tinyscript_status ta_place_arguments(ta_tinyscript_executor *realm, const ta_tinyscript_call_request *request,
+                                               const ta_prepared_function *function)
+{
+    uint32_t count = request->argument_count;
+    if (count == 0) return TA_TINYSCRIPT_OK;
+    if (request->slots) {
+        for (uint32_t i = 0; i < count; ++i)
+            if (request->slots[i] >= realm->slot_count || !ta_argument_fits(function, i, realm->slots[request->slots[i]]))
+                return TA_TINYSCRIPT_INVALID;
+        for (uint32_t i = 0; i < count; ++i) realm->hot.values[i] = ta_argument_lane(function, i, realm->slots[request->slots[i]]);
+        realm->hot.value_count = count;
+        return TA_TINYSCRIPT_OK;
+    }
+    if (request->values) {
+        for (uint32_t i = 0; i < count; ++i) {
+            uint8_t type = function->source_signature ? function->source_signature[i + 1] : function->type->arguments[i];
+            ta_tinyscript_status status = ta_import_value(realm, type, &request->values[i]);
+            if (status != TA_TINYSCRIPT_OK) return status;
+        }
+        return TA_TINYSCRIPT_OK;
+    }
+    ta_bytes items = request->cbor_args;
+    uint64_t length;
+    if (!ta_cbor_read_head(&items, TA_CBOR_ARRAY, &length) || length != count) return TA_TINYSCRIPT_INVALID;
+    for (uint32_t i = 0; i < count; ++i) {
+        ta_bytes rest = items;
+        if (!ta_cbor_skip(&rest)) return TA_TINYSCRIPT_INVALID;
+        ta_binary64 value;
+        ta_tinyscript_status status = ta_import_cbor(realm,
+            (ta_cbor_import){{items.data, (size_t)(rest.data - items.data)}, realm->host_scratch}, &value);
+        if (status != TA_TINYSCRIPT_OK) return status;
+        if (!ta_argument_fits(function, i, value)) return TA_TINYSCRIPT_INVALID;
+        realm->hot.values[realm->hot.value_count++] = ta_argument_lane(function, i, value);
+        items = rest;
+    }
+    return items.length ? TA_TINYSCRIPT_INVALID : TA_TINYSCRIPT_OK;
+}
+
+/* Whether argument i of function accepts a JS Array (for passing CLI arguments to main(args)). */
+static bool ta_argument_accepts_array(const ta_prepared_function *function, uint32_t i)
+{
+    uint8_t expected = function->source_signature ? function->source_signature[i + 1] : function->type->arguments[i];
+    return expected == TA_ARRAY || expected == TA_DYNAMIC;
+}
+
+/* Builds a JS string[] array from the session's cli_arguments and places it as main's argument 0. */
+static ta_tinyscript_status ta_place_cli_arguments(ta_tinyscript_executor *realm, const ta_prepared_function *function)
+{
+    ta_arena saved = realm->hot.managed;
+    const ta_record *root = realm->hot.root;
+    uint32_t count = realm->hot.object_count, free_head = realm->hot.free_head, previous = realm->hot.status;
+    realm->hot.importing_data = true;
+    ta_tinyscript_status status = TA_TINYSCRIPT_OK;
+    ta_binary64 array = {0};
+    if (!ta_array_instruction(realm, TA_INTRINSIC_ARRAY_NEW)) {
+        status = realm->hot.status == previous ? TA_TINYSCRIPT_LIMIT : (ta_tinyscript_status)realm->hot.status;
+    } else {
+        double ref = ta_pop(realm);
+        array = ta_pack_value(TA_ARRAY, ref);
+        for (uint32_t i = 0; i < realm->cli_arguments.count; ++i) {
+            ta_binary64 item;
+            status = ta_utf8_string_value(realm, realm->cli_arguments.parts[i], &item);
+            if (status != TA_TINYSCRIPT_OK) break;
+            if (!ta_push(realm, ref) || !ta_push_slot(realm, item) ||
+                !ta_array_instruction(realm, TA_INTRINSIC_ARRAY_APPEND)) {
+                status = realm->hot.status == previous ? TA_TINYSCRIPT_LIMIT : (ta_tinyscript_status)realm->hot.status;
+                break;
+            }
+            --realm->hot.value_count;
+        }
+    }
+    realm->hot.importing_data = false;
+    for (uint32_t id = free_head; id != realm->hot.free_head;) {
+        ta_object *item = realm->hot.objects - id;
+        uint32_t next = item->kept_next;
+        item->kept_next = 0;
+        if (status != TA_TINYSCRIPT_OK) *item = (ta_object){.kind = TA_OBJECT_FREE, .value.next_free = next};
+        id = next;
+    }
+    if (status != TA_TINYSCRIPT_OK) {
+        realm->hot.managed = saved;
+        realm->hot.object_count = count;
+        realm->hot.free_head = free_head;
+        realm->hot.root = root;
+        realm->hot.value_count = 0;
+        realm->hot.status = previous;
+        return status;
+    }
+    realm->hot.values[0] = ta_argument_lane(function, 0, array);
+    realm->hot.value_count = 1;
+    realm->hot.status = previous;
+    return TA_TINYSCRIPT_OK;
+}
+
 static ta_tinyscript_status ta_executor_call(ta_tinyscript_executor *realm, const ta_tinyscript_call_request *request)
 {
     ta_heap_safe_point(realm);
-    if (!ta_between_calls(realm) || !request || (request->argument_count && !request->slots))
-        return TA_TINYSCRIPT_INVALID;
+    if (!ta_between_calls(realm) || !request || (request->name.length && !request->name.data)) return TA_TINYSCRIPT_INVALID;
+    uint32_t sources = (request->slots != NULL) + (request->values != NULL) + (request->cbor_args.data != NULL);
+    if (request->argument_count ? sources != 1 : sources > 1) return TA_TINYSCRIPT_INVALID;
     /* A trap in linked code ends the run with no bridge to restore the program (d-linked-images). */
-    realm->module = ta_linked_program(realm->module);
-    if (!realm->module->explicit_abi) return TA_TINYSCRIPT_UNSUPPORTED;
+    realm->module = realm->program;
+    ta_guest_realm_home(realm);
+    /* An image without tinyscript's export ABI takes only values (its raw lanes). */
+    if (!realm->module->explicit_abi && !request->values && request->argument_count) return TA_TINYSCRIPT_UNSUPPORTED;
     if (realm->initializing) return (ta_tinyscript_status)realm->hot.status;
+    /* An empty name runs the module start alone. */
     const ta_prepared_function *function = ta_find_export(realm->module, request->name);
-    if (!function || function->type->count != request->argument_count) return TA_TINYSCRIPT_INVALID;
-    for (uint32_t i = 0; i < request->argument_count; ++i) {
-        if (request->slots[i] >= realm->slot_count) return TA_TINYSCRIPT_INVALID;
-        uint8_t expected = function->source_signature ? function->source_signature[i + 1] : function->type->arguments[i];
-        if (expected == TA_F32) expected = TA_NUMBER;
-        if (expected == TA_ITER_RESULT) expected = TA_RECORD;
-        if (expected != TA_DYNAMIC && ta_tag_kind(realm->slots[request->slots[i]].bits) != expected)
-            return TA_TINYSCRIPT_INVALID;
-    }
-    /* All arguments have been checked. Starting the frame cannot allocate. */
+    bool cli_array = request->argument_count == 0 && sources == 0 && function != NULL &&
+        realm->fresh && realm->module->explicit_abi &&
+        ta_equal(request->name, ta_text("main")) && function->type->count == 1 &&
+        ta_argument_accepts_array(function, 0);
+    if ((request->name.length && !function) || (!cli_array && (function ? function->type->count : 0) != request->argument_count))
+        return TA_TINYSCRIPT_INVALID;
     ta_clear_frames(realm);
-    realm->hot.value_count = request->argument_count;
-    for (uint32_t i = 0; i < request->argument_count; ++i) {
-        ta_binary64 value = realm->slots[request->slots[i]];
-        uint8_t lane = function->type->arguments[i];
-        if (lane == TA_F32) realm->hot.values[i].bits = ta_demote_f64(value.number);
-        else realm->hot.values[i] = lane == TA_I64 ? value : (ta_binary64){.number = ta_unpack_scalar(value)};
+    realm->hot.value_count = 0;
+    uint32_t previous = realm->hot.status;
+    ta_tinyscript_status placed = !function ? TA_TINYSCRIPT_OK :
+        cli_array ? ta_place_cli_arguments(realm, function) : ta_place_arguments(realm, request, function);
+    if (placed != TA_TINYSCRIPT_OK) {
+        realm->hot.value_count = 0;
+        realm->hot.status = previous;
+        return placed;
     }
-    realm->result_type = function->source_signature ? function->source_signature[0] : function->type->result;
+    realm->result_type = !function ? TA_VOID : function->source_signature ? function->source_signature[0] : function->type->result;
     realm->result_bits = 0;
     realm->effect = (ta_tinyscript_outcome){0};
-    realm->input = (ta_bytes){(const uint8_t *)ta_default_input, sizeof ta_default_input - 1};
-    realm->cli_arguments = (ta_wire_join){0};
+    /* The session request's input and command-line arguments are its first call's. */
+    if (!realm->fresh) {
+        realm->input = (ta_bytes){(const uint8_t *)ta_default_input, sizeof ta_default_input - 1};
+        realm->cli_arguments = (ta_wire_join){0};
+    }
+    realm->fresh = false;
     realm->resume_kind = TA_TINYSCRIPT_NEXT;
     realm->hot.status = TA_TINYSCRIPT_YIELD;
     return ta_enter_export(realm, function) ? TA_TINYSCRIPT_OK : TA_TINYSCRIPT_LIMIT;
@@ -925,10 +1606,19 @@ static ta_tinyscript_status ta_executor_run_jobs(ta_tinyscript_executor *realm)
 {
     ta_heap_safe_point(realm);
     if (!ta_between_calls(realm)) return TA_TINYSCRIPT_INVALID;
-    realm->module = ta_linked_program(realm->module);
+    realm->module = realm->program;
+    ta_guest_realm_home(realm);
     if (realm->initializing) return (ta_tinyscript_status)realm->hot.status;
-    if (!realm->promise_jobs) return TA_TINYSCRIPT_DONE;
+    if (!realm->promise_jobs && !realm->rejections_queued) return TA_TINYSCRIPT_DONE;
     uint32_t previous = realm->hot.status;
+    /* The preceding call's result stays the realm's once the jobs ran: it waits below the driver as an
+     * export's outcome does, so an async main's promise is read after the timers that settle it. */
+    ta_promise_outcome kept = {{.bits = realm->result_bits}, previous == TA_TINYSCRIPT_DONE && realm->effect.has_result, false,
+                               realm->result_type};
+    if (!kept.has_result) kept = (ta_promise_outcome){ta_pack_value(TA_VOID, 0), false, false, TA_VOID};
+    const ta_tinyscript_outcome effect = realm->effect;
+    const uint8_t lane = realm->result_type;
+    const uint64_t bits = realm->result_bits;
     ta_clear_frames(realm);
     realm->hot.value_count = 0;
     realm->result_type = TA_VOID;
@@ -938,12 +1628,15 @@ static ta_tinyscript_status ta_executor_run_jobs(ta_tinyscript_executor *realm)
     realm->cli_arguments = (ta_wire_join){0};
     realm->resume_kind = TA_TINYSCRIPT_NEXT;
     realm->hot.status = TA_TINYSCRIPT_YIELD;
-    if (ta_promise_drain(realm, &(ta_promise_outcome){ta_pack_value(TA_VOID, 0), false, false, TA_VOID})) return TA_TINYSCRIPT_OK;
-    /* Nothing ran: the realm stays between calls, its jobs queued. */
+    if (ta_promise_drain(realm, &kept)) return TA_TINYSCRIPT_OK;
+    /* Nothing ran: the realm stays between calls, its jobs queued and its result kept. */
     ta_clear_frames(realm);
     realm->hot.value_count = 0;
     realm->promise_draining = false;
     realm->hot.status = previous;
+    realm->effect = effect;
+    realm->result_type = lane;
+    realm->result_bits = bits;
     return TA_TINYSCRIPT_LIMIT;
 }
 
@@ -995,11 +1688,22 @@ static ta_tinyscript_status ta_executor_bind_global(ta_tinyscript_executor *real
     return status;
 }
 
-static ta_tinyscript_status ta_cbor_text_value(ta_tinyscript_executor *state, ta_bytes *input, ta_binary64 *value)
+static ta_tinyscript_status ta_utf8_string_value(ta_tinyscript_executor *state, ta_bytes bytes, ta_binary64 *value)
 {
-    ta_bytes bytes;
-    if (!ta_cbor_read_span(input, TA_CBOR_TEXT, &bytes)) return TA_TINYSCRIPT_INVALID;
     if (bytes.length > SIZE_MAX / 2 || bytes.length > INT32_MAX) return TA_TINYSCRIPT_LIMIT;
+    /* A short text the module spells as a literal is that literal, as JSON.parse's strings are: no
+     * handle, and nothing for the next collection to trace or move. An event's field names are. */
+    enum { TA_CBOR_LITERAL_BYTES = 32 };
+    if (bytes.length > 1 && bytes.length <= TA_CBOR_LITERAL_BYTES) {
+        uint8_t stack[2 * TA_CBOR_LITERAL_BYTES];
+        ta_buffer decoded = {stack, sizeof stack, 0};
+        uint32_t offset;
+        if (ta_tinyscript_decode_utf8(bytes, &decoded) == TA_TINYSCRIPT_OK && decoded.length > 2 &&
+            ta_module_literal_find(state, (ta_bytes){stack, decoded.length}, &offset)) {
+            *value = ta_pack_value(TA_STRING, (double)offset);
+            return TA_TINYSCRIPT_OK;
+        }
+    }
     ta_buffer units = {.capacity = bytes.length * 2};
     units.data = ta_allocate(&state->hot.managed, units.capacity, 1);
     if (!units.data) return TA_TINYSCRIPT_LIMIT;
@@ -1013,14 +1717,17 @@ static ta_tinyscript_status ta_cbor_text_value(ta_tinyscript_executor *state, ta
         return TA_TINYSCRIPT_OK;
     }
     ta_arena_trim(&state->hot.managed, units.data + units.capacity, units.capacity - units.length);
-    units.capacity = units.length;
-    ta_buffer *storage = ta_allocate(&state->hot.managed, sizeof *storage, _Alignof(ta_buffer));
-    if (!storage) return TA_TINYSCRIPT_LIMIT;
-    *storage = units;
-    if (!ta_store_object(state, (ta_object){.kind = TA_OBJECT_STRING, .value.string = {storage, units.length}}))
+    if (!ta_store_object(state, ta_flat_string(units.data, (uint32_t)units.length)))
         return state->hot.status;
     *value = ta_pack_value(TA_STRING, ta_pop(state));
     return TA_TINYSCRIPT_OK;
+}
+
+static ta_tinyscript_status ta_cbor_text_value(ta_tinyscript_executor *state, ta_bytes *input, ta_binary64 *value)
+{
+    ta_bytes bytes;
+    if (!ta_cbor_read_span(input, TA_CBOR_TEXT, &bytes)) return TA_TINYSCRIPT_INVALID;
+    return ta_utf8_string_value(state, bytes, value);
 }
 
 static ta_tinyscript_status ta_cbor_scalar(ta_tinyscript_executor *state, ta_bytes *input, ta_binary64 *value)
@@ -1066,8 +1773,8 @@ static ta_tinyscript_status ta_cbor_scalar(ta_tinyscript_executor *state, ta_byt
         *value = ta_pack_value(TA_NUMBER, number);
         return TA_TINYSCRIPT_OK;
     }
-    if (major == TA_CBOR_BYTES && state->protocol == 2) {
-        /* Host protocol version 2: a byte string is a new Uint8Array of its bytes. */
+    if (major == TA_CBOR_BYTES) {
+        /* A byte string is a new Uint8Array of its bytes. */
         ta_bytes bytes;
         if (!ta_cbor_read_span(input, TA_CBOR_BYTES, &bytes)) return TA_TINYSCRIPT_INVALID;
         if (bytes.length > UINT32_MAX) return TA_TINYSCRIPT_LIMIT;
@@ -1076,6 +1783,19 @@ static ta_tinyscript_status ta_cbor_scalar(ta_tinyscript_executor *state, ta_byt
         if (bytes.length) ta_copy((uint8_t *)(uintptr_t)made->bytes.data, bytes.data, bytes.length);
         *value = ta_pop_slot(state);
         return TA_TINYSCRIPT_OK;
+    }
+    if (major == TA_CBOR_TAG) {
+        /* The shared tag over [id]: the host's block as a SharedArrayBuffer. */
+        ta_bytes rest = *input;
+        uint64_t tag, count, id;
+        if (ta_cbor_read_head(&rest, TA_CBOR_TAG, &tag) && tag == TA_CBOR_TAG_SHARED) {
+            if (!ta_cbor_read_head(&rest, TA_CBOR_ARRAY, &count) || count != 1 || !ta_cbor_read_head(&rest, TA_CBOR_UNSIGNED, &id))
+                return TA_TINYSCRIPT_INVALID;
+            if (!ta_shared_buffer_open(state, id)) return TA_TINYSCRIPT_INVALID;
+            *input = rest;
+            *value = ta_pop_slot(state);
+            return TA_TINYSCRIPT_OK;
+        }
     }
     ta_wire_value scalar;
     if (head != TA_CBOR_FLOAT64 && major != TA_CBOR_TAG) return TA_TINYSCRIPT_UNSUPPORTED;
@@ -1159,7 +1879,6 @@ static ta_tinyscript_status ta_cbor_tree(ta_tinyscript_executor *state, ta_cbor_
  * A short buffer or malformed nested value can therefore unwind every new
  * allocation without tracing the heap or touching existing guest objects. */
 /* A CBOR message to read into the heap, and the scratch its frames take. */
-typedef struct { ta_bytes message; ta_buffer scratch; } ta_cbor_import;
 
 static ta_tinyscript_status ta_import_cbor(ta_tinyscript_executor *realm, ta_cbor_import source, ta_binary64 *value)
 {
@@ -1174,11 +1893,18 @@ static ta_tinyscript_status ta_import_cbor(ta_tinyscript_executor *realm, ta_cbo
     ta_arena frames = {scratch.data ? scratch.data : &empty, scratch.capacity, 0, NULL};
     ta_tinyscript_status status = ta_cbor_tree(realm, (ta_cbor_parse){message, frames}, value);
     realm->hot.importing_data = false;
+    /* A refused import gives back the shared blocks it opened: in handles past the old count, or
+     * reused from the free list (d-shared-memory). */
+    if (status != TA_TINYSCRIPT_OK && realm->hot.has_shared)
+        for (uint32_t id = realm->hot.object_count; id > count; --id) ta_release_shared(realm, id);
     for (uint32_t id = free_head; id != realm->hot.free_head;) {
         ta_object *item = realm->hot.objects - id;
         uint32_t next = item->kept_next;
         item->kept_next = 0;
-        if (status != TA_TINYSCRIPT_OK) *item = (ta_object){.kind = TA_OBJECT_FREE, .value.next_free = next};
+        if (status != TA_TINYSCRIPT_OK) {
+            if (realm->hot.has_shared) ta_release_shared(realm, id);
+            *item = (ta_object){.kind = TA_OBJECT_FREE, .value.next_free = next};
+        }
         id = next;
     }
     if (status != TA_TINYSCRIPT_OK) {
@@ -1193,7 +1919,7 @@ static ta_tinyscript_status ta_import_cbor(ta_tinyscript_executor *realm, ta_cbo
 }
 
 static ta_tinyscript_status ta_executor_write_cbor_slot(ta_tinyscript_executor *realm,
-                                                  const ta_tinyscript_cbor_write *request)
+                                                  const ta_slot_write *request)
 {
     ta_heap_safe_point(realm);
     if (!request) return TA_TINYSCRIPT_INVALID;
@@ -1233,7 +1959,7 @@ static ta_tinyscript_status ta_cbor_write_scalar(ta_tinyscript_executor *state, 
         ta_wire_value_write(out, &(ta_wire_value){.kind = integer->negative ? TA_WIRE_BIGINT_NEGATIVE : TA_WIRE_BIGINT_POSITIVE,
                                                   .bytes = {bytes, buf.length}}, NULL);
     } else return TA_TINYSCRIPT_UNSUPPORTED;
-    return out->failed ? TA_TINYSCRIPT_LIMIT : TA_TINYSCRIPT_OK;
+    return ta_writer_full(out) ? TA_TINYSCRIPT_LIMIT : TA_TINYSCRIPT_OK;
 }
 
 typedef struct ta_data_output_frame {
@@ -1256,14 +1982,23 @@ ta_tinyscript_status ta_export_cbor(ta_tinyscript_executor *realm, ta_cbor_expor
     uint8_t *active = NULL;
     for (;;) {
         uint8_t kind = ta_tag_kind(value.bits);
-        /* Host protocol version 2: a Uint8Array is a byte string of the bytes it views; another
-         * typed array is outside the value table. */
-        const ta_byte_box *box = kind == TA_RECORD && realm->protocol == 2 ? ta_byte_array_at(realm, value) : NULL;
-        if (box) {
-            if (box->type != TA_ELEMENT_UINT8) return TA_TINYSCRIPT_UNSUPPORTED;
+        /* A Uint8Array is a byte string of the bytes it views; another typed array is outside the
+         * value table. */
+        const ta_byte_box *box = kind == TA_RECORD ? ta_byte_array_at(realm, value) : NULL;
+        /* A SharedArrayBuffer is its block's id under the shared tag, in a request only; a view over
+         * one is never copied (d-shared-memory). */
+        const ta_tinyscript_shared_block *block = kind == TA_RECORD && realm->hot.has_shared ? ta_shared_buffer_of(realm, value) : NULL;
+        if (block) {
+            if (!source.shared) return TA_TINYSCRIPT_UNSUPPORTED;
+            ta_cbor_head(&writer, TA_CBOR_TAG, TA_CBOR_TAG_SHARED);
+            ta_cbor_head(&writer, TA_CBOR_ARRAY, 1);
+            ta_cbor_head(&writer, TA_CBOR_UNSIGNED, block->id);
+            if (ta_writer_full(&writer)) return TA_TINYSCRIPT_LIMIT;
+        } else if (box) {
+            if (box->type != TA_ELEMENT_UINT8 || ta_shared_store(realm, box->store)) return TA_TINYSCRIPT_UNSUPPORTED;
             ta_cbor_head(&writer, TA_CBOR_BYTES, box->bytes.length);
             if (box->bytes.length) ta_write(&writer, box->bytes);
-            if (writer.failed) return TA_TINYSCRIPT_LIMIT;
+            if (ta_writer_full(&writer)) return TA_TINYSCRIPT_LIMIT;
         } else if (kind == TA_RECORD || kind == TA_ARRAY) {
             uint32_t id = (uint32_t)ta_unpack_scalar(value);
             uint32_t index = ta_handle_index(realm, id);
@@ -1302,7 +2037,7 @@ ta_tinyscript_status ta_export_cbor(ta_tinyscript_executor *realm, ta_cbor_expor
                 }
                 ta_cbor_head(&writer, TA_CBOR_MAP, count);
             }
-            if (writer.failed) return TA_TINYSCRIPT_LIMIT;
+            if (ta_writer_full(&writer)) return TA_TINYSCRIPT_LIMIT;
         } else {
             ta_tinyscript_status status = ta_cbor_write_scalar(realm, &writer, value);
             if (status != TA_TINYSCRIPT_OK) return status;
@@ -1327,7 +2062,7 @@ ta_tinyscript_status ta_export_cbor(ta_tinyscript_executor *realm, ta_cbor_expor
                     size_t n = ta_number_ascii(p.key.value, digits);
                     ta_cbor_head(&writer, TA_CBOR_TEXT, n);
                     ta_write(&writer, (ta_bytes){digits, n});
-                    if (writer.failed) return TA_TINYSCRIPT_LIMIT;
+                    if (ta_writer_full(&writer)) return TA_TINYSCRIPT_LIMIT;
                 } else {
                     ta_tinyscript_status status = ta_cbor_write_scalar(realm, &writer, ta_pack_value(TA_STRING, p.key.value));
                     if (status != TA_TINYSCRIPT_OK) return status;
@@ -1342,8 +2077,19 @@ ta_tinyscript_status ta_export_cbor(ta_tinyscript_executor *realm, ta_cbor_expor
     return TA_TINYSCRIPT_OK;
 }
 
+/* The answer to an export its output was too short for: counted again, LIMIT with the size it needs
+ * in output->length; LIMIT with 0 when the engine's scratch, which no larger output helps, ran out;
+ * or the refusal the count found past where the output ended (UNSUPPORTED for a function, say). */
+static ta_tinyscript_status ta_export_limit(ta_tinyscript_executor *realm, ta_cbor_export source, ta_buffer *output)
+{
+    ta_buffer counted = ta_counting_buffer();
+    ta_tinyscript_status status = ta_export_cbor(realm, source, &counted);
+    output->length = status == TA_TINYSCRIPT_OK ? ta_counted(&counted) : 0;
+    return status == TA_TINYSCRIPT_OK ? TA_TINYSCRIPT_LIMIT : status;
+}
+
 static ta_tinyscript_status ta_executor_read_cbor_slot(ta_tinyscript_executor *realm,
-                                                 const ta_tinyscript_cbor_read *request, ta_buffer *output)
+                                                 const ta_slot_read *request, ta_buffer *output)
 {
     if (!request) return TA_TINYSCRIPT_INVALID;
     uint32_t slot = request->slot;
@@ -1351,9 +2097,10 @@ static ta_tinyscript_status ta_executor_read_cbor_slot(ta_tinyscript_executor *r
     if (!ta_between_calls(realm) || slot >= realm->slot_count || !output || (output->capacity && !output->data) ||
         (scratch.capacity && !scratch.data)) return TA_TINYSCRIPT_INVALID;
     ta_buffer packet = {output->data, output->capacity, 0};
-    ta_tinyscript_status status = ta_export_cbor(realm, (ta_cbor_export){realm->slots[slot], scratch}, &packet);
+    const ta_cbor_export source = {realm->slots[slot], scratch, false};
+    ta_tinyscript_status status = ta_export_cbor(realm, source, &packet);
     if (status == TA_TINYSCRIPT_OK) output->length = packet.length;
-    return status;
+    return status == TA_TINYSCRIPT_LIMIT ? ta_export_limit(realm, source, output) : status;
 }
 
 /* ---- a session's globals as values (d-session-values, d-session-globals) ----------------------
@@ -1487,7 +2234,7 @@ static ta_tinyscript_status ta_global_name(ta_tinyscript_executor *realm, ta_wri
         size_t n = ta_number_ascii(key->value, digits);
         ta_cbor_head(writer, TA_CBOR_TEXT, n);
         ta_write(writer, (ta_bytes){digits, n});
-        return writer->failed ? TA_TINYSCRIPT_LIMIT : TA_TINYSCRIPT_OK;
+        return ta_writer_full(writer) ? TA_TINYSCRIPT_LIMIT : TA_TINYSCRIPT_OK;
     }
     if (key->type != TA_STRING) return TA_TINYSCRIPT_UNSUPPORTED;
     return ta_cbor_write_scalar(realm, writer, ta_pack_value(TA_STRING, key->value));
@@ -1497,9 +2244,14 @@ static ta_tinyscript_status ta_global_name(ta_tinyscript_executor *realm, ta_wri
 static ta_tinyscript_status ta_global_value(ta_tinyscript_executor *realm, ta_writer *writer, ta_cbor_export value)
 {
     ta_buffer *encoded = writer->output;
-    ta_buffer rest = {encoded->data + encoded->length, encoded->capacity - encoded->length, 0};
+    /* Into a counting buffer, the value is counted on its own and its count added. */
+    ta_buffer rest = ta_counting(encoded) ? ta_counting_buffer() :
+        (ta_buffer){encoded->data + encoded->length, encoded->capacity - encoded->length, 0};
     ta_tinyscript_status status = ta_export_cbor(realm, value, &rest);
-    if (status == TA_TINYSCRIPT_OK) encoded->length += rest.length;
+    if (status == TA_TINYSCRIPT_OK && ta_counting(&rest)) {
+        writer->failed = true;
+        ta_write_counted(writer, rest.length);
+    } else if (status == TA_TINYSCRIPT_OK) encoded->length += rest.length;
     return status;
 }
 
@@ -1514,7 +2266,7 @@ static ta_tinyscript_status ta_write_globals_part(ta_tinyscript_executor *realm,
     ta_cbor_head(out->writer, TA_CBOR_TEXT, 1);
     ta_write(out->writer, (ta_bytes){(const uint8_t *)&ta_globals_names[out->part], 1});
     ta_cbor_head(out->writer, out->part == TA_GLOBALS_DELETED ? TA_CBOR_ARRAY : TA_CBOR_MAP, ta_globals_count(records, out->part));
-    for (uint32_t i = 0; i < slots && !out->writer->failed; ++i) {
+    for (uint32_t i = 0; i < slots && !ta_writer_full(out->writer); ++i) {
         ta_map_pair pair = ta_own_slot(&fields, i);
         if (!ta_global_state(records, out->part, &pair)) continue;
         ta_tinyscript_status status = ta_global_name(realm, out->writer, &pair.key);
@@ -1534,22 +2286,17 @@ static ta_tinyscript_status ta_write_globals_part(ta_tinyscript_executor *realm,
             ta_cbor_head(out->writer, TA_CBOR_ARRAY, 2);
             ta_cbor_head(out->writer, TA_CBOR_UNSIGNED, ta_global_attributes(&pair.key));
         }
-        if (status == TA_TINYSCRIPT_OK && !out->writer->failed)
-            status = ta_global_value(realm, out->writer, (ta_cbor_export){{.bits = pair.value}, out->scratch});
+        if (status == TA_TINYSCRIPT_OK && !ta_writer_full(out->writer))
+            status = ta_global_value(realm, out->writer, (ta_cbor_export){{.bits = pair.value}, out->scratch, false});
         if (status == TA_TINYSCRIPT_UNSUPPORTED || status == TA_TINYSCRIPT_INVALID) ta_refuse_global(realm, &pair.key, out->refused);
         if (status != TA_TINYSCRIPT_OK) return status;
     }
-    return out->writer->failed ? TA_TINYSCRIPT_LIMIT : TA_TINYSCRIPT_OK;
+    return ta_writer_full(out->writer) ? TA_TINYSCRIPT_LIMIT : TA_TINYSCRIPT_OK;
 }
 
-static ta_tinyscript_status ta_executor_read_globals(ta_tinyscript_executor *realm, const ta_tinyscript_globals_read *request,
-                                                     ta_buffer *output)
+/* The map read_globals writes, into encoded from its start. */
+static ta_tinyscript_status ta_write_globals(ta_tinyscript_executor *realm, const ta_globals_read *request, ta_buffer *encoded)
 {
-    if (!request || !ta_between_calls(realm) || !output || (output->capacity && !output->data) ||
-        (request->scratch.capacity && !request->scratch.data) ||
-        (request->refused && request->refused->capacity && !request->refused->data)) return TA_TINYSCRIPT_INVALID;
-    /* A promise an in-flight async request holds is no state a snapshot can carry. */
-    if (realm->pending_requests) return TA_TINYSCRIPT_INVALID;
     ta_globals_records records = ta_session_globals(realm);
     bool written[TA_GLOBALS_PARTS];
     unsigned parts = 0;
@@ -1557,8 +2304,7 @@ static ta_tinyscript_status ta_executor_read_globals(ta_tinyscript_executor *rea
         written[part] = part <= TA_GLOBALS_LEXICALS || ta_globals_count(&records, (ta_globals_part)part);
         parts += written[part];
     }
-    ta_buffer encoded = {output->data, output->capacity, 0};
-    ta_writer writer = {&encoded, false};
+    ta_writer writer = {encoded, false};
     ta_cbor_head(&writer, TA_CBOR_MAP, parts);
     for (unsigned part = 0; part < TA_GLOBALS_PARTS; ++part) {
         if (!written[part]) continue;
@@ -1566,8 +2312,29 @@ static ta_tinyscript_status ta_executor_read_globals(ta_tinyscript_executor *rea
             &(ta_globals_output){(ta_globals_part)part, &writer, request->scratch, request->refused});
         if (status != TA_TINYSCRIPT_OK) return status;
     }
-    output->length = encoded.length;
     return TA_TINYSCRIPT_OK;
+}
+
+static ta_tinyscript_status ta_executor_read_globals(ta_tinyscript_executor *realm, const ta_globals_read *request,
+                                                     ta_buffer *output)
+{
+    if (!request || !ta_between_calls(realm) || !output || (output->capacity && !output->data) ||
+        (request->scratch.capacity && !request->scratch.data) ||
+        (request->refused && request->refused->capacity && !request->refused->data)) return TA_TINYSCRIPT_INVALID;
+    /* A promise an in-flight async request holds is no state a snapshot can carry. */
+    if (realm->pending_requests) return TA_TINYSCRIPT_INVALID;
+    /* Nor a shared memory block, which other sessions write: a session that has held one stays
+     * resident (d-shared-memory). */
+    if (realm->hot.has_shared) return TA_TINYSCRIPT_INVALID;
+    ta_buffer encoded = {output->data, output->capacity, 0};
+    ta_tinyscript_status status = ta_write_globals(realm, request, &encoded);
+    if (status == TA_TINYSCRIPT_OK) output->length = encoded.length;
+    if (status != TA_TINYSCRIPT_LIMIT) return status;
+    /* Counted again: the size the map needs, 0 when the scratch ran out, or a refusal past the output's end. */
+    ta_buffer counted = ta_counting_buffer();
+    status = ta_write_globals(realm, request, &counted);
+    output->length = status == TA_TINYSCRIPT_OK ? ta_counted(&counted) : 0;
+    return status == TA_TINYSCRIPT_OK ? TA_TINYSCRIPT_LIMIT : status;
 }
 
 /* A binding's name from the message as its property key, its text in the realm's heap. */
@@ -1683,7 +2450,7 @@ static ta_tinyscript_status ta_write_global_lexical(ta_tinyscript_executor *real
     return writable && ta_record_put(writable, &field, &realm->hot.managed) ? TA_TINYSCRIPT_OK : TA_TINYSCRIPT_LIMIT;
 }
 
-static ta_tinyscript_status ta_executor_write_globals(ta_tinyscript_executor *realm, const ta_tinyscript_globals_write *request)
+static ta_tinyscript_status ta_executor_write_globals(ta_tinyscript_executor *realm, const ta_globals_write *request)
 {
     ta_heap_safe_point(realm);
     if (!request || !ta_between_calls(realm) || !request->message.length || !request->message.data ||
@@ -1781,7 +2548,7 @@ static ta_tinyscript_status ta_read_word(const ta_tinyscript_executor *invocatio
             value->kind = TA_TINYSCRIPT_NULL_VALUE;
             return TA_TINYSCRIPT_OK;
         case TA_BOOLEAN:
-            if (invocation->module->scalar_abi) {
+            if (invocation->program->scalar_abi) {
                 if (result != 0 && result != 1) return TA_TINYSCRIPT_TRAP;
                 value->kind = TA_TINYSCRIPT_BOOLEAN_VALUE;
                 value->number = result;
@@ -1809,27 +2576,27 @@ static ta_tinyscript_status ta_executor_read_result(const ta_tinyscript_executor
     return ta_read_word(invocation, &(ta_result_word){kind, invocation->effect.number, invocation->result_bits, storage, value});
 }
 
-/* The string a thrown object has, or inherits, under a fixed key: its UTF-16 units, empty when none. */
-static ta_bytes ta_exception_text(const ta_tinyscript_executor *state, ta_binary64 thrown, int32_t field)
+/* The string a thrown object has, or inherits, under a fixed key, in the caller's view (a
+ * one-character string's units are in the view itself): its UTF-16 units, empty when none. */
+void ta_exception_text(const ta_tinyscript_executor *state, ta_exception_part part, ta_string_view *view)
 {
-    ta_key key = ta_fixed_key(field);
+    ta_key key = ta_fixed_key(part.field);
     ta_binary64 value;
-    ta_string_view view;
-    if (ta_tag_kind(thrown.bits) != TA_RECORD || !ta_chain_lookup(state, (ta_key_query){thrown, &key}, &value.bits)) return (ta_bytes){0};
-    if (ta_tag_kind(value.bits) == TA_ACCESSOR) ta_exception_field(state, thrown, &value); /* A DOMException's. */
-    if (ta_tag_kind(value.bits) != TA_STRING || !ta_string_view_at(state, ta_unpack_scalar(value), &view))
-        return (ta_bytes){0};
-    return view.units;
+    *view = (ta_string_view){0};
+    if (ta_tag_kind(part.thrown.bits) != TA_RECORD || !ta_chain_lookup(state, (ta_key_query){part.thrown, &key}, &value.bits)) return;
+    if (ta_tag_kind(value.bits) == TA_ACCESSOR) ta_exception_field(state, part.thrown, &value); /* A DOMException's. */
+    if (ta_tag_kind(value.bits) != TA_STRING || !ta_string_view_at(state, ta_unpack_scalar(value), view)) *view = (ta_string_view){0};
 }
 /* The source position of a frame's instruction, in the module or in code compiled at run time;
  * false (and line 0) when it has none, as a driver's instructions have none. */
 static bool ta_frame_position(const ta_tinyscript_executor *state, const ta_prepared_function *function, ta_throw_position *position)
 {
-    const ta_tinyscript_module *module = state->module;
+    const ta_tinyscript_module *module = state->program;
     if (function == NULL) return false;
     if (function >= module->functions && function < module->functions + module->function_count) {
         position->function = (uint32_t)(function - module->functions);
-        if (!module->position_records.length || !ta_find_position(module->position_records, position)) return false;
+        ta_bytes records = function->bc ? module->bc_position_records : module->position_records;
+        if (!records.length || !ta_find_position(records, position)) return false;
     } else if (!ta_linked_position(state, function, position)) return false;
     return position->line != 0;
 }
@@ -1845,8 +2612,10 @@ static ta_tinyscript_status ta_executor_read_exception(const ta_tinyscript_invoc
     storage->length = 0;
     ta_binary64 thrown = {.bits = state->result_bits};
     if (state->result_type == TA_DYNAMIC && state->effect.has_result) {
-        ta_bytes name = ta_exception_text(state, thrown, TA_FIELD_NAME);
-        ta_bytes message = ta_exception_text(state, thrown, TA_FIELD_MESSAGE);
+        ta_string_view name_view, message_view;
+        ta_exception_text(state, (ta_exception_part){thrown, TA_FIELD_NAME}, &name_view);
+        ta_exception_text(state, (ta_exception_part){thrown, TA_FIELD_MESSAGE}, &message_view);
+        ta_bytes name = name_view.units, message = message_view.units;
         storage->length = name.length + message.length;
         if (storage->length > storage->capacity) return TA_TINYSCRIPT_LIMIT;
         if (name.length) ta_copy(storage->data, name.data, name.length);
@@ -1888,8 +2657,10 @@ static ta_tinyscript_status ta_executor_read_settled(const ta_tinyscript_executo
     settled->state = settlement.state;
     if (settlement.state == TA_TINYSCRIPT_PROMISE_REJECTED) {
         /* The reason's name and message, as an uncaught exception's, before its value. */
-        ta_bytes name = ta_exception_text(state, settlement.result, TA_FIELD_NAME);
-        ta_bytes message = ta_exception_text(state, settlement.result, TA_FIELD_MESSAGE);
+        ta_string_view name_view, message_view;
+        ta_exception_text(state, (ta_exception_part){settlement.result, TA_FIELD_NAME}, &name_view);
+        ta_exception_text(state, (ta_exception_part){settlement.result, TA_FIELD_MESSAGE}, &message_view);
+        ta_bytes name = name_view.units, message = message_view.units;
         size_t text = name.length + message.length;
         if (text > storage->capacity) {
             storage->length = text;
@@ -1917,6 +2688,41 @@ static bool ta_collect_in_place(ta_heap_overflow *overflow, ta_heap_trace *trace
     return true;
 }
 
+/* A collection of a heap in blocks that the ceiling leaves no room to move into a new one: the live
+ * payloads move down into the main block, below its live handles, when they fit there, staged in
+ * the collection's scratch as an in-place collection's are (or, when it has no room, in a block
+ * taken for the copy alone), and every overflow block goes back. Without it a heap whose blocks
+ * reach the ceiling could never settle again, however little of it is live. False when they do not
+ * fit or no staging block is to be had: the heap goes on in its blocks. */
+static bool ta_collect_into_main(ta_tinyscript_executor *state, ta_heap_trace *trace)
+{
+    ta_arena_spill *spill = state->hot.managed.spill;
+    uint8_t *start = trace->heap.payload.data;
+    size_t below = (size_t)((uint8_t *)(trace->heap.end - trace->live_high) - start), bytes = trace->live_bytes;
+    if (!trace->linear || bytes > below) return false;
+    ta_tinyscript_allocator *allocator = ta_spill_allocator(spill);
+    /* The collection's scratch first, which a settle borrows from the run's workspace. */
+    uint8_t *scratch = bytes ? ta_allocate(&trace->scratch, bytes, 8) : NULL;
+    uint8_t *staging = scratch || !bytes ? scratch : allocator->allocate(allocator->context, bytes, 8);
+    if (bytes && !staging) return false;
+    trace->staging = staging;
+    bool moved = ta_heap_apply(trace, NULL);
+    trace->staging = NULL;
+    if (staging && !scratch) allocator->release(allocator->context, staging, bytes);
+    if (!moved) return false;
+    size_t freed = 0;
+    for (ta_overflow *old = state->overflow.blocks, *next; old; old = next) {
+        next = old->next;
+        freed += old->bytes;
+        allocator->release(allocator->context, old->start, old->bytes);
+    }
+    spill->total = (uint32_t)(spill->total - freed);
+    state->overflow = (ta_heap_overflow){0};
+    size_t gap = below - trace->live_bytes;
+    state->collect_below = state->pressure || state->packing ? TA_HEAP_MINIMUM_FREE : gap / 2;
+    return true;
+}
+
 /* A young collection at a park: the pinned payloads stay, and the others move into one exact block.
  * With the handles still in the pinned block (the main block), that block is the tail, of payloads
  * only; otherwise it is the new main block, of those payloads and the handles, and the pinned block
@@ -1925,7 +2731,7 @@ static bool ta_collect_young(ta_tinyscript_executor *state, ta_heap_trace *trace
 {
     ta_arena_spill *spill = state->hot.managed.spill;
     ta_tinyscript_allocator *allocator = ta_spill_allocator(spill);
-    size_t memory = state->module->memory_writable ? (size_t)state->pages * TA_PAGE_BYTES : 0;
+    size_t memory = state->program->memory_writable ? (size_t)state->pages * TA_PAGE_BYTES : 0;
     uint8_t *pinned = trace->heap.pinned.data;
     bool in_main = pinned == spill->main;
     size_t freed = in_main ? 0 : spill->main_bytes;
@@ -1934,13 +2740,14 @@ static bool ta_collect_young(ta_tinyscript_executor *state, ta_heap_trace *trace
         if (block->start == pinned) keep = block;
         else freed += block->bytes;
     }
-    ta_heap_keep_pinned(trace);
+    if (!ta_heap_keep_pinned(trace)) return false;
     size_t young = trace->live_bytes;
     uint32_t high = trace->live_high;
     size_t handles = (size_t)high * sizeof(ta_object);
     size_t bytes = in_main ? (young ? TA_OVERFLOW_HEADER + young : 0)
                            : ((young + handles + memory + sizeof(ta_object) + 7) & ~(size_t)7);
-    if (bytes > spill->ceiling - (spill->total - freed)) return false;
+    /* The new block is taken while the old ones are still held: the ceiling bounds both at once. */
+    if (bytes > spill->ceiling - spill->total) return false;
     uint8_t *block = bytes ? allocator->allocate(allocator->context, bytes, 8) : NULL;
     if (bytes && !block) return false;
     uint8_t *destination = !block ? spill->main : in_main ? block + TA_OVERFLOW_HEADER : block;
@@ -1977,6 +2784,7 @@ static bool ta_collect_young(ta_tinyscript_executor *state, ta_heap_trace *trace
     }
     spill->total = (uint32_t)(spill->total - freed + bytes);
     spill->oversized = false;
+    spill->pressed_runs = 0;
     state->overflow = (ta_heap_overflow){.blocks = spill->tail};
     state->packed = true;
     state->collect_below = 0;
@@ -1993,7 +2801,7 @@ static bool ta_collect_place(ta_tinyscript_executor *state, ta_heap_trace *trace
 {
     ta_arena_spill *spill = state->hot.managed.spill;
     if (!spill) return ta_heap_apply(trace, NULL);
-    size_t memory = state->module->memory_writable ? (size_t)state->pages * TA_PAGE_BYTES : 0;
+    size_t memory = state->program->memory_writable ? (size_t)state->pages * TA_PAGE_BYTES : 0;
     size_t handles = (size_t)trace->live_high * sizeof(ta_object);
     size_t live = trace->live_bytes + handles + memory;
     if (trace->heap.pinned.bytes) { /* A park of a packed heap: young unless the pinned block decayed. */
@@ -2003,60 +2811,135 @@ static bool ta_collect_place(ta_tinyscript_executor *state, ta_heap_trace *trace
         bool found = trace->heap.pinned.data == spill->main;
         for (const ta_overflow *block = state->overflow.blocks; block && !found; block = block->next)
             if ((found = block->start == trace->heap.pinned.data)) held = block->bytes;
-        size_t dead = held - trace->pinned_live;
         size_t bound = live / 8 > TA_HEAP_PINNED_DEAD_MINIMUM ? live / 8 : TA_HEAP_PINNED_DEAD_MINIMUM;
-        /* Once the plan keeps the pinned payloads, a young collection that fails leaves the heap
+        /* pinned_live is an estimate (an object counted whole, aligned, where its payload starts).
+         * When it exceeds the block's bytes, payloads counted there reach past the block: the block
+         * cannot be kept as it is, and the collection moves everything, as for one that decayed.
+         * Once the plan keeps the pinned payloads, a young collection that fails leaves the heap
          * unsettled, in its blocks, as any collection that fails does. */
-        if (dead <= bound && found) return ta_collect_young(state, trace);
+        if (found && trace->pinned_live <= held && held - trace->pinned_live <= bound) return ta_collect_young(state, trace);
     }
     spill->tail = NULL; /* What follows moves every payload: none stays pinned. */
     spill->pinned_used = 0;
     spill->pinned_main = false;
-    size_t least = live / 4 > TA_HEAP_MINIMUM_FREE ? live / 4 : TA_HEAP_MINIMUM_FREE;
-    /* All the ceiling leaves beside the record block. */
-    size_t room = spill->ceiling - (spill->total - spill->main_bytes);
-    for (ta_overflow *block = state->overflow.blocks; block; block = block->next) room += block->bytes;
+    /* The gap is sized from what is live: payloads and the handles in use. The free handles below the
+     * highest live one stay in the block but are room already, which an allocation takes before the
+     * gap; sized from them, a pressed spare outgrew the free list, the newest value took a handle on
+     * top, and the table grew about 2.5 times at every collection (d-heap-gap-live). */
+    size_t used = trace->live_bytes + (size_t)trace->count * sizeof(ta_object) + memory;
+    size_t least = used / 4 > TA_HEAP_MINIMUM_FREE ? used / 4 : TA_HEAP_MINIMUM_FREE;
+    /* What the ceiling leaves while every block is still held: the new block is taken before the old
+     * ones go back, so the embedder's cap bounds the move's peak too. */
+    size_t room = spill->ceiling - spill->total, held = spill->main_bytes;
+    for (ta_overflow *block = state->overflow.blocks; block; block = block->next) held += block->bytes;
     size_t total = spill->main_bytes;
     /* A running heap whose gap is spent grows to twice its live bytes and uses all of its next gap
-     * (d-heap-gap); every other collection keeps d-heap-sizing-small's band of live / 2. */
-    size_t half = live / 2 > TA_HEAP_MINIMUM_FREE ? live / 2 : TA_HEAP_MINIMUM_FREE;
-    size_t spare = state->pressure && live > half ? live : half;
+     * (d-heap-gap); every other collection keeps d-heap-sizing-small's band of live / 2, and a safe
+     * point's at least TA_HEAP_ACTIVE_SPARE for a heap its park packs to its live bytes (below
+     * TA_HEAP_PACK_HEADROOM_MIN). */
+    size_t band = !state->packing && !state->pressure && used < TA_HEAP_PACK_HEADROOM_MIN ? TA_HEAP_ACTIVE_SPARE
+                                                                                         : TA_HEAP_MINIMUM_FREE;
+    size_t half = used / 2 > band ? used / 2 : band;
+    size_t pressed_spare = used >= 65536 && used <= SIZE_MAX / 3 ? used * 3
+        : used >= 8192 && used <= SIZE_MAX / 2 ? used * 2 : used;
+    if (used >= TA_HEAP_PACK_HEADROOM_MIN && pressed_spare < TA_HEAP_PACK_ACTIVE_GAP)
+        pressed_spare = TA_HEAP_PACK_ACTIVE_GAP;
+    size_t spare = state->pressure && pressed_spare > half ? pressed_spare : half;
+    /* A run that spends its gap again grows it again: each collection under pressure since the heap
+     * was last packed doubles the spare, up to TA_HEAP_PRESSED_GROWTH times and TA_HEAP_PRESSED_GAP,
+     * so a run that allocates much more than it keeps collects a few times, not once per spare. The
+     * park packs the heap to its live bytes again, whatever the run grew it to (g-memory). */
+    if (state->pressure && !state->packing)
+        for (uint32_t run = 0; run < spill->pressed_runs && run < TA_HEAP_PRESSED_GROWTH && spare < TA_HEAP_PRESSED_GAP; ++run)
+            spare *= 2;
     bool oversized = !state->overflow.blocks && total >= live + least && total - live > spare + TA_HEAP_ROUND;
     /* At rest or parked, an oversized block waits for a second collection that finds it so, since a
      * session alternating between two sizes would otherwise move its block at every collection
      * (d-heap-sizing-small); after a run that grew it under pressure it shrinks at once (d-heap-gap). */
-    bool resize = state->overflow.blocks || total < live + least || (oversized && (spill->oversized || spill->pressed));
+    bool was_pressed = spill->pressed;
+    bool resize = state->overflow.blocks || total < live + least || (oversized && (spill->oversized || was_pressed));
+    if (state->pressure && !state->packing) {
+        /* A running heap keeps a gap between half its spare and four times it, so a live size that
+         * swings within a run neither shrinks the block back at its next collection nor collects
+         * again after half a spare (d-heap-gap). */
+        size_t gap = total > live ? total - live : 0;
+        oversized = !state->overflow.blocks && gap / 4 > spare + TA_HEAP_ROUND;
+        resize = state->overflow.blocks || total < live + least || gap < spare / 2 || oversized;
+    }
     spill->oversized = oversized && !resize;
-    spill->pressed = state->pressure;
     if (resize) {
-        total = live > SIZE_MAX / 2 ? SIZE_MAX : live + spare;
+        total = live > SIZE_MAX - spare ? SIZE_MAX : live + spare;
         if (total <= SIZE_MAX - TA_HEAP_ROUND) total = (total + TA_HEAP_ROUND - 1) / TA_HEAP_ROUND * TA_HEAP_ROUND;
     }
-    if (state->packing) { /* Live bytes and one handle, no gap. */
-        total = (live + sizeof(ta_object) + 7) & ~(size_t)7;
+    size_t active_bound = TA_HEAP_PACK_ACTIVE_GAP;
+    spill->pressed = state->pressure && resize && total > spill->main_bytes;
+    if (state->pressure && !state->packing && spill->pressed_runs < UINT8_MAX) ++spill->pressed_runs;
+    uint32_t fresh = 0; /* New free handles a pack to live bytes makes above the others. */
+    bool pin_pack = state->packing && used < TA_HEAP_PACK_HEADROOM_MIN;
+    if (state->packing) {
+        if (pin_pack) { /* Small idle sessions pack to live bytes with no gap (g-memory). */
+            /* The free handles it keeps: those below its highest live one, then dead ones above it,
+             * then new ones (spare_handles). */
+            uint32_t free_below = trace->live_high - trace->count, dead_above = trace->heap.count - trace->live_high;
+            uint32_t want = spill->spare_handles && free_below < TA_HEAP_PACK_FREE_HANDLES ? TA_HEAP_PACK_FREE_HANDLES - free_below : 0;
+            uint32_t kept = dead_above < want ? dead_above : want;
+            trace->live_high += kept;
+            fresh = want - kept;
+            live += (size_t)want * sizeof(ta_object);
+            total = (live + sizeof(ta_object) + 7) & ~(size_t)7;
+        } else {
+            /* Larger active sessions keep a capped parked headroom (TA_HEAP_PACK_ACTIVE_GAP) inside
+             * ta_pack_parked's synchronized 1.5x bound so subsequent events allocate into main without
+             * overflowing or collecting on every park, while large sessions do not pin a 1x empty gap. */
+            size_t headroom = active_bound;
+            size_t target = live > SIZE_MAX - headroom ? SIZE_MAX : (live + headroom) & ~(size_t)7;
+            if (!state->overflow.blocks && spill->main_bytes >= live + headroom / 2 + sizeof(ta_object) &&
+                spill->main_bytes <= target + headroom / 2)
+                total = spill->main_bytes;
+            else
+                total = target;
+        }
         spill->oversized = false;
+        spill->pressed = false;
+        spill->pressed_runs = 0;
     }
-    state->packed = state->packing;
-    if (state->packing && trace->live_bytes <= UINT32_MAX) {
+    state->packed = pin_pack;
+    if (pin_pack && trace->live_bytes <= UINT32_MAX) {
         spill->pinned_used = (uint32_t)trace->live_bytes;
         spill->pinned_main = true;
     }
     if (total > room) total = room - room % 8;
-    if (total < live + sizeof(ta_object)) return state->overflow.blocks ? false : ta_collect_in_place(&state->overflow, trace);
+    if (total < live + sizeof(ta_object))
+        return state->overflow.blocks ? ta_collect_into_main(state, trace) : ta_collect_in_place(&state->overflow, trace);
     size_t gap = total - live;
-    state->collect_below = state->packing ? 0 : state->pressure ? TA_HEAP_MINIMUM_FREE : least < gap ? least : gap / 2;
+    state->collect_below = pin_pack ? 0 : state->packing || state->pressure ? TA_HEAP_MINIMUM_FREE : least < gap ? least : gap / 2;
     if (!state->overflow.blocks && total == spill->main_bytes) return ta_collect_in_place(&state->overflow, trace);
+    /* A pack to live bytes whose main block still holds them, its handles in place, with no more
+     * gap than its spare handles would take: the payloads move down into it and no block is taken.
+     * An event that replaces values of the same size leaves its session's main block as it was. */
+    if (pin_pack && !fresh && state->overflow.blocks && total <= spill->main_bytes &&
+        spill->main_bytes - total <= TA_HEAP_PACK_FREE_HANDLES * sizeof(ta_object) && ta_collect_into_main(state, trace)) {
+        if (trace->live_bytes <= UINT32_MAX) spill->pinned_used = (uint32_t)trace->live_bytes;
+        state->collect_below = 0;
+        return true;
+    }
     uint8_t *block = ta_spill_allocator(spill)->allocate(ta_spill_allocator(spill)->context, total, 8);
-    if (!block) return state->overflow.blocks ? false : ta_collect_in_place(&state->overflow, trace);
+    if (!block) return state->overflow.blocks ? ta_collect_into_main(state, trace) : ta_collect_in_place(&state->overflow, trace);
     ta_object *old_objects = trace->heap.end;
     if (!ta_heap_apply(trace, block)) {
         ta_spill_allocator(spill)->release(ta_spill_allocator(spill)->context, block, total);
         return false;
     }
+    if (pin_pack && trace->live_bytes <= UINT32_MAX) spill->pinned_used = (uint32_t)trace->live_bytes;
     uint32_t high = trace->heap.count;
     ta_object *objects = (ta_object *)(void *)(block + total - memory);
     ta_copy(objects - high, old_objects - high, (size_t)high * sizeof(ta_object));
     if (memory) ta_copy(objects, old_objects, memory);
+    for (; fresh; --fresh) {
+        objects[-(ptrdiff_t)++high] = (ta_object){.kind = TA_OBJECT_FREE, .value.next_free = trace->heap.free_head};
+        trace->heap.free_head = high;
+    }
+    trace->heap.count = high;
     trace->heap.end = objects;
     trace->heap.payload.capacity = (size_t)((uint8_t *)(objects - high) - block);
     void *context = ta_spill_allocator(spill)->context;
@@ -2065,7 +2948,7 @@ static bool ta_collect_place(ta_tinyscript_executor *state, ta_heap_trace *trace
         ta_spill_allocator(spill)->release(context, old->start, old->bytes);
     }
     ta_spill_allocator(spill)->release(context, spill->main, spill->main_bytes);
-    spill->total = (uint32_t)(spill->ceiling - room + total); /* total is at most room. */
+    spill->total = (uint32_t)(spill->total - held + total); /* total is at most room. */
     spill->main = block;
     spill->main_bytes = (uint32_t)total;
     state->overflow.blocks = NULL;
@@ -2080,7 +2963,8 @@ static bool ta_collect_place(ta_tinyscript_executor *state, ta_heap_trace *trace
 bool ta_collect_paused(ta_tinyscript_executor *state, ta_buffer scratch, ta_tinyscript_collection *result)
 {
     ta_heap heap = {.payload = state->hot.managed, .end = state->hot.objects, .count = state->hot.object_count,
-        .free_head = state->hot.free_head, .root = state->hot.root, .symbols = state->symbols};
+        .free_head = state->hot.free_head, .root = state->hot.root, .symbols = state->symbols,
+        .shared = state->hot.has_shared ? &state->shared : NULL};
     const ta_arena_spill *spill = state->hot.managed.spill;
     if (spill && state->overflow.blocks) {
         uint32_t blocks = 0;
@@ -2098,18 +2982,24 @@ bool ta_collect_paused(ta_tinyscript_executor *state, ta_buffer scratch, ta_tiny
     if (spill && state->packing && spill->pinned_used)
         heap.pinned = (ta_heap_block){spill->pinned_main ? spill->main : spill->tail->start, spill->pinned_used};
     if (__builtin_expect(state->linked != NULL, 0)) ta_linked_collecting(state, &heap);
+    /* Another guest realm's current ids go to its record, which the table roots (p4-realms). */
+    if (__builtin_expect(state->guest_realm != 0, 0)) {
+        ta_array *record = ta_guest_realm_record(state, (ta_guest_realm_query){state->guest_realm, ta_guest_realm_table(state)});
+        if (!record) return false;
+        ta_guest_realm_save(state, record);
+    }
     ta_heap_trace trace;
     if (!ta_heap_begin(&trace, heap, scratch)) return false;
     /* The slots the image fills name its own objects, which are never traced (ta_mark_id): only the
      * slots a session keeps can name its heap. */
-    const ta_image_heap *image = &state->module->image;
+    const ta_image_heap *image = &state->program->image;
     for (uint32_t i = 0; i < image->session_well_known_count; ++i) {
         uint32_t id = state->hot.well_known[image->session_well_known[i]];
         if (id) ta_heap_root(&trace, ta_pack_value(TA_RECORD, id));
     }
-    if (state->module->explicit_abi && state->module->mutable_globals) {
-        for (uint32_t i = 0; i < state->module->global_count; ++i) {
-            const ta_global *g = &state->module->globals[i];
+    if (state->program->explicit_abi && state->program->mutable_globals) {
+        for (uint32_t i = 0; i < state->program->global_count; ++i) {
+            const ta_global *g = &state->program->globals[i];
             if (g->slot && (g->type == TA_I64 || g->type == TA_BOOLEAN)) ta_heap_root(&trace, state->globals[g->slot - 1]);
         }
     }
@@ -2120,24 +3010,26 @@ bool ta_collect_paused(ta_tinyscript_executor *state, ta_buffer scratch, ta_tiny
     if (state->promise_jobs) ta_heap_root(&trace, (ta_binary64){.number = state->promise_jobs});
     if (state->call_overflow) ta_heap_root(&trace, (ta_binary64){.number = state->call_overflow});
     if (state->pending_requests) ta_heap_root(&trace, (ta_binary64){.number = state->pending_requests});
-    if (state->host_buffers) ta_heap_root(&trace, (ta_binary64){.number = state->host_buffers});
     if (state->nonextensible_natives) ta_heap_root(&trace, (ta_binary64){.number = state->nonextensible_natives});
     for (uint32_t id = state->kept_head; id && id != UINT32_MAX; id = state->hot.objects[-(ptrdiff_t)id].kept_next)
         ta_heap_root(&trace, (ta_binary64){.number = id});
     for (uint32_t i = 0; i < state->frame_count; ++i) {
         const ta_frame *frame = ta_frame_at(state, i);
-        for (uint32_t j = 0; j < frame->function->local_count; ++j) ta_heap_root(&trace, frame->locals[j]);
+        for (uint32_t j = 0; j < frame->function->root_count; ++j) ta_heap_root(&trace, frame->locals[j]);
     }
     for (uint32_t i = 0; i < state->hot.value_count; ++i) ta_heap_root(&trace, state->hot.values[i]);
+    for (size_t i = 0; i < state->host_root_count; ++i) ta_heap_root(&trace, (ta_binary64){.bits = state->host_roots[i]});
     if (ta_tagged_yield(state) || ((state->hot.status == TA_TINYSCRIPT_DONE || state->hot.status == TA_TINYSCRIPT_THROWN) && state->effect.has_result && state->result_type != TA_I64)) {
         ta_binary64 terminal = ta_terminal_value(state);
         if (ta_tag_kind(terminal.bits) != TA_NUMBER) ta_heap_root(&trace, terminal);
     }
-    if (!ta_heap_plan(&trace) || !ta_collect_place(state, &trace)) return false;
+    /* A park's young collection builds the ranges it keeps the pinned payloads with once it is
+     * chosen (ta_heap_keep_pinned); every other collection copies linearly. */
+    if (!ta_heap_plan_linear(&trace) || !ta_collect_place(state, &trace)) return false;
     state->layouts_indexed = true;
     ta_zero(state->layout_buckets, sizeof state->layout_buckets);
-    if (state->has_layouts) {
-        state->has_layouts = false;
+    if (state->layout_head != 0) {
+        state->layout_head = 0;
         for (uint32_t i = 0; i < trace.count; ++i) {
             ta_object *obj = trace.heap.end - trace.live[i];
             if (obj->kind != TA_OBJECT_LAYOUT) continue;
@@ -2145,10 +3037,11 @@ bool ta_collect_paused(ta_tinyscript_executor *state, ta_buffer scratch, ta_tiny
             uint32_t bucket = ta_layout_bucket(layout->parent, (uint32_t)(int32_t)layout->keys[layout->count - 1].value);
             layout->bucket_next = state->layout_buckets[bucket];
             state->layout_buckets[bucket] = layout->identity;
-            state->has_layouts = true;
+            layout->list_next = state->layout_head;
+            state->layout_head = layout->identity;
         }
     }
-    ta_zero(state->layout_fields, sizeof state->layout_fields);
+    ta_clear_session_layouts(state);
     state->iterator_result_layout = 0;
     state->hot.managed = trace.heap.payload;
     state->hot.object_count = trace.heap.count;
@@ -2167,20 +3060,44 @@ bool ta_collect_paused(ta_tinyscript_executor *state, ta_buffer scratch, ta_tiny
 
 /* A collection at a safe point of a heap from the allocator, with scratch of the allocator's: every
  * handle's mark and place, up to five ranges a payload, the weak maps' waiting values. */
-bool ta_heap_settle(ta_tinyscript_executor *state)
+static size_t ta_collect_bytes(const ta_tinyscript_executor *state)
 {
-    ta_arena_spill *spill = state->hot.managed.spill;
+    const ta_arena_spill *spill = state->hot.managed.spill;
     size_t count = state->hot.object_count;
     uint32_t blocks = 0;
     for (const ta_overflow *block = state->overflow.blocks; block; block = block->next) ++blocks;
-    size_t bytes = 256 + count * (1 + sizeof(uint32_t) + 2 * sizeof(void *) + 16) +
-        (count * 5 + 8) * sizeof(ta_heap_range) + blocks * sizeof(ta_heap_block);
-    uint8_t *scratch = ta_spill_allocator(spill)->allocate(ta_spill_allocator(spill)->context, bytes, 8);
+    /* A park that may collect young needs room for its ranges; a linear copy in place, for its
+     * staging. */
+    size_t ranges = state->packing && spill && spill->pinned_used ? (count * 5 + 8) * sizeof(ta_heap_range) : 0;
+    size_t staging = !state->overflow.blocks ? state->hot.managed.used + count * 8 + 64 : 0;
+    size_t extra = ranges > staging ? ranges : staging;
+    return 256 + count * (1 + sizeof(uint32_t) + 2 * sizeof(void *) + 16) + extra + blocks * sizeof(ta_heap_block);
+}
+
+/* The free tail of the engine's own workspace, past the frames and locals it holds: scratch a
+ * collection borrows. */
+static ta_buffer ta_engine_tail(const ta_tinyscript_executor *state)
+{
+    uintptr_t aligned = ((uintptr_t)state->rest_top + 7u) & ~(uintptr_t)7u;
+    if (state->rest_top == NULL || aligned > (uintptr_t)state->rest_end) return (ta_buffer){0};
+    return (ta_buffer){(uint8_t *)aligned, (uintptr_t)state->rest_end - aligned, 0};
+}
+
+bool ta_heap_settle(ta_tinyscript_executor *state)
+{
+    ta_arena_spill *spill = state->hot.managed.spill;
+    size_t bytes = ta_collect_bytes(state);
+    size_t tail = ta_engine_tail(state).capacity;
+    uintptr_t aligned = (uintptr_t)ta_engine_tail(state).data;
+    bool borrowed = bytes <= tail;
+    size_t capacity = borrowed ? tail : bytes;
+    uint8_t *scratch = borrowed ? (uint8_t *)aligned
+        : ta_spill_allocator(spill)->allocate(ta_spill_allocator(spill)->context, capacity, 8);
     bool settled = false;
     if (scratch) {
         ta_tinyscript_collection result;
-        settled = ta_collect_paused(state, (ta_buffer){scratch, bytes, 0}, &result);
-        ta_spill_allocator(spill)->release(ta_spill_allocator(spill)->context, scratch, bytes);
+        settled = ta_collect_paused(state, (ta_buffer){scratch, capacity, 0}, &result);
+        if (!borrowed) ta_spill_allocator(spill)->release(ta_spill_allocator(spill)->context, scratch, capacity);
     }
     /* Unsettled, the heap goes on in its blocks; try again once the gap has halved. */
     if (!settled) state->collect_below = (state->hot.managed.capacity - state->hot.managed.used) / 2;
@@ -2201,65 +3118,31 @@ static ta_tinyscript_status ta_executor_end_job(ta_tinyscript_executor *state)
     return TA_TINYSCRIPT_OK;
 }
 
-static ta_tinyscript_status ta_executor_collect(ta_tinyscript_executor *state, ta_tinyscript_buffer scratch,
-                                           ta_tinyscript_collection *result)
+/* ta_tinyscript_collect: the plan goes in the engine's free workspace, else a block of its allocator's
+ * for the collection's length, else its host scratch; LIMIT when none has room. */
+static ta_tinyscript_status ta_executor_collect(ta_tinyscript_executor *state, ta_tinyscript_collection *result)
 {
-    if (!state || !scratch.data || !result ||
+    /* A module start waiting on async replies (WAITING) is a pause like the others: its replies are
+     * still to come, so it is collected where it waits, never abandoned. */
+    if (!state || !result ||
         (state->hot.status != TA_TINYSCRIPT_YIELD && state->hot.status != TA_TINYSCRIPT_EFFECT &&
          state->hot.status != TA_TINYSCRIPT_NOTIFY && state->hot.status != TA_TINYSCRIPT_SUSPENDED &&
-         !ta_between_calls(state)))
+         state->hot.status != TA_TINYSCRIPT_WAITING && !ta_between_calls(state)))
         return TA_TINYSCRIPT_INVALID;
-    uintptr_t start = (uintptr_t)scratch.data;
-    if (scratch.capacity > UINTPTR_MAX - start ||
-        (start < (uintptr_t)state->workspace_end && (uintptr_t)state->workspace_start < start + scratch.capacity))
-        return TA_TINYSCRIPT_INVALID;
-    if (!ta_collect_paused(state, scratch, result)) return TA_TINYSCRIPT_LIMIT;
-    /* A parked request's message may lie in the heap's gap, which the collection moved: the host has
-     * read or copied it before collecting, and the next run gives it back empty, never dangling.
-     * Version 1 keeps a message in the host's packet buffer, as it always has. */
-    const uint8_t *message = state->effect.message.data, *packet = state->host_packet.data;
-    bool in_packet = message && packet && message >= packet && message < packet + state->host_packet.capacity;
-    if (state->protocol == 2 || !in_packet) state->effect.message = (ta_bytes){0};
-    return TA_TINYSCRIPT_OK;
-}
-
-typedef struct { uintptr_t start; size_t bytes; } ta_region;
-
-static bool ta_regions_overlap(ta_region a, ta_region b)
-{
-    return a.start < b.start + b.bytes && b.start < a.start + a.bytes;
-}
-
-static ta_tinyscript_status ta_executor_set_host_buffers(ta_tinyscript_executor *realm, ta_buffer packet, ta_buffer scratch)
-{
-    uintptr_t p = (uintptr_t)packet.data, s = (uintptr_t)scratch.data;
-    if (!realm || realm->hot.status == TA_TINYSCRIPT_EFFECT || realm->hot.status == TA_TINYSCRIPT_NOTIFY || !p || !s || !packet.capacity || !scratch.capacity ||
-        packet.capacity > UINTPTR_MAX - p || scratch.capacity > UINTPTR_MAX - s ||
-        ta_regions_overlap((ta_region){p, packet.capacity}, (ta_region){s, scratch.capacity})) return TA_TINYSCRIPT_INVALID;
-    uintptr_t base = (uintptr_t)realm->workspace_start;
-    size_t bytes = (uintptr_t)realm->workspace_end - base;
-    if (ta_regions_overlap((ta_region){base, bytes}, (ta_region){p, packet.capacity}) || ta_regions_overlap((ta_region){base, bytes}, (ta_region){s, scratch.capacity}))
-        return TA_TINYSCRIPT_INVALID;
-    /* Kept in a store of the session's heap (a string object holding bytes, as a typed array's
-     * store does), so a session at rest keeps them (ta_unkeep). */
-    const ta_buffer buffers[2] = {packet, scratch};
-    if (!realm->host_buffers) {
-        uint32_t values = realm->hot.value_count, status = realm->hot.status;
-        ta_arena *arena = &realm->hot.managed;
-        ta_buffer *storage = ta_allocate(arena, sizeof *storage, _Alignof(ta_buffer));
-        uint8_t *data = storage ? ta_allocate(arena, sizeof buffers, _Alignof(ta_buffer)) : NULL;
-        bool stored = data && (*storage = (ta_buffer){data, sizeof buffers, sizeof buffers},
-            ta_store_object(realm, (ta_object){.kind = TA_OBJECT_STRING, .value.string = {storage, sizeof buffers}}));
-        realm->hot.status = status;
-        if (!stored) {
-            realm->hot.value_count = values;
-            return TA_TINYSCRIPT_LIMIT;
-        }
-        realm->host_buffers = (uint32_t)-ta_pop(realm); /* A string object's handle is pushed negated. */
+    size_t bytes = ta_collect_bytes(state);
+    ta_buffer scratch = ta_engine_tail(state);
+    bool allocated = false;
+    if (scratch.capacity < bytes && state->allocator.allocate) {
+        scratch = (ta_buffer){state->allocator.allocate(state->allocator.context, bytes, 8), bytes, 0};
+        allocated = scratch.data != NULL;
     }
-    ta_copy(ta_handle_slot(realm, realm->host_buffers)->value.string.storage->data, buffers, sizeof buffers);
-    realm->host_packet = packet;
-    realm->host_scratch = scratch;
+    if (!allocated && scratch.capacity < bytes) scratch = state->host_scratch;
+    bool collected = scratch.data && ta_collect_paused(state, scratch, result);
+    if (allocated) state->allocator.release(state->allocator.context, scratch.data, bytes);
+    if (!collected) return TA_TINYSCRIPT_LIMIT;
+    /* A parked request's message is a view until the next call into the executor, this one: the
+     * host has read or copied it before collecting, and the next run gives it back empty. */
+    state->effect.message = (ta_bytes){0};
     return TA_TINYSCRIPT_OK;
 }
 
@@ -2293,6 +3176,17 @@ static ta_tinyscript_status ta_complete_effect(ta_tinyscript_executor *invocatio
         ta_binary64 value;
         ta_tinyscript_status status = ta_import_cbor(invocation, (ta_cbor_import){body->value, invocation->host_scratch}, &value);
         if (status != TA_TINYSCRIPT_OK) return status;
+        /* intl.localeData: a thrown reply is no data, as null is (intl-host.c). */
+        if (invocation->effect_intl_result) return ta_intl_reply(invocation, body->thrown ? ta_pack_value(TA_NULL, 0) : value);
+        /* An Atomics request: only wait's may be thrown (its agent cannot suspend); the others' answers
+         * are checked, and waitAsync's makes its result (atomics-host.c). */
+        if (invocation->effect_atomics) {
+            if (body->thrown && invocation->effect_atomics != TA_ATOMICS_WAIT) return TA_TINYSCRIPT_INVALID;
+            ta_tinyscript_status answered = body->thrown ? ta_thrown_reply(invocation, value) : ta_atomics_reply(invocation, &value);
+            if (answered != TA_TINYSCRIPT_OK) return answered;
+            invocation->effect_atomics = 0;
+            if (body->thrown) return TA_TINYSCRIPT_OK;
+        }
         if (body->thrown) return ta_thrown_reply(invocation, value);
         invocation->hot.values[invocation->hot.value_count++] = value;
     } else {
@@ -2318,9 +3212,9 @@ static ta_tinyscript_status ta_complete_effect(ta_tinyscript_executor *invocatio
             }
         } else if (reply.kind != TA_WIRE_NULL) {
             return TA_TINYSCRIPT_INVALID;
-        } else if (invocation->effect_undefined_result) {
-            if (!ta_push_slot(invocation, ta_pack_value(TA_VOID, 0))) return TA_TINYSCRIPT_LIMIT;
-            invocation->effect_undefined_result = false;
+        } else if (invocation->effect_result) {
+            if (!ta_push_slot(invocation, (ta_binary64){.bits = invocation->effect_result})) return TA_TINYSCRIPT_LIMIT;
+            invocation->effect_result = 0;
         }
     }
     if (invocation->effect_truth_result) {
@@ -2332,7 +3226,7 @@ static ta_tinyscript_status ta_complete_effect(ta_tinyscript_executor *invocatio
     return TA_TINYSCRIPT_OK;
 }
 
-/* A reply for an in-flight async request (host protocol version 2): its value imported and the job
+/* A reply for an in-flight async request (the host protocol): its value imported and the job
  * that settles its promise queued, for the end of the running call or ta_tinyscript_run_jobs. Not
  * while the run is paused on a notification; refused, with nothing changed, for an id not in
  * flight (unknown, or settled already). */
@@ -2340,7 +3234,7 @@ static ta_tinyscript_status ta_async_reply(ta_tinyscript_executor *invocation, c
 {
     uint32_t status = invocation->hot.status;
     if (!invocation->pending_requests || frame->id > UINT32_MAX ||
-        (status != TA_TINYSCRIPT_EFFECT && status != TA_TINYSCRIPT_YIELD && status != TA_TINYSCRIPT_DONE &&
+        (status != TA_TINYSCRIPT_EFFECT && status != TA_TINYSCRIPT_YIELD && status != TA_TINYSCRIPT_WAITING && status != TA_TINYSCRIPT_DONE &&
          status != TA_TINYSCRIPT_THROWN && status != TA_TINYSCRIPT_OK)) return TA_TINYSCRIPT_INVALID;
     ta_ordered_table *pending = ta_handle_slot(invocation, invocation->pending_requests)->value.table;
     ta_key key = ta_index_key((double)frame->id);
@@ -2364,47 +3258,103 @@ static ta_tinyscript_status ta_async_reply(ta_tinyscript_executor *invocation, c
     return TA_TINYSCRIPT_OK;
 }
 
-/* Version 1's reply, [1, id, value] or [2, id, error], answers the parked request; version 2's,
- * [2, id, value] or [3, id, error], is checked against the frame rules before anything else reads
- * it, and answers the parked request with its id. */
+/* compiler.allow's reply (HostEnsureCanCompileStrings, linked.c): true allows the parked compile once,
+ * "cache" for the session, and the next run compiles it; false, or a thrown reply's error, makes the
+ * call throw an EvalError of the running realm (or the reply's error), its operands dropped. Any
+ * other value is INVALID, and nothing changes. */
+static ta_tinyscript_status ta_compile_vet_reply(ta_tinyscript_executor *state, const ta_wire_frame *frame)
+{
+    static const uint8_t cache[] = {0x65, 'c', 'a', 'c', 'h', 'e'};
+    bool thrown = frame->kind == TA_WIRE_THROWN_REPLY;
+    ta_bytes value = frame->value;
+    uint8_t answer = thrown ? TA_VET_NONE : value.length == 1 && value.data[0] == 0xf5 ? TA_VET_ONCE :
+        ta_equal(value, (ta_bytes){cache, sizeof cache}) ? TA_VET_CACHE : TA_VET_NONE;
+    if (!thrown && answer == TA_VET_NONE && !(value.length == 1 && value.data[0] == 0xf4)) return TA_TINYSCRIPT_INVALID;
+    if (answer != TA_VET_NONE) {
+        /* The compile stays paused (TA_ERROR_PAUSED); the next run resumes it allowed. */
+        state->compile_vet = answer;
+        state->effect = (ta_tinyscript_outcome){0};
+        state->hot.status = TA_TINYSCRIPT_YIELD;
+        return TA_TINYSCRIPT_OK;
+    }
+    if (state->hot.value_count + 16 > TA_VALUE_DEPTH) return TA_TINYSCRIPT_LIMIT;
+    ta_tinyscript_outcome parked = state->effect;
+    state->hot.status = TA_TINYSCRIPT_YIELD;
+    ta_binary64 error;
+    bool made;
+    if (thrown) {
+        ta_tinyscript_status imported = ta_import_cbor(state, (ta_cbor_import){value, state->host_scratch}, &error);
+        made = imported == TA_TINYSCRIPT_OK && ta_error_from_reply(state, error);
+        if (made) error = ta_pop_slot(state);
+    } else made = ta_error_value(state, &(ta_error_made){TA_ERROR_EVALERROR, "Code generation from strings disallowed for this context"}, &error);
+    if (!made) {
+        /* Refused: the request stays parked, its message and id as they were. */
+        ta_tinyscript_status status = (ta_tinyscript_status)state->hot.status;
+        state->hot.status = TA_TINYSCRIPT_EFFECT;
+        state->effect = parked;
+        return status == TA_TINYSCRIPT_YIELD ? TA_TINYSCRIPT_LIMIT : status;
+    }
+    /* A ShadowRealm's evaluate throws the denial as it is (its failed array marked). */
+    uint32_t failed = state->compile_vet_failed;
+    const ta_array *list = failed ? ta_array_at(state, (int32_t)failed) : NULL;
+    ta_array *marked = list ? ta_writable_array(state, list, (int32_t)failed) : NULL;
+    if (marked && marked->elements.dense && marked->elements.size) marked->elements.values[0] = ta_pack_value(TA_BOOLEAN, 1).bits;
+    state->hot.value_count -= ta_compile_vet_operands(state);
+    state->compile_vet = TA_VET_NONE;
+    state->compile_vet_failed = 0;
+    state->hot.pending_error = 0;
+    state->effect = (ta_tinyscript_outcome){0};
+    if (ta_throw_value(state, error)) state->hot.status = TA_TINYSCRIPT_YIELD;
+    return TA_TINYSCRIPT_OK;
+}
+
+/* A reply, [2, id, value] or [3, id, error], is checked against the frame rules before anything
+ * else reads it, and answers the parked request with its id, or an async request in flight. */
 static ta_tinyscript_status ta_executor_reply(ta_tinyscript_executor *invocation, ta_bytes message)
 {
     ta_heap_safe_point(invocation);
     if (!invocation) return TA_TINYSCRIPT_INVALID;
-    ta_reply_body body;
-    if (invocation->protocol == 2) {
-        ta_wire_frame frame;
-        if (!ta_wire_read_frame(message, &frame) || ta_wire_frame_rules[frame.kind].direction != TA_WIRE_HOST_TO_ENGINE)
-            return TA_TINYSCRIPT_INVALID;
-        if (invocation->hot.status != TA_TINYSCRIPT_EFFECT || frame.id != invocation->effect.request)
-            return ta_async_reply(invocation, &frame);
-        body = (ta_reply_body){frame.value, frame.kind == TA_WIRE_THROWN_REPLY};
-    } else {
-        uint64_t id;
-        bool thrown;
-        if (invocation->hot.status != TA_TINYSCRIPT_EFFECT || !ta_wire_read_reply_head(&message, &id, &thrown) ||
-            id != invocation->next_request - 1 || !message.length) return TA_TINYSCRIPT_INVALID;
-        body = (ta_reply_body){message, thrown};
-    }
-    return ta_complete_effect(invocation, &body);
+    ta_wire_frame frame;
+    if (!ta_wire_read_frame(message, &frame) || ta_wire_frame_rules[frame.kind].direction != TA_WIRE_HOST_TO_ENGINE)
+        return TA_TINYSCRIPT_INVALID;
+    if (invocation->hot.status != TA_TINYSCRIPT_EFFECT || frame.id != invocation->effect.request)
+        return ta_async_reply(invocation, &frame);
+    if (__builtin_expect(invocation->compile_vet == TA_VET_ASKED, 0)) return ta_compile_vet_reply(invocation, &frame);
+    return ta_complete_effect(invocation, &(ta_reply_body){frame.value, frame.kind == TA_WIRE_THROWN_REPLY});
 }
 
 static ta_tinyscript_status ta_executor_resume(ta_tinyscript_executor *invocation,
                                          const ta_tinyscript_resume_request *request)
 {
     if (invocation == NULL || request == NULL || invocation->hot.status != TA_TINYSCRIPT_SUSPENDED ||
-        invocation->effect.request != request->request || request->kind > TA_TINYSCRIPT_THROW)
+        invocation->effect.request != request->request || request->kind > TA_TINYSCRIPT_THROW ||
+        (!request->value && request->cbor.length && !request->cbor.data))
         return TA_TINYSCRIPT_INVALID;
-    if (request->kind == TA_TINYSCRIPT_NEXT || invocation->pending_intrinsic == TA_INTRINSIC_YIELD_GUARDED || invocation->pending_intrinsic == TA_INTRINSIC_YIELD_GUARDED_VALUE) {
+    /* The value, made in the heap: a value's copy, the CBOR's tree, or undefined. */
+    ta_binary64 value = ta_pack_value(TA_VOID, 0);
+    if (request->value) {
+        ta_tinyscript_status imported = ta_import_value(invocation, TA_DYNAMIC, request->value);
+        if (imported != TA_TINYSCRIPT_OK) return imported == TA_TINYSCRIPT_LIMIT ? TA_TINYSCRIPT_LIMIT : TA_TINYSCRIPT_INVALID;
+        value = ta_pop_slot(invocation);
+    } else if (request->cbor.length) {
+        ta_tinyscript_status imported = ta_import_cbor(invocation, (ta_cbor_import){request->cbor, invocation->host_scratch}, &value);
+        if (imported != TA_TINYSCRIPT_OK) return imported;
+    }
+    bool guarded = invocation->pending_intrinsic == TA_INTRINSIC_YIELD_GUARDED ||
+                   invocation->pending_intrinsic == TA_INTRINSIC_YIELD_GUARDED_VALUE;
+    if (request->kind == TA_TINYSCRIPT_NEXT || guarded) {
+        /* The yield's value, tagged: a guarded yield returns or throws it where it is. */
         invocation->resume_kind = request->kind;
-        if (!ta_push(invocation, request->number)) return TA_TINYSCRIPT_LIMIT;
+        if (!ta_push_slot(invocation, value)) return TA_TINYSCRIPT_LIMIT;
         invocation->effect = (ta_tinyscript_outcome){0};
         invocation->hot.status = TA_TINYSCRIPT_YIELD;
     } else {
         ta_clear_frames(invocation);
         invocation->hot.value_count = 0;
-        invocation->effect = (ta_tinyscript_outcome){.has_result = 1, .number = request->number};
-        invocation->result_type = TA_NUMBER; /* Resume requests carry a numeric completion. */
+        bool number = ta_tag_kind(value.bits) == TA_NUMBER;
+        invocation->result_type = number ? TA_NUMBER : TA_DYNAMIC;
+        invocation->result_bits = value.bits;
+        invocation->effect = (ta_tinyscript_outcome){.has_result = 1, .number = number ? ta_unpack_scalar(value) : 0};
         invocation->hot.status = request->kind == TA_TINYSCRIPT_RETURN ?
             TA_TINYSCRIPT_DONE : TA_TINYSCRIPT_THROWN;
     }
@@ -2424,11 +3374,11 @@ void ta_keep_alive(ta_tinyscript_executor *state, ta_binary64 target)
 
 /* The host API on a session. Each call runs on the session's executor, after swapping the session
  * in when another one is current (the separate slow path keeps the common one free of a call). A
- * session whose executor cannot park the session it runs now gets LIMIT and stays as it was. */
+ * session whose executor cannot park the session it runs now gets INVALID and stays as it was. */
 
 static __attribute__((noinline)) ta_tinyscript_status ta_swapped_write_slot(ta_tinyscript_invocation *realm, uint32_t slot, const ta_tinyscript_value *value)
 {
-    return ta_swap_in(realm) ? ta_executor_write_slot(realm->executor, slot, value) : TA_TINYSCRIPT_LIMIT;
+    return ta_swap_in(realm) ? ta_executor_write_slot(realm->executor, slot, value) : TA_TINYSCRIPT_INVALID;
 }
 
 ta_tinyscript_status ta_tinyscript_write_slot(ta_tinyscript_invocation *realm, uint32_t slot, const ta_tinyscript_value *value)
@@ -2439,18 +3389,22 @@ ta_tinyscript_status ta_tinyscript_write_slot(ta_tinyscript_invocation *realm, u
 
 static __attribute__((noinline)) ta_tinyscript_status ta_swapped_call(ta_tinyscript_invocation *realm, const ta_tinyscript_call_request *request)
 {
-    return ta_swap_in(realm) ? ta_executor_call(realm->executor, request) : TA_TINYSCRIPT_LIMIT;
+    return ta_swap_in(realm) ? ta_executor_call(realm->executor, request) : TA_TINYSCRIPT_INVALID;
 }
 
 static __attribute__((noinline)) ta_tinyscript_status ta_swapped_run_jobs(ta_tinyscript_invocation *realm)
 {
-    return ta_swap_in(realm) ? ta_executor_run_jobs(realm->executor) : TA_TINYSCRIPT_LIMIT;
+    return ta_swap_in(realm) ? ta_executor_run_jobs(realm->executor) : TA_TINYSCRIPT_INVALID;
 }
 
 ta_tinyscript_status ta_tinyscript_run_jobs(ta_tinyscript_invocation *realm)
 {
     if (!realm) return TA_TINYSCRIPT_INVALID;
-    return realm->executor->current == realm ? ta_executor_run_jobs(realm->executor) : ta_swapped_run_jobs(realm);
+    if (realm->executor->current == realm) return ta_executor_run_jobs(realm->executor);
+    /* A session at rest holds no queued jobs and is between calls (ta_at_rest): it has none to run,
+     * and is not swapped in for none. */
+    if (!realm->parked && !realm->kept.initializing) return TA_TINYSCRIPT_DONE;
+    return ta_swapped_run_jobs(realm);
 }
 
 ta_tinyscript_status ta_tinyscript_call(ta_tinyscript_invocation *realm, const ta_tinyscript_call_request *request)
@@ -2461,7 +3415,7 @@ ta_tinyscript_status ta_tinyscript_call(ta_tinyscript_invocation *realm, const t
 
 static __attribute__((noinline)) ta_tinyscript_status ta_swapped_save_result(ta_tinyscript_invocation *realm, uint32_t slot)
 {
-    return ta_swap_in(realm) ? ta_executor_save_result(realm->executor, slot) : TA_TINYSCRIPT_LIMIT;
+    return ta_swap_in(realm) ? ta_executor_save_result(realm->executor, slot) : TA_TINYSCRIPT_INVALID;
 }
 
 ta_tinyscript_status ta_tinyscript_save_result(ta_tinyscript_invocation *realm, uint32_t slot)
@@ -2472,7 +3426,7 @@ ta_tinyscript_status ta_tinyscript_save_result(ta_tinyscript_invocation *realm, 
 
 static __attribute__((noinline)) ta_tinyscript_status ta_swapped_bind_global(ta_tinyscript_invocation *realm, uint32_t name_slot, uint32_t value_slot)
 {
-    return ta_swap_in(realm) ? ta_executor_bind_global(realm->executor, name_slot, value_slot) : TA_TINYSCRIPT_LIMIT;
+    return ta_swap_in(realm) ? ta_executor_bind_global(realm->executor, name_slot, value_slot) : TA_TINYSCRIPT_INVALID;
 }
 
 ta_tinyscript_status ta_tinyscript_bind_global(ta_tinyscript_invocation *realm, uint32_t name_slot, uint32_t value_slot)
@@ -2481,84 +3435,68 @@ ta_tinyscript_status ta_tinyscript_bind_global(ta_tinyscript_invocation *realm, 
     return realm->executor->current == realm ? ta_executor_bind_global(realm->executor, name_slot, value_slot) : ta_swapped_bind_global(realm, name_slot, value_slot);
 }
 
-static __attribute__((noinline)) ta_tinyscript_status ta_swapped_write_cbor_slot(ta_tinyscript_invocation *realm, const ta_tinyscript_cbor_write *request)
-{
-    return ta_swap_in(realm) ? ta_executor_write_cbor_slot(realm->executor, request) : TA_TINYSCRIPT_LIMIT;
-}
-
-ta_tinyscript_status ta_tinyscript_write_cbor_slot(ta_tinyscript_invocation *realm, const ta_tinyscript_cbor_write *request)
-{
-    if (!realm) return TA_TINYSCRIPT_INVALID;
-    return realm->executor->current == realm ? ta_executor_write_cbor_slot(realm->executor, request) : ta_swapped_write_cbor_slot(realm, request);
-}
-
 static ta_tinyscript_status ta_executor_read_result_cbor(ta_tinyscript_executor *realm, ta_buffer scratch, ta_buffer *output)
 {
-    if (realm->hot.status != TA_TINYSCRIPT_DONE || !output || (output->capacity && !output->data) ||
-        (scratch.capacity && !scratch.data)) return TA_TINYSCRIPT_INVALID;
-    if (realm->result_type == TA_I64) return TA_TINYSCRIPT_UNSUPPORTED;
-    ta_binary64 value = ta_terminal_value(realm);
+    uint32_t status = realm->hot.status;
+    if ((status != TA_TINYSCRIPT_DONE && status != TA_TINYSCRIPT_SUSPENDED && status != TA_TINYSCRIPT_THROWN) ||
+        !output || (output->capacity && !output->data) || (scratch.capacity && !scratch.data)) return TA_TINYSCRIPT_INVALID;
+    /* A suspended yield's value is tagged or a Number, as ta_tinyscript_read_result reads it. */
+    bool yielded = status == TA_TINYSCRIPT_SUSPENDED;
+    if (!yielded && realm->result_type == TA_I64) return TA_TINYSCRIPT_UNSUPPORTED;
+    ta_binary64 value = !yielded || ta_tagged_yield(realm) ? ta_terminal_value(realm) :
+        realm->effect.has_result ? ta_pack_value(TA_NUMBER, realm->effect.number) : ta_pack_value(TA_VOID, 0);
     ta_promise_settlement settlement;
-    /* A fulfilled promise's value (read_settled's); any other promise is refused as not data. */
-    if (ta_promise_settled_state(realm, value, &settlement) && settlement.state == TA_TINYSCRIPT_PROMISE_FULFILLED)
+    /* A DONE call's fulfilled promise's value (read_settled's); any other promise is refused as not data. */
+    if (status == TA_TINYSCRIPT_DONE && ta_promise_settled_state(realm, value, &settlement) &&
+        settlement.state == TA_TINYSCRIPT_PROMISE_FULFILLED)
         value = settlement.result;
     ta_buffer packet = {output->data, output->capacity, 0};
-    ta_tinyscript_status status = ta_export_cbor(realm, (ta_cbor_export){value, scratch}, &packet);
-    if (status == TA_TINYSCRIPT_OK) output->length = packet.length;
-    return status;
+    const ta_cbor_export source = {value, scratch, false};
+    ta_tinyscript_status exported = ta_export_cbor(realm, source, &packet);
+    if (exported == TA_TINYSCRIPT_OK) output->length = packet.length;
+    return exported == TA_TINYSCRIPT_LIMIT ? ta_export_limit(realm, source, output) : exported;
 }
 
-/* The pair of a public call's struct-free arguments, for the swapped path's single pointer. */
-typedef struct { ta_buffer scratch; ta_buffer *output; } ta_result_cbor_read;
-
-static __attribute__((noinline)) ta_tinyscript_status ta_swapped_read_result_cbor(ta_tinyscript_invocation *realm, const ta_result_cbor_read *read)
+/* The CBOR exchanges between calls: each enters its session (a swap unless it is current) and lays
+ * its CBOR out in the engine's host scratch. */
+ta_tinyscript_status ta_tinyscript_write_cbor_slot(ta_tinyscript_session *session, uint32_t slot, ta_bytes message)
 {
-    return ta_swap_in(realm) ? ta_executor_read_result_cbor(realm->executor, read->scratch, read->output) : TA_TINYSCRIPT_LIMIT;
+    ta_tinyscript_executor *state = session ? ta_enter(session) : NULL;
+    if (!session) return TA_TINYSCRIPT_INVALID;
+    return state ? ta_executor_write_cbor_slot(state, &(ta_slot_write){slot, message, state->host_scratch}) : TA_TINYSCRIPT_INVALID;
 }
 
-ta_tinyscript_status ta_tinyscript_read_result_cbor(ta_tinyscript_invocation *invocation, ta_buffer scratch, ta_buffer *output)
+ta_tinyscript_status ta_tinyscript_read_cbor_slot(ta_tinyscript_session *session, uint32_t slot, ta_buffer *output)
 {
-    if (!invocation) return TA_TINYSCRIPT_INVALID;
-    return invocation->executor->current == invocation ? ta_executor_read_result_cbor(invocation->executor, scratch, output) :
-        ta_swapped_read_result_cbor(invocation, &(ta_result_cbor_read){scratch, output});
+    ta_tinyscript_executor *state = session ? ta_enter(session) : NULL;
+    if (!session) return TA_TINYSCRIPT_INVALID;
+    return state ? ta_executor_read_cbor_slot(state, &(ta_slot_read){slot, state->host_scratch}, output) : TA_TINYSCRIPT_INVALID;
 }
 
-static __attribute__((noinline)) ta_tinyscript_status ta_swapped_read_cbor_slot(ta_tinyscript_invocation *realm, const ta_tinyscript_cbor_read *request, ta_buffer *output)
+ta_tinyscript_status ta_tinyscript_read_result_cbor(ta_tinyscript_session *session, ta_buffer *output)
 {
-    return ta_swap_in(realm) ? ta_executor_read_cbor_slot(realm->executor, request, output) : TA_TINYSCRIPT_LIMIT;
+    ta_tinyscript_executor *state = session ? ta_enter(session) : NULL;
+    if (!session) return TA_TINYSCRIPT_INVALID;
+    return state ? ta_executor_read_result_cbor(state, state->host_scratch, output) : TA_TINYSCRIPT_INVALID;
 }
 
-ta_tinyscript_status ta_tinyscript_read_cbor_slot(ta_tinyscript_invocation *realm, const ta_tinyscript_cbor_read *request, ta_buffer *output)
+ta_tinyscript_status ta_tinyscript_read_globals(ta_tinyscript_session *session, ta_buffer *output, ta_buffer *refused)
 {
-    if (!realm) return TA_TINYSCRIPT_INVALID;
-    return realm->executor->current == realm ? ta_executor_read_cbor_slot(realm->executor, request, output) : ta_swapped_read_cbor_slot(realm, request, output);
+    ta_tinyscript_executor *state = session ? ta_enter(session) : NULL;
+    if (!session) return TA_TINYSCRIPT_INVALID;
+    return state ? ta_executor_read_globals(state, &(ta_globals_read){state->host_scratch, refused}, output) : TA_TINYSCRIPT_INVALID;
 }
 
-static __attribute__((noinline)) ta_tinyscript_status ta_swapped_read_globals(ta_tinyscript_invocation *realm, const ta_tinyscript_globals_read *request, ta_buffer *output)
+ta_tinyscript_status ta_tinyscript_write_globals(ta_tinyscript_session *session, ta_bytes message)
 {
-    return ta_swap_in(realm) ? ta_executor_read_globals(realm->executor, request, output) : TA_TINYSCRIPT_LIMIT;
-}
-
-ta_tinyscript_status ta_tinyscript_read_globals(ta_tinyscript_invocation *realm, const ta_tinyscript_globals_read *request, ta_buffer *output)
-{
-    if (!realm) return TA_TINYSCRIPT_INVALID;
-    return realm->executor->current == realm ? ta_executor_read_globals(realm->executor, request, output) : ta_swapped_read_globals(realm, request, output);
-}
-
-static __attribute__((noinline)) ta_tinyscript_status ta_swapped_write_globals(ta_tinyscript_invocation *realm, const ta_tinyscript_globals_write *request)
-{
-    return ta_swap_in(realm) ? ta_executor_write_globals(realm->executor, request) : TA_TINYSCRIPT_LIMIT;
-}
-
-ta_tinyscript_status ta_tinyscript_write_globals(ta_tinyscript_invocation *realm, const ta_tinyscript_globals_write *request)
-{
-    if (!realm) return TA_TINYSCRIPT_INVALID;
-    return realm->executor->current == realm ? ta_executor_write_globals(realm->executor, request) : ta_swapped_write_globals(realm, request);
+    ta_tinyscript_executor *state = session ? ta_enter(session) : NULL;
+    if (!session) return TA_TINYSCRIPT_INVALID;
+    return state ? ta_executor_write_globals(state, &(ta_globals_write){message, state->host_scratch}) : TA_TINYSCRIPT_INVALID;
 }
 
 static __attribute__((noinline)) ta_tinyscript_status ta_swapped_end_job(ta_tinyscript_invocation *realm)
 {
-    return ta_swap_in(realm) ? ta_executor_end_job(realm->executor) : TA_TINYSCRIPT_LIMIT;
+    return ta_swap_in(realm) ? ta_executor_end_job(realm->executor) : TA_TINYSCRIPT_INVALID;
 }
 
 ta_tinyscript_status ta_tinyscript_end_job(ta_tinyscript_invocation *realm)
@@ -2567,31 +3505,20 @@ ta_tinyscript_status ta_tinyscript_end_job(ta_tinyscript_invocation *realm)
     return realm->executor->current == realm ? ta_executor_end_job(realm->executor) : ta_swapped_end_job(realm);
 }
 
-static __attribute__((noinline)) ta_tinyscript_status ta_swapped_collect(ta_tinyscript_invocation *realm, ta_tinyscript_buffer scratch, ta_tinyscript_collection *result)
+static __attribute__((noinline)) ta_tinyscript_status ta_swapped_collect(ta_tinyscript_invocation *realm, ta_tinyscript_collection *result)
 {
-    return ta_swap_in(realm) ? ta_executor_collect(realm->executor, scratch, result) : TA_TINYSCRIPT_LIMIT;
+    return ta_swap_in(realm) ? ta_executor_collect(realm->executor, result) : TA_TINYSCRIPT_INVALID;
 }
 
-ta_tinyscript_status ta_tinyscript_collect(ta_tinyscript_invocation *realm, ta_tinyscript_buffer scratch, ta_tinyscript_collection *result)
+ta_tinyscript_status ta_tinyscript_collect(ta_tinyscript_invocation *realm, ta_tinyscript_collection *result)
 {
     if (!realm) return TA_TINYSCRIPT_INVALID;
-    return realm->executor->current == realm ? ta_executor_collect(realm->executor, scratch, result) : ta_swapped_collect(realm, scratch, result);
-}
-
-static __attribute__((noinline)) ta_tinyscript_status ta_swapped_set_host_buffers(ta_tinyscript_invocation *realm, ta_buffer packet, ta_buffer scratch)
-{
-    return ta_swap_in(realm) ? ta_executor_set_host_buffers(realm->executor, packet, scratch) : TA_TINYSCRIPT_LIMIT;
-}
-
-ta_tinyscript_status ta_tinyscript_set_host_buffers(ta_tinyscript_invocation *realm, ta_buffer packet, ta_buffer scratch)
-{
-    if (!realm) return TA_TINYSCRIPT_INVALID;
-    return realm->executor->current == realm ? ta_executor_set_host_buffers(realm->executor, packet, scratch) : ta_swapped_set_host_buffers(realm, packet, scratch);
+    return realm->executor->current == realm ? ta_executor_collect(realm->executor, result) : ta_swapped_collect(realm, result);
 }
 
 static __attribute__((noinline)) ta_tinyscript_status ta_swapped_reply(ta_tinyscript_invocation *realm, ta_bytes message)
 {
-    return ta_swap_in(realm) ? ta_executor_reply(realm->executor, message) : TA_TINYSCRIPT_LIMIT;
+    return ta_swap_in(realm) ? ta_executor_reply(realm->executor, message) : TA_TINYSCRIPT_INVALID;
 }
 
 ta_tinyscript_status ta_tinyscript_reply(ta_tinyscript_invocation *realm, ta_bytes message)
@@ -2602,7 +3529,7 @@ ta_tinyscript_status ta_tinyscript_reply(ta_tinyscript_invocation *realm, ta_byt
 
 static __attribute__((noinline)) ta_tinyscript_status ta_swapped_resume(ta_tinyscript_invocation *realm, const ta_tinyscript_resume_request *request)
 {
-    return ta_swap_in(realm) ? ta_executor_resume(realm->executor, request) : TA_TINYSCRIPT_LIMIT;
+    return ta_swap_in(realm) ? ta_executor_resume(realm->executor, request) : TA_TINYSCRIPT_INVALID;
 }
 
 ta_tinyscript_status ta_tinyscript_resume(ta_tinyscript_invocation *realm, const ta_tinyscript_resume_request *request)
@@ -2611,9 +3538,20 @@ ta_tinyscript_status ta_tinyscript_resume(ta_tinyscript_invocation *realm, const
     return realm->executor->current == realm ? ta_executor_resume(realm->executor, request) : ta_swapped_resume(realm, request);
 }
 
+static __attribute__((noinline)) ta_tinyscript_status ta_swapped_cancel(ta_tinyscript_invocation *realm)
+{
+    return ta_swap_in(realm) ? ta_executor_cancel(realm->executor) : TA_TINYSCRIPT_INVALID;
+}
+
+ta_tinyscript_status ta_tinyscript_cancel(ta_tinyscript_invocation *realm)
+{
+    if (!realm) return TA_TINYSCRIPT_INVALID;
+    return realm->executor->current == realm ? ta_executor_cancel(realm->executor) : ta_swapped_cancel(realm);
+}
+
 static __attribute__((noinline)) ta_tinyscript_status ta_swapped_run(ta_tinyscript_invocation *realm, uint64_t fuel, ta_tinyscript_outcome *outcome)
 {
-    return ta_swap_in(realm) ? ta_executor_run(realm->executor, fuel, outcome) : TA_TINYSCRIPT_LIMIT;
+    return ta_swap_in(realm) ? ta_executor_run(realm->executor, fuel, outcome) : TA_TINYSCRIPT_INVALID;
 }
 
 ta_tinyscript_status ta_tinyscript_run(ta_tinyscript_invocation *realm, uint64_t fuel, ta_tinyscript_outcome *outcome)
@@ -2628,7 +3566,7 @@ ta_tinyscript_status ta_tinyscript_read_exception(const ta_tinyscript_invocation
 {
     if (!invocation) return TA_TINYSCRIPT_INVALID;
     ta_tinyscript_invocation *session = (ta_tinyscript_invocation *)(uintptr_t)invocation;
-    return ta_enter(session) ? ta_executor_read_exception(session, storage, exception) : TA_TINYSCRIPT_LIMIT;
+    return ta_enter(session) ? ta_executor_read_exception(session, storage, exception) : TA_TINYSCRIPT_INVALID;
 }
 
 ta_tinyscript_status ta_tinyscript_read_settled(const ta_tinyscript_invocation *invocation,
@@ -2636,7 +3574,7 @@ ta_tinyscript_status ta_tinyscript_read_settled(const ta_tinyscript_invocation *
 {
     if (!invocation) return TA_TINYSCRIPT_INVALID;
     ta_tinyscript_executor *state = ta_enter((ta_tinyscript_invocation *)(uintptr_t)invocation);
-    return state ? ta_executor_read_settled(state, storage, settled) : TA_TINYSCRIPT_LIMIT;
+    return state ? ta_executor_read_settled(state, storage, settled) : TA_TINYSCRIPT_INVALID;
 }
 
 ta_tinyscript_status ta_tinyscript_read_result(const ta_tinyscript_invocation *invocation,
@@ -2644,5 +3582,5 @@ ta_tinyscript_status ta_tinyscript_read_result(const ta_tinyscript_invocation *i
 {
     if (!invocation) return TA_TINYSCRIPT_INVALID;
     ta_tinyscript_executor *state = ta_enter((ta_tinyscript_invocation *)(uintptr_t)invocation);
-    return state ? ta_executor_read_result(state, storage, value) : TA_TINYSCRIPT_LIMIT;
+    return state ? ta_executor_read_result(state, storage, value) : TA_TINYSCRIPT_INVALID;
 }

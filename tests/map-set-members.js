@@ -46,6 +46,23 @@ export function main() {
     let closed = 0;
     const endless = { size: 1, has: () => false, keys: () => ({ next: () => ({ done: false, value: 2 }), return: () => { closed++; return {}; } }) };
     if (set.isDisjointFrom(endless) || closed !== 1) { return 24; }
+    const sparse = new Set([5, "x", 1, 2, 3]), other = new Set([3, 9, "x", 7, 5]);
+    sparse.delete(1); other.delete(9);
+    if (list(sparse.intersection(other)) !== "5,x,3," || list(new Set([0, 1, 2, 3]).intersection(new Set([2, 0]))) !== "2,0,") { return 32; }
+    if (list(sparse.symmetricDifference(other)) !== "2,7," || list(new Set([0, 1]).union(sparse)) !== "0,1,5,x,2,3,") { return 33; }
+    if (list(sparse.difference(other)) !== "2," || !new Set([3, "x"]).isSubsetOf(other) || other.isSupersetOf(sparse) || sparse.isDisjointFrom(other)) { return 34; }
+    // A dense Set (0 and 1) loses -0 read from a set-like as +0; a BigInt size is a TypeError.
+    const minusZero = { size: 1, has: () => { throw new Error("not called"); }, keys: () => [-0].values() };
+    if (list(new Set([0, 1]).difference(minusZero)) !== "1,") { return 35; }
+    try { set.union({ size: 1n, has: () => false, keys: () => [].values() }); return 36; } catch (error) { if (!(error instanceof TypeError)) { return 36; } }
+    // Own properties stay through the first entry, growth, and a dense table's change to a hashed one.
+    const cart = new Map(), tags = new Set(), lines = new Set(), owners = new WeakMap();
+    cart.label = "cart"; tags.label = "tags"; lines.label = "lines"; owners.label = "owners";
+    cart.set("sku-7", 2);
+    for (let i = 0; i < 20; i++) { cart.set(`sku-${i}`, i); tags.add(`t${i}`); }
+    lines.add(0); lines.add(1); lines.add(9);
+    owners.set({}, 1);
+    if (cart.label !== "cart" || tags.label !== "tags" || lines.label !== "lines" || owners.label !== "owners") { return 37; }
 
     if (Set.prototype.keys !== Set.prototype.values) { return 25; }
     const size = Object.getOwnPropertyDescriptor(Map.prototype, "size");

@@ -30,6 +30,7 @@ typedef struct {
 typedef struct {
     ta_test_side hand, tree;
     ta_ir ir;
+    ta_function function; /* The optimizer's function, for the tests of a whole body. */
 } ta_test_pair;
 
 static void ta_test_reset(ta_test_side *side)
@@ -137,38 +138,6 @@ static bool ta_test_box(ta_test_pair *pair)
         char name[32];
         snprintf(name, sizeof name, "box %s", ta_ir_type_names[types[i]]);
         passed &= ta_test_same(name, pair, ta_ir_box(ir, value, TA_TEST_SITE));
-    }
-    return passed;
-}
-
-/* The fragments of protocol.c: what the hand-written function writes, the fragment's builder
- * writes. The helpers mark no throw site, so the fragments are built without one (site 0). */
-static bool ta_test_fragments(ta_test_pair *pair)
-{
-    bool passed = true;
-    ta_test_begin(pair);
-    ta_value_is_native(&pair->hand.body, 7);
-    passed &= ta_test_same("value_is_native", pair, ta_ir_value_is_native(&pair->ir, (ta_ir_value_is_native_parameters){.id = 7}));
-
-    ta_test_begin(pair);
-    ta_nullish_local(&pair->hand.body, 4);
-    passed &= ta_test_same("nullish_local", pair, ta_ir_nullish_local(&pair->ir, (ta_ir_nullish_local_parameters){.slot = 4}));
-
-    /* The symbol is an i32 constant; the representation pass boxes it for property_read. */
-    ta_test_begin(pair);
-    ta_search_method(&pair->hand.body, 2);
-    uint32_t search = ta_ir_search_method(&pair->ir, (ta_ir_search_method_parameters){.pattern = 2});
-    passed &= ta_ir_represent(&pair->ir) && ta_test_same("search_method", pair, search);
-
-    static const uint8_t types[] = {TA_STRING, TA_NUMBER, TA_DYNAMIC};
-    for (size_t i = 0; i < sizeof types; ++i) {
-        ta_test_begin(pair);
-        ta_dispatch_one(&pair->hand.body, (ta_protocol_call){0, 1, 2, types[i]});
-        uint32_t dispatch = ta_ir_dispatch_one(&pair->ir, (ta_ir_dispatch_one_parameters){
-            .receiver = 0, .method = 1, .argument = 2, .type = types[i], .padding = pair->hand.program.arity - 1u});
-        char name[32];
-        snprintf(name, sizeof name, "dispatch_one of %s", ta_ir_type_names[types[i]]);
-        passed &= ta_ir_represent(&pair->ir) && ta_test_same(name, pair, dispatch);
     }
     return passed;
 }
@@ -387,17 +356,336 @@ static bool ta_test_depth(ta_test_pair *pair)
     return true;
 }
 
+/* Mid-level IR optimizer (src/ir-opt.c, build/ir-rewrite.inc): verifies constant box folding,
+ * handle tag-pack folding, chained arithmetic folds, double-eqz cancellation, drop cleanup,
+ * and dominated TDZ check elimination. */
+static bool ta_test_optimize(ta_test_pair *pair)
+{
+    bool passed = true;
+
+    /* Chained fold: f64.neg(f64.add(2.0, 3.0)) boxed via value_number -> single i64.const(-5.0). */
+    ta_test_begin(pair);
+    ta_ir *ir = &pair->ir;
+    uint32_t sum = ta_ir_binary(ir, (ta_ir_binary_fields){
+        .opcode = TA_OP_F64_ADD,
+        .left = ta_ir_f64_const(ir, (ta_ir_f64_const_fields){.f64 = 2.0}),
+        .right = ta_ir_f64_const(ir, (ta_ir_f64_const_fields){.f64 = 3.0}),
+    });
+    uint32_t neg = ta_ir_unary(ir, (ta_ir_unary_fields){.opcode = TA_OP_F64_NEG, .operand = sum});
+    uint32_t root = ta_ir_box_number(ir, (ta_ir_box_number_parameters){.value = neg});
+    if (!ta_ir_optimize(ir, &root) || ir->nodes[root].kind != TA_IR_I64_CONST ||
+        ir->nodes[root].bits != ((ta_binary64){.number = -5.0}).bits) {
+        fprintf(stderr, "ir-test: chained f64 constant box fold failed\n");
+        passed = false;
+    }
+    ta_ir_end(ir);
+
+    /* Constant handle tag-pack folds 4 ops into one i64.const. */
+    ta_test_begin(pair);
+    ir = &pair->ir;
+    uint32_t handle = ta_ir_i32_const(ir, (ta_ir_i32_const_fields){.i32 = 42, .type = TA_STRING});
+    root = ta_ir_box_handle(ir, (ta_ir_box_handle_parameters){.value = handle, .kind = TA_STRING});
+    if (!ta_ir_optimize(ir, &root) || ir->nodes[root].kind != TA_IR_I64_CONST ||
+        ir->nodes[root].bits != (ta_tag_prefix(TA_STRING) | UINT64_C(42))) {
+        fprintf(stderr, "ir-test: constant handle pack fold failed\n");
+        passed = false;
+    }
+    ta_ir_end(ir);
+
+    /* Double i32.eqz cancels on a comparison (0/1) but stays on an arbitrary i32 local. */
+    ta_test_begin(pair);
+    ir = &pair->ir;
+    uint32_t cmp = ta_ir_binary(ir, (ta_ir_binary_fields){
+        .opcode = TA_OP_I32_EQ,
+        .left = ta_test_local(ir, 0, TA_BOOLEAN),
+        .right = ta_ir_i32_const(ir, (ta_ir_i32_const_fields){.i32 = 1, .type = TA_BOOLEAN}),
+    });
+    uint32_t e1 = ta_ir_unary(ir, (ta_ir_unary_fields){.opcode = TA_OP_I32_EQZ, .operand = cmp});
+    root = ta_ir_unary(ir, (ta_ir_unary_fields){.opcode = TA_OP_I32_EQZ, .operand = e1});
+    if (!ta_ir_optimize(ir, &root) || root != cmp) {
+        fprintf(stderr, "ir-test: double eqz cancellation on comparison failed\n");
+        passed = false;
+    }
+    ta_ir_end(ir);
+
+    ta_test_begin(pair);
+    ir = &pair->ir;
+    uint32_t raw = ta_test_local(ir, 0, TA_BOOLEAN);
+    uint32_t r1 = ta_ir_unary(ir, (ta_ir_unary_fields){.opcode = TA_OP_I32_EQZ, .operand = raw});
+    root = ta_ir_unary(ir, (ta_ir_unary_fields){.opcode = TA_OP_I32_EQZ, .operand = r1});
+    if (!ta_ir_optimize(ir, &root) || root == raw) {
+        fprintf(stderr, "ir-test: double eqz wrongly cancelled non-0/1 local\n");
+        passed = false;
+    }
+    ta_ir_end(ir);
+
+    /* Dominated duplicate module_initialized check is removed; first stays. */
+    ta_test_begin(pair);
+    ir = &pair->ir;
+    uint32_t flag1 = ta_ir_global_get(ir, (ta_ir_global_get_fields){.global = 3, .type = TA_BOOLEAN});
+    uint32_t check1 = ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){
+        .intrinsic = TA_INTRINSIC_MODULE_INITIALIZED, .type = TA_VOID, .arguments = {&flag1, 1}});
+    uint32_t flag2 = ta_ir_global_get(ir, (ta_ir_global_get_fields){.global = 3, .type = TA_BOOLEAN});
+    uint32_t check2 = ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){
+        .intrinsic = TA_INTRINSIC_MODULE_INITIALIZED, .type = TA_VOID, .arguments = {&flag2, 1}});
+    uint32_t steps[] = {check1, check2};
+    root = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_VOID, .body = {steps, 2}});
+    if (!ta_ir_optimize(ir, &root) || ir->nodes[root].first != check1 ||
+        ir->nodes[ir->nodes[check1].next].kind != TA_IR_SEQUENCE) {
+        fprintf(stderr, "ir-test: dominated module_initialized check was not eliminated\n");
+        passed = false;
+    }
+    ta_ir_end(ir);
+
+    /* drop(local_tee(L, v)) -> local_set(L, v). */
+    ta_test_begin(pair);
+    ir = &pair->ir;
+    uint32_t tee = ta_ir_local_tee(ir, (ta_ir_local_tee_fields){
+        .local = 2, .variable = TA_NUMBER, .value = ta_test_local(ir, 0, TA_NUMBER)});
+    root = ta_ir_drop(ir, (ta_ir_drop_fields){.value = tee});
+    if (!ta_ir_optimize(ir, &root) || ir->nodes[root].kind != TA_IR_LOCAL_SET || ir->nodes[root].index != 2) {
+        fprintf(stderr, "ir-test: drop(local_tee) rewrite failed\n");
+        passed = false;
+    }
+    ta_ir_end(ir);
+
+    /* i32.eqz(i32.lt_s(a, b)) -> i32.ge_s(a, b); i32.eqz(f64.lt(a, b)) stays (NaN). */
+    ta_test_begin(pair);
+    ir = &pair->ir;
+    uint32_t less = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_I32_LT_S,
+        .left = ta_test_local(ir, 0, TA_BOOLEAN), .right = ta_test_local(ir, 1, TA_BOOLEAN)});
+    root = ta_ir_unary(ir, (ta_ir_unary_fields){.opcode = TA_OP_I32_EQZ, .operand = less});
+    if (!ta_ir_optimize(ir, &root) || root != less || ir->nodes[root].opcode != TA_OP_I32_GE_S) {
+        fprintf(stderr, "ir-test: eqz of an i32 ordering was not inverted\n");
+        passed = false;
+    }
+    ta_ir_end(ir);
+
+    ta_test_begin(pair);
+    ir = &pair->ir;
+    uint32_t below = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_F64_LT,
+        .left = ta_test_local(ir, 0, TA_NUMBER), .right = ta_test_local(ir, 1, TA_NUMBER)});
+    root = ta_ir_unary(ir, (ta_ir_unary_fields){.opcode = TA_OP_I32_EQZ, .operand = below});
+    if (!ta_ir_optimize(ir, &root) || root == below || ir->nodes[below].opcode != TA_OP_F64_LT) {
+        fprintf(stderr, "ir-test: eqz of an f64 ordering was wrongly inverted\n");
+        passed = false;
+    }
+    ta_ir_end(ir);
+
+    /* f64.reinterpret_i64(i64.const) is the f64 of those bits. */
+    ta_test_begin(pair);
+    ir = &pair->ir;
+    uint64_t pi = ((ta_binary64){.number = 3.25}).bits;
+    root = ta_ir_unary(ir, (ta_ir_unary_fields){.opcode = TA_OP_F64_REINTERPRET_I64,
+        .operand = ta_ir_i64_const(ir, (ta_ir_i64_const_fields){.i64 = pi, .type = TA_DYNAMIC})});
+    if (!ta_ir_optimize(ir, &root) || ir->nodes[root].kind != TA_IR_F64_CONST || ir->nodes[root].bits != pi) {
+        fprintf(stderr, "ir-test: reinterpret of a constant did not fold\n");
+        passed = false;
+    }
+    ta_ir_end(ir);
+
+    /* x * 1 and x - 0 are x; x + 0 stays (x = -0 gives +0), 0 - x stays. */
+    ta_test_begin(pair);
+    ir = &pair->ir;
+    uint32_t x = ta_test_local(ir, 0, TA_NUMBER);
+    uint32_t times = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_F64_MUL,
+        .left = ta_ir_f64_const(ir, (ta_ir_f64_const_fields){.f64 = 1.0}), .right = x});
+    root = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_F64_SUB, .left = times,
+        .right = ta_ir_f64_const(ir, (ta_ir_f64_const_fields){.f64 = 0.0})});
+    if (!ta_ir_optimize(ir, &root) || root != x) {
+        fprintf(stderr, "ir-test: 1 * x - 0 did not fold to x\n");
+        passed = false;
+    }
+    ta_ir_end(ir);
+
+    ta_test_begin(pair);
+    ir = &pair->ir;
+    uint32_t plus = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_F64_ADD,
+        .left = ta_test_local(ir, 0, TA_NUMBER), .right = ta_ir_f64_const(ir, (ta_ir_f64_const_fields){.f64 = 0.0})});
+    uint32_t minus = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_F64_SUB,
+        .left = ta_ir_f64_const(ir, (ta_ir_f64_const_fields){.f64 = 0.0}), .right = plus});
+    root = minus;
+    if (!ta_ir_optimize(ir, &root) || root != minus || ir->nodes[minus].last != plus) {
+        fprintf(stderr, "ir-test: x + 0 or 0 - x was wrongly folded\n");
+        passed = false;
+    }
+    ta_ir_end(ir);
+
+    /* Dead stores, in a function's own tree: local 4 = 0 overwritten by local 4 = local 0 + 1 is gone,
+     * and local 5 = call (never read) keeps its call; local 6 = 2 read by the return stays. */
+    ta_test_begin(pair);
+    ir = &pair->ir;
+    ir->function = &pair->function;
+    uint32_t zero = ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = 4, .variable = TA_NUMBER,
+        .value = ta_ir_f64_const(ir, (ta_ir_f64_const_fields){.f64 = 0.0})});
+    uint32_t again = ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = 4, .variable = TA_NUMBER,
+        .value = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_F64_ADD, .left = ta_test_local(ir, 0, TA_NUMBER),
+            .right = ta_ir_f64_const(ir, (ta_ir_f64_const_fields){.f64 = 1.0})})});
+    uint32_t effect = ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_VALUE_NUMBER,
+        .type = TA_DYNAMIC, .arguments = {(uint32_t[]){ta_test_local(ir, 0, TA_NUMBER)}, 1}});
+    uint32_t unread = ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = 5, .variable = TA_DYNAMIC, .value = effect});
+    uint32_t kept_set = ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = 6, .variable = TA_NUMBER,
+        .value = ta_ir_f64_const(ir, (ta_ir_f64_const_fields){.f64 = 2.0})});
+    uint32_t sum4 = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_F64_ADD, .left = ta_test_local(ir, 4, TA_NUMBER),
+        .right = ta_test_local(ir, 6, TA_NUMBER)});
+    uint32_t stores[] = {zero, again, unread, kept_set, sum4};
+    root = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_NUMBER, .body = {stores, 5}});
+    if (!ta_ir_optimize(ir, &root)) {
+        fprintf(stderr, "ir-test: dead stores failed\n");
+        passed = false;
+    } else {
+        uint32_t sets4 = 0, drops = 0, calls = 0;
+        for (uint32_t node = 1; node < ir->count; ++node) {
+            if (ir->nodes[node].parent == 0 && node != root) continue;
+            sets4 += ir->nodes[node].kind == TA_IR_LOCAL_SET && ir->nodes[node].index == 4;
+            drops += ir->nodes[node].kind == TA_IR_DROP;
+            calls += ir->nodes[node].kind == TA_IR_CALL_INTRINSIC;
+        }
+        if (sets4 != 1 || drops != 1 || calls != 1 || ir->nodes[again].parent == 0) {
+            fprintf(stderr, "ir-test: dead stores kept %u stores of local 4, %u drops, %u calls\n", sets4, drops, calls);
+            passed = false;
+        }
+    }
+    ta_ir_end(ir);
+
+    /* Loop rotation: block B { loop L { br_if B (eqz(local 0 < 10)); local 0 += 1; br L } } becomes
+     * block B { if (local 0 < 10) { loop L { local 0 += 1; br_if L (local 0 < 10) } } }. A loop with
+     * another branch to L (a continue that re-tests) stays. */
+    for (uint32_t continued = 0; continued < 2; ++continued) {
+        ta_test_begin(pair);
+        ir = &pair->ir;
+        uint32_t exit_block = ta_ir_block(ir, (ta_ir_block_fields){.type = TA_VOID});
+        uint32_t cycle = ta_ir_loop(ir, (ta_ir_loop_fields){.type = TA_VOID});
+        ta_ir_attach(ir, exit_block, cycle);
+        uint32_t test = ta_ir_br_if(ir, (ta_ir_br_if_fields){.label = exit_block,
+            .condition = ta_ir_unary(ir, (ta_ir_unary_fields){.opcode = TA_OP_I32_EQZ,
+                .operand = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_F64_LT, .left = ta_test_local(ir, 0, TA_NUMBER),
+                    .right = ta_ir_f64_const(ir, (ta_ir_f64_const_fields){.f64 = 10.0})})})});
+        uint32_t step = ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = 0, .variable = TA_NUMBER,
+            .value = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_F64_ADD, .left = ta_test_local(ir, 0, TA_NUMBER),
+                .right = ta_ir_f64_const(ir, (ta_ir_f64_const_fields){.f64 = 1.0})})});
+        uint32_t retest = continued ? ta_ir_br_if(ir, (ta_ir_br_if_fields){.label = cycle, .condition = ta_test_local(ir, 1, TA_BOOLEAN)}) : 0;
+        ta_ir_attach(ir, cycle, test);
+        ta_ir_attach(ir, cycle, step);
+        ta_ir_attach(ir, cycle, retest);
+        ta_ir_attach(ir, cycle, ta_ir_br(ir, (ta_ir_br_fields){.label = cycle}));
+        root = exit_block;
+        bool optimized = ta_ir_optimize(ir, &root);
+        uint32_t branch = ir->nodes[exit_block].first, entry = ir->nodes[branch].first;
+        uint32_t then = ir->nodes[entry].next, edge = ir->nodes[cycle].last;
+        bool rotated = optimized && ir->nodes[branch].kind == TA_IR_IF && ir->nodes[entry].kind == TA_IR_BINARY &&
+            ir->nodes[entry].opcode == TA_OP_F64_LT && ir->nodes[then].kind == TA_IR_THEN && ir->nodes[then].first == cycle &&
+            ir->nodes[cycle].first == step && ir->nodes[edge].kind == TA_IR_BR_IF && ir->nodes[edge].target == cycle &&
+            ir->nodes[ir->nodes[edge].first].kind == TA_IR_BINARY && ir->nodes[ir->nodes[edge].first].opcode == TA_OP_F64_LT;
+        if (!optimized || rotated == (continued != 0) || (continued && ir->nodes[cycle].first != test)) {
+            fprintf(stderr, "ir-test: loop rotation %s\n", continued ? "rotated a loop with a continue" : "failed");
+            passed = false;
+        }
+        ta_ir_end(ir);
+    }
+
+    /* Shared boxes: property_read(box(local 0), box(local 0)) boxes once into a new temporary; after
+     * local 0 = 5 the next box is a box again. */
+    ta_test_begin(pair);
+    ir = &pair->ir;
+    pair->function = (ta_function){.parameter_count = 1, .local_count = 0};
+    ir->function = &pair->function;
+    uint32_t box1 = ta_ir_box(ir, ta_test_local(ir, 0, TA_NUMBER), 0);
+    uint32_t box2 = ta_ir_box(ir, ta_test_local(ir, 0, TA_NUMBER), 0);
+    uint32_t read = ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_PROPERTY_READ,
+        .type = TA_DYNAMIC, .arguments = {(uint32_t[]){box1, box2}, 2}});
+    uint32_t write = ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = 0, .variable = TA_NUMBER,
+        .value = ta_ir_f64_const(ir, (ta_ir_f64_const_fields){.f64 = 5.0})});
+    uint32_t box3 = ta_ir_box(ir, ta_test_local(ir, 0, TA_NUMBER), 0);
+    uint32_t shared[] = {ta_ir_drop(ir, (ta_ir_drop_fields){.value = read}), write, box3};
+    root = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_DYNAMIC, .body = {shared, 3}});
+    ta_ir_share_boxes(ir, root);
+    uint32_t first_argument = ir->nodes[read].first, second_argument = ir->nodes[first_argument].next;
+    if (ir->failed || pair->function.local_count != 1 || ir->nodes[first_argument].kind != TA_IR_LOCAL_TEE ||
+        ir->nodes[first_argument].index != 1 || ir->nodes[first_argument].first != box1 ||
+        ir->nodes[second_argument].kind != TA_IR_LOCAL_GET || ir->nodes[second_argument].index != 1 ||
+        ir->nodes[root].last != box3 || ir->nodes[box3].kind != TA_IR_CALL_INTRINSIC) {
+        fprintf(stderr, "ir-test: shared boxes did not reuse the first box or reused it after a write\n");
+        passed = false;
+    }
+    ta_ir_end(ir);
+
+    /* Shared handle boxes: the same tag packed onto local 0 twice packs once, another tag packs
+     * again, and the first pack still holds after an if that writes local 1 but not after one
+     * that writes local 0. */
+    for (uint32_t overwritten = 0; overwritten < 2; ++overwritten) {
+        ta_test_begin(pair);
+        ir = &pair->ir;
+        pair->function = (ta_function){.parameter_count = 2, .local_count = 0};
+        ir->function = &pair->function;
+        uint32_t packs[4];
+        for (uint32_t at = 0; at < 4; ++at)
+            packs[at] = ta_ir_binary(ir, (ta_ir_binary_fields){.opcode = TA_OP_I64_OR, .type = TA_DYNAMIC,
+                .left = ta_ir_unary(ir, (ta_ir_unary_fields){.opcode = TA_OP_I64_EXTEND_I32_U, .operand = ta_test_local(ir, 0, TA_ARRAY)}),
+                .right = ta_ir_i64_const(ir, (ta_ir_i64_const_fields){.i64 = at == 2 ? 0xfff9000c00000000u : 0xfff9000b00000000u})});
+        uint32_t packed = ta_ir_call_intrinsic(ir, (ta_ir_call_intrinsic_fields){.intrinsic = TA_INTRINSIC_PROPERTY_READ,
+            .type = TA_DYNAMIC, .arguments = {packs, 3}});
+        uint32_t store = ta_ir_local_set(ir, (ta_ir_local_set_fields){.local = overwritten ? 0 : 1, .variable = TA_ARRAY,
+            .value = ta_test_local(ir, 1, TA_ARRAY)});
+        uint32_t branch = ta_ir_if(ir, (ta_ir_if_fields){.type = TA_VOID, .condition = ta_test_local(ir, 1, TA_BOOLEAN), .consequent = store});
+        uint32_t statements[] = {ta_ir_drop(ir, (ta_ir_drop_fields){.value = packed}), branch, packs[3]};
+        root = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_DYNAMIC, .body = {statements, 3}});
+        ta_ir_share_boxes(ir, root);
+        uint32_t pack1 = ir->nodes[packed].first, pack2 = ir->nodes[pack1].next, pack3 = ir->nodes[pack2].next;
+        uint32_t after = ir->nodes[root].last;
+        bool reused = ir->nodes[after].kind == TA_IR_LOCAL_GET && ir->nodes[after].index == 2;
+        if (ir->failed || pair->function.local_count != 1 || ir->nodes[pack1].kind != TA_IR_LOCAL_TEE ||
+            ir->nodes[pack2].kind != TA_IR_LOCAL_GET || ir->nodes[pack2].index != 2 || pack3 != packs[2] ||
+            reused == (overwritten != 0) || (overwritten && after != packs[3])) {
+            fprintf(stderr, "ir-test: shared handle boxes did not pack once per tag and write\n");
+            passed = false;
+        }
+        ta_ir_end(ir);
+    }
+
+    /* Constant propagation + constant if pruning: local 3 = 1; if (local 3) 7 else 9 -> 7. */
+    ta_test_begin(pair);
+    ir = &pair->ir;
+    uint32_t set3 = ta_ir_local_set(ir, (ta_ir_local_set_fields){
+        .local = 3, .variable = TA_BOOLEAN,
+        .value = ta_ir_i32_const(ir, (ta_ir_i32_const_fields){.i32 = 1, .type = TA_BOOLEAN})});
+    uint32_t then_n = ta_ir_then(ir, (ta_ir_then_fields){
+        .body = {(uint32_t[]){ta_ir_f64_const(ir, (ta_ir_f64_const_fields){.f64 = 7.0})}, 1}});
+    uint32_t else_n = ta_ir_else(ir, (ta_ir_else_fields){
+        .body = {(uint32_t[]){ta_ir_f64_const(ir, (ta_ir_f64_const_fields){.f64 = 9.0})}, 1}});
+    uint32_t branch = ta_ir_if(ir, (ta_ir_if_fields){
+        .type = TA_NUMBER, .condition = ta_test_local(ir, 3, TA_BOOLEAN),
+        .consequent = then_n, .alternative = else_n});
+    uint32_t seq[] = {set3, branch};
+    root = ta_ir_sequence(ir, (ta_ir_sequence_fields){.type = TA_NUMBER, .body = {seq, 2}});
+    if (!ta_ir_optimize(ir, &root)) {
+        fprintf(stderr, "ir-test: const prop + if prune failed\n");
+        passed = false;
+    } else {
+        uint32_t second = ir->nodes[ir->nodes[root].first].next;
+        if (ir->nodes[second].kind != TA_IR_SEQUENCE ||
+            ir->nodes[ir->nodes[second].first].kind != TA_IR_F64_CONST ||
+            ir->nodes[ir->nodes[second].first].bits != ((ta_binary64){.number = 7.0}).bits) {
+            fprintf(stderr, "ir-test: const prop + if prune did not select then branch\n");
+            passed = false;
+        }
+    }
+    ta_ir_end(ir);
+
+    return passed;
+}
+
 int main(void)
 {
     ta_test_pair *pair = calloc(1, sizeof *pair);
     if (pair == NULL) return 1;
     bool passed = ta_test_box(pair);
-    passed &= ta_test_fragments(pair);
     passed &= ta_test_calls_and_throws(pair);
     passed &= ta_test_control(pair);
     passed &= ta_test_printer(pair);
     passed &= ta_test_representation(pair);
     passed &= ta_test_depth(pair);
+    passed &= ta_test_optimize(pair);
     free(pair);
     if (!passed) return 1;
     printf("ir-test: the IR writes what the code helpers write\n");

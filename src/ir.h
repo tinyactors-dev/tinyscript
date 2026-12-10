@@ -7,6 +7,9 @@
 
 #include "compiler-internal.h"
 
+/* The globals a tree may treat as fixed, at most this many: more are not optimized, never wrong. */
+enum { TA_IR_FIXED_GLOBALS = 32 };
+
 /* Index 0 is no node: a link that is 0 ends a list, a child that is 0 is absent. */
 typedef struct {
     uint64_t bits; /* An i32, i64 or f64 constant. */
@@ -25,6 +28,15 @@ typedef struct {
     uint32_t count, capacity;
     size_t top, saved; /* The arena's capacity after the array's last growth, and before its first. */
     uint8_t result; /* The function's result type: what a return expects. */
+    /* The function whose whole body the tree is, or NULL: nothing but the tree's local_gets reads its
+     * locals, so the optimizer may drop a store nothing reads and append temporaries to it (in the
+     * arena above). ta_tree_attempt sets it; a module's steps share the start function with code
+     * written around them. */
+    ta_function *function;
+    /* Globals of the module's const bindings the tree reads (ta_ir_fix_global): written once, by
+     * the module's start before its flag is set, so a read after its check, or of one with no
+     * check, always gives the same value. */
+    uint32_t fixed[TA_IR_FIXED_GLOBALS], fixed_count;
     bool failed;
     bool exhausted; /* Failed for the arena: the compilation's workspace ran out (LIMIT, not a refusal). */
 } ta_ir;
@@ -112,13 +124,41 @@ uint32_t ta_ir_add(ta_ir *ir, ta_ir_node node);
 /* Appends child to parent's children; a 0 child is an absent optional one. */
 void ta_ir_attach(ta_ir *ir, uint32_t parent, uint32_t child);
 void ta_ir_attach_all(ta_ir *ir, uint32_t parent, ta_ir_children children);
+/* Records that global holds a module const binding's value (ir->fixed); once the table is full,
+ * the global is left out. */
+void ta_ir_fix_global(ta_ir *ir, uint32_t global);
 /* A value boxed into a tagged word by its type (ta_box_value): the box fragment it needs. */
 uint32_t ta_ir_box(ta_ir *ir, uint32_t value, uint32_t site);
+/* Mid-level IR optimization (src/ir-opt.c, build/ir-rewrite.inc): analysis plus spec-generated
+ * bottom-up rewrite rules. ta_ir_rewrite runs the generated local rewrite pass alone. */
+bool ta_ir_optimize(ta_ir *ir, uint32_t *root);
+bool ta_ir_rewrite(ta_ir *ir, uint32_t *root);
 /* The representation pass: a conversion wherever a child's type differs from what its parent
  * expects (d-ir-conversions); false when one cannot be made. */
 bool ta_ir_represent(ta_ir *ir);
-/* Writes the tree at root into the body. */
+/* Dominator-scoped value numbering after the representation pass (src/ir-opt.c): a small pure
+ * expression over locals (a box, an unbox, scalar arithmetic) evaluated again before any local it
+ * reads is written reads the first evaluation from a temporary. Only for a function's own tree. */
+void ta_ir_share_boxes(ta_ir *ir, uint32_t root);
+/* Writes the tree at root into the body as WebAssembly (Backend B). */
 bool ta_ir_emit(ta_ir *ir, ta_body *body, uint32_t root);
+/* The calls the tree's WebAssembly would make, with nothing written: its intrinsics imported and
+ * its definitions' call sites listed, as ta_ir_emit does, for a body register code stands in for. */
+bool ta_ir_record_calls(ta_ir *ir, ta_body *body, uint32_t root);
+/* A whole function's tree, without its closing end: for an image the register machine runs, its
+ * register code, and where it has some (body->function->bc_only) a WebAssembly body of unreachable
+ * that only makes its calls known; otherwise its WebAssembly, and register code beside it. */
+bool ta_ir_emit_code(ta_ir *ir, ta_body *body, uint32_t root);
+/* Writes the tree at root into body->function->bc_code as direct register bytecode (Backend A). */
+/* With body->bc_series open, the tree is appended to the function's bytecode instead. */
+bool ta_ir_emit_bc(ta_ir *ir, ta_body *body, uint32_t root);
+/* A function written as several trees in turn, each through ta_ir_emit_bc: open takes the series'
+ * arrays from arena, which must outlive the close; close writes the payload into
+ * body->function->bc_code. Either is false when the arena is spent or the function declined. */
+bool ta_bc_series_open(ta_body *body, ta_arena *arena);
+bool ta_bc_series_close(ta_body *body);
+/* Patches direct call targets in Backend A bytecode after intrinsic_count and dispatch settle. */
+bool ta_bc_link(ta_program *program);
 /* The tree at root as text, a node a line, its children indented (docs/compiler.md). */
 void ta_ir_print(const ta_ir *ir, uint32_t root, ta_writer *writer);
 

@@ -5,8 +5,9 @@
   </case>
   <case id="example-cli-image">
     <description>The example CLI compiled with -g and an entry point runs the same, and its image names its functions and calls the first.</description>
-    <command args="compile -g --entrypoint index.ts --out build/ examples/cli"/>
-    <command args="run build/index.wasm -- hello world"><stdout>hello world</stdout></command>
+    <command args="compile --target wasm -g --entrypoint index.ts --out build/ examples/cli"/>
+    <command args="compile -g --entrypoint index.ts --out bc/ examples/cli"/>
+    <command args="run bc/index.tsb -- hello world"><stdout>hello world</stdout></command>
     <command args="disassemble build/index.wasm">
       <contains>func 0 log_arguments</contains>
       <contains>func 1 main</contains>
@@ -21,18 +22,123 @@ export function main() { return last(6); }
 </repeat>function last(n) { console.log("linked"); return n + 4; }
     </file>
     <command args="compile -g --out build/ forward.js"/>
-    <command args="run build/forward.wasm"><stdout>
+    <command args="run build/forward.tsb"><stdout>
 linked
 10
 </stdout></command>
   </case>
+  <case id="parse-blocks-taken-back">
+    <description>A large module imported after nine others is parsed again while lowering, with only the blocks the scan took: the engine takes back the smallest that holds each request, in any order, and the 256 KiB blocks the smaller modules took are not passed over and lost before the large module's request of a little more.</description>
+    <file name="m0.js"><repeat count="100">export function g0_<i/>(a) { return a * <i/>; }
+</repeat></file>
+    <file name="m1.js"><repeat count="100">export function g1_<i/>(a) { return a * <i/>; }
+</repeat></file>
+    <file name="m2.js"><repeat count="100">export function g2_<i/>(a) { return a * <i/>; }
+</repeat></file>
+    <file name="m3.js"><repeat count="100">export function g3_<i/>(a) { return a * <i/>; }
+</repeat></file>
+    <file name="m4.js"><repeat count="100">export function g4_<i/>(a) { return a * <i/>; }
+</repeat></file>
+    <file name="m5.js"><repeat count="100">export function g5_<i/>(a) { return a * <i/>; }
+</repeat></file>
+    <file name="m6.js"><repeat count="100">export function g6_<i/>(a) { return a * <i/>; }
+</repeat></file>
+    <file name="m7.js"><repeat count="100">export function g7_<i/>(a) { return a * <i/>; }
+</repeat></file>
+    <file name="m8.js"><repeat count="100">export function g8_<i/>(a) { return a * <i/>; }
+</repeat></file>
+    <file name="big.js"><repeat count="3000">export function f<i/>(a) { return a + <i/>; }
+</repeat></file>
+    <file name="entry.js"><repeat count="9">import { g<i/>_1 } from "./m<i/>.js";
+</repeat>import { f1 } from "./big.js";
+export function main() { return f1(1)<repeat count="9"> + g<i/>_1(1)</repeat>; }
+</file>
+    <command args="run entry.js"><stdout>11</stdout></command>
+  </case>
   <case id="pure-scalar">
     <description>A program of pure scalar code imports nothing: its image has main and no other function.</description>
     <command args="compile --out build/ bench/scalar.js"/>
-    <command args="disassemble build/scalar.wasm">
+    <command args="disassemble build/scalar.tsb">
       <matches pattern="^func " count="1"/>
       <contains line="true">func 0 main</contains>
     </command>
+  </case>
+  <case id="shared-expressions">
+    <description>A pure expression evaluated again before any local it reads is written is computed once: i - 1 five times where the source has it nine times, recomputed after a write, at a loop's back edge and after an if whose then writes it, reused in the else; the values agree from source and from an image of either target.</description>
+    <file name="shared.ts">
+function f(i: number, k: number) {
+    const a = [i - 1, (i - 1) * 2];
+    i = i + k;
+    a.push(i - 1);
+    if (k &gt; 1) i = i * 3; else a.push((i - 1) * 2);
+    a.push(i - 1, (i - 1) * 2 + (i - 1));
+    let s = 0;
+    for (let j = 0; j &lt; 3; j++) { s += (j + i) * 2; i = i - 1; s += (j + i) * 2; }
+    a.push(s, i - 1);
+    const o = {i}; const p = {o}; o.p = p; a.push(p.o.i, o.p.o === o);
+    return a.join(',');
+}
+console.log(f(5, 1), f(5, 2), f(0.5, -3));
+    </file>
+    <command args="run shared.ts"><stdout>4,8,5,10,5,15,66,2,3,true 4,8,6,20,60,246,17,18,true -0.5,-1,-3.5,-7,-3.5,-10.5,-36,-6.5,-5.5,true</stdout></command>
+    <command args="inspect shared.ts"><matches pattern=" f64_sub " count="5"/></command>
+    <command args="build -o shared.wasm shared.ts"/>
+    <command args="shared.wasm"><stdout>4,8,5,10,5,15,66,2,3,true 4,8,6,20,60,246,17,18,true -0.5,-1,-3.5,-7,-3.5,-10.5,-36,-6.5,-5.5,true</stdout></command>
+    <command args="build --target wasm --no-link -o host.wasm shared.ts"/>
+    <command args="host.wasm"><stdout>4,8,5,10,5,15,66,2,3,true 4,8,6,20,60,246,17,18,true -0.5,-1,-3.5,-7,-3.5,-10.5,-36,-6.5,-5.5,true</stdout></command>
+  </case>
+  <case id="hoisted-module-constants">
+    <description>A loop whose condition reads a module const reads it, after its check, once before the loop: its reads in the body and the back edge's check go (11 reads of globals where there were 13). A call in the const's dead zone still throws, and a module let a call in the loop changes is read again each time. From source and from an image of either target.</description>
+    <file name="hoist.js">
+const log = [];
+function sum(n) { let s = 0; for (let i = 0; i &lt; table.length; i++) s += i &lt; n ? table[i] * table.length + table[0] : 0; return s; }
+function bump() { counter++; return counter; }
+function watch(n) { let seen = 0; for (let i = 0; i &lt; n; i++) seen += counter + bump() * 0; return seen; }
+try { sum(0); log.push('zero ok'); sum(2); } catch (e) { log.push(e.constructor.name); }
+const table = [1, 2, 3, 4];
+let counter = 0;
+log.push(sum(3), sum(9), watch(3), counter);
+console.log(log.join(' '));
+    </file>
+    <command args="run hoist.js"><stdout>ReferenceError 27 44 3 3</stdout></command>
+    <command args="inspect hoist.js"><matches pattern=" global_get | global_init_get " count="11"/></command>
+    <command args="build -o hoist.wasm hoist.js"/>
+    <command args="hoist.wasm"><stdout>ReferenceError 27 44 3 3</stdout></command>
+    <command args="build --target wasm --no-link -o host.wasm hoist.js"/>
+    <command args="host.wasm"><stdout>ReferenceError 27 44 3 3</stdout></command>
+  </case>
+  <case id="inlined-helpers">
+    <description>A small helper of the same source that reads properties, arrays, strings or module consts is inlined where it is called (7 calls left of 11): a getter it reads runs, an operator converts as it did, and what it throws is the TypeError the call threw, at the helper's own line and column. From source and from an image of either target.</description>
+    <file name="helpers.js">
+const K = 3;
+function get(o) { return o.v; }
+function len(s) { return s.length + K; }
+function isNum(x) { return typeof x === 'number'; }
+function self() { return this; }
+function boom(o) { return o.missing.deep; }
+function add(a, b) { return a + b; }
+export function main() {
+  let t = 0, s = '';
+  const objs = [{ v: 1 }, { v: 'x' }, { get v() { t += 100; return 2; } }];
+  for (let i = 0; i &lt; 3; i++) { const v = get(objs[i]); t += isNum(v) ? v : len(v); s = add(s, v); }
+  let caught = '';
+  try { boom({}); } catch (e) { caught = e.constructor.name; }
+  return [t, s, self() === undefined, caught, add(1, 2), add('a', 1)].join('|');
+}
+    </file>
+    <file name="thrown.js">function first(o) { return o.a.b; }
+export function main() {
+    return 1 + first({});
+}
+</file>
+    <command args="run helpers.js"><stdout>"107|1x2|true|TypeError|3|a1"</stdout></command>
+    <command args="inspect helpers.js"><matches pattern=" call_guest " count="7"/></command>
+    <command args="build -o helpers.wasm helpers.js"/>
+    <command args="helpers.wasm"><stdout>"107|1x2|true|TypeError|3|a1"</stdout></command>
+    <command args="build --target wasm --no-link -o host.wasm helpers.js"/>
+    <command args="host.wasm"><stdout>"107|1x2|true|TypeError|3|a1"</stdout></command>
+    <command args="run thrown.js"><exit>failure</exit><matches stream="stderr" pattern="at thrown.js:1:32$"/></command>
+    <command args="inspect thrown.js"><matches pattern=" call_guest " count="0"/></command>
   </case>
   <case id="max-memory">
     <description>A compile that runs out of its workspace or image buffer compiles again with it doubled, up to --max-memory (bytes, or K, M or G) or the machine's memory.</description>
@@ -48,7 +154,7 @@ get size() { return 0; } function () { [native code] }
   <case id="function-text-image">
     <description>Function.prototype.toString gives each function's source text from a compiled image too.</description>
     <command args="compile --out build/ tests/function-text.js"/>
-    <command args="run build/function-text.wasm"><stdout>
+    <command args="run build/function-text.tsb"><stdout>
 function settle(order) { return order.total; } (order) =&gt; -order.total record(entry) { return entry; } open() { return new Ledger(); }
 get size() { return 0; } function () { [native code] }
 </stdout></command>
@@ -64,7 +170,7 @@ get size() { return 0; } function () { [native code] }
   </case>
   <case id="json-parse-intrinsic">
     <description>JSON.parse(text) lowers to its intrinsic; a patched member is called, and an argument that runs code keeps the generic call.</description>
-    <command args="compile --out build/ tests/patched-builtins.js"/>
+    <command args="compile --target wasm --out build/ tests/patched-builtins.js"/>
     <command args="disassemble build/patched-builtins.wasm"><contains>json_parse</contains></command>
   </case>
   <case id="json-values-image">
@@ -74,217 +180,218 @@ export function main() { const p = JSON.parse, s = JSON["stringify"];
   return p("[2]", (k, v) =&gt; k === "0" ? v + 1 : v)[0] + s([1], (k, v) =&gt; v).length; }
     </file>
     <command args="compile --out build/ json-value.js"/>
-    <command args="run build/json-value.wasm"><stdout>6</stdout></command>
+    <command args="run build/json-value.tsb"><stdout>6</stdout></command>
   </case>
   <case id="division-image">
     <description>tests/division.ts compiled to an image runs.</description>
     <command args="compile --out build/ tests/division.ts"/>
-    <command args="run build/division.wasm"><stdout>0</stdout></command>
+    <command args="run build/division.tsb"><stdout>0</stdout></command>
   </case>
   <case id="constant-number">
     <description>Number of a constant string folds to its value, beside the constructor's original.</description>
     <file name="constant-number.js">export function main() { return Number("1.25e2"); }</file>
-    <command args="compile --out build/ constant-number.js"/>
+    <command args="compile --target wasm --out build/ constant-number.js"/>
     <command args="disassemble build/constant-number.wasm">
       <contains>constructor_original</contains>
-      <contains>f64.const bits=0x405f400000000000</contains>
+      <contains>i64.const bits=0x405f400000000000</contains>
     </command>
-    <command args="run build/constant-number.wasm"><stdout>125</stdout></command>
+    <command args="compile --out bc/ constant-number.js"/>
+    <command args="run bc/constant-number.tsb"><stdout>125</stdout></command>
   </case>
   <case id="maps-image">
     <description>tests/maps.ts compiled to an image runs.</description>
     <command args="compile --out build/ tests/maps.ts"/>
-    <command args="run build/maps.wasm"><stdout>0</stdout></command>
+    <command args="run build/maps.tsb"><stdout>0</stdout></command>
   </case>
   <case id="arrays-image">
     <description>tests/arrays.ts compiled to an image runs.</description>
     <command args="compile --out build/ tests/arrays.ts"/>
-    <command args="run build/arrays.wasm"><stdout>0</stdout></command>
+    <command args="run build/arrays.tsb"><stdout>0</stdout></command>
   </case>
   <case id="array-methods-image">
     <description>tests/array-methods.ts compiled to an image runs.</description>
     <command args="compile --out build/ tests/array-methods.ts"/>
-    <command args="run build/array-methods.wasm"><stdout>0</stdout></command>
+    <command args="run build/array-methods.tsb"><stdout>0</stdout></command>
   </case>
   <case id="block-shadowing-cells">
     <description>Shadowing block bindings that no closure captures need no cells.</description>
-    <command args="compile --out build/ tests/block-shadowing.ts"/>
+    <command args="compile --target wasm --out build/ tests/block-shadowing.ts"/>
     <command args="disassemble build/block-shadowing.wasm"><contains absent="true">cell_new</contains></command>
   </case>
   <case id="function-source-image">
     <description>Source text in every image (d-tostring-sources), from an image compiled with -g.</description>
     <command args="compile -g --out build/ tests/function-source.js"/>
-    <command args="run build/function-source.wasm"><stdout>0</stdout></command>
+    <command args="run build/function-source.tsb"><stdout>0</stdout></command>
   </case>
   <case id="array-mutator-dispatch-image">
     <description>tests/array-mutator-dispatch.js compiled to an image runs.</description>
     <command args="compile --out build/ tests/array-mutator-dispatch.js"/>
-    <command args="run build/array-mutator-dispatch.wasm"><stdout>0</stdout></command>
+    <command args="run build/array-mutator-dispatch.tsb"><stdout>0</stdout></command>
   </case>
   <case id="array-search-image">
     <description>tests/array-search.js compiled to an image runs.</description>
     <command args="compile --out build/ tests/array-search.js"/>
-    <command args="run build/array-search.wasm"><stdout>0</stdout></command>
+    <command args="run build/array-search.tsb"><stdout>0</stdout></command>
   </case>
   <case id="symbols-image">
     <description>tests/symbols.ts compiled to an image runs.</description>
     <command args="compile --out build/ tests/symbols.ts"/>
-    <command args="run build/symbols.wasm"><stdout>0</stdout></command>
+    <command args="run build/symbols.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-property-keys">
     <description>tests/property-keys.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/property-keys.ts"/>
-    <command args="run build/property-keys.wasm"><stdout>0</stdout></command>
+    <command args="run build/property-keys.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-ordinary-objects">
     <description>tests/ordinary-objects.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/ordinary-objects.ts"/>
-    <command args="run build/ordinary-objects.wasm"><stdout>0</stdout></command>
+    <command args="run build/ordinary-objects.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-object-literals">
     <description>tests/object-literals.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/object-literals.ts"/>
-    <command args="run build/object-literals.wasm"><stdout>0</stdout></command>
+    <command args="run build/object-literals.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-object-methods">
     <description>tests/object-methods.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/object-methods.ts"/>
-    <command args="run build/object-methods.wasm"><stdout>0</stdout></command>
+    <command args="run build/object-methods.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-own-keys">
     <description>tests/own-keys.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/own-keys.ts"/>
-    <command args="run build/own-keys.wasm"><stdout>0</stdout></command>
+    <command args="run build/own-keys.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-callbacks">
     <description>tests/callbacks.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/callbacks.ts"/>
-    <command args="run build/callbacks.wasm"><stdout>0</stdout></command>
+    <command args="run build/callbacks.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-closures">
     <description>tests/closures.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/closures.ts"/>
-    <command args="run build/closures.wasm"><stdout>0</stdout></command>
+    <command args="run build/closures.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-array-visitors">
     <description>tests/array-visitors.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/array-visitors.ts"/>
-    <command args="run build/array-visitors.wasm"><stdout>0</stdout></command>
+    <command args="run build/array-visitors.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-reflect-apply">
     <description>tests/reflect-apply.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/reflect-apply.ts"/>
-    <command args="run build/reflect-apply.wasm"><stdout>0</stdout></command>
+    <command args="run build/reflect-apply.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-weak-collections">
     <description>tests/weak-collections.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/weak-collections.ts"/>
-    <command args="run build/weak-collections.wasm"><stdout>0</stdout></command>
+    <command args="run build/weak-collections.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-weak-refs">
     <description>tests/weak-refs.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/weak-refs.ts"/>
-    <command args="run build/weak-refs.wasm"><stdout>0</stdout></command>
+    <command args="run build/weak-refs.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-regex">
     <description>tests/regex.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/regex.ts"/>
-    <command args="run build/regex.wasm"><stdout>0</stdout></command>
+    <command args="run build/regex.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-bigint-width">
     <description>tests/bigint-width.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/bigint-width.ts"/>
-    <command args="run build/bigint-width.wasm"><stdout>0</stdout></command>
+    <command args="run build/bigint-width.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-loose-equality">
     <description>tests/loose-equality.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/loose-equality.ts"/>
-    <command args="run build/loose-equality.wasm"><stdout>0</stdout></command>
+    <command args="run build/loose-equality.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-json">
     <description>tests/json.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/json.ts"/>
-    <command args="run build/json.wasm"><stdout>0</stdout></command>
+    <command args="run build/json.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-update-expressions">
     <description>tests/update-expressions.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/update-expressions.ts"/>
-    <command args="run build/update-expressions.wasm"><stdout>0</stdout></command>
+    <command args="run build/update-expressions.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-templates">
     <description>tests/templates.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/templates.ts"/>
-    <command args="run build/templates.wasm"><stdout>0</stdout></command>
+    <command args="run build/templates.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-math-order">
     <description>tests/math-order.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/math-order.ts"/>
-    <command args="run build/math-order.wasm"><stdout>0</stdout></command>
+    <command args="run build/math-order.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-string-methods">
     <description>tests/string-methods.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/string-methods.ts"/>
-    <command args="run build/string-methods.wasm"><stdout>0</stdout></command>
+    <command args="run build/string-methods.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-exceptions">
     <description>tests/exceptions.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/exceptions.ts"/>
-    <command args="run build/exceptions.wasm"><stdout>0</stdout></command>
+    <command args="run build/exceptions.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-finally">
     <description>tests/finally.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/finally.ts"/>
-    <command args="run build/finally.wasm"><stdout>0</stdout></command>
+    <command args="run build/finally.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-errors">
     <description>tests/errors.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/errors.ts"/>
-    <command args="run build/errors.wasm"><stdout>0</stdout></command>
+    <command args="run build/errors.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-language-errors">
     <description>tests/language-errors.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/language-errors.ts"/>
-    <command args="run build/language-errors.wasm"><stdout>0</stdout></command>
+    <command args="run build/language-errors.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-reference-errors">
     <description>tests/reference-errors.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/reference-errors.ts"/>
-    <command args="run build/reference-errors.wasm"><stdout>0</stdout></command>
+    <command args="run build/reference-errors.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-concat">
     <description>tests/concat.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/concat.ts"/>
-    <command args="run build/concat.wasm"><stdout>0</stdout></command>
+    <command args="run build/concat.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-string-dispatch">
     <description>tests/string-dispatch.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/string-dispatch.ts"/>
-    <command args="run build/string-dispatch.wasm"><stdout>0</stdout></command>
+    <command args="run build/string-dispatch.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-concise-methods">
     <description>tests/concise-methods.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/concise-methods.ts"/>
-    <command args="run build/concise-methods.wasm"><stdout>0</stdout></command>
+    <command args="run build/concise-methods.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-object-spread">
     <description>tests/object-spread.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/object-spread.ts"/>
-    <command args="run build/object-spread.wasm"><stdout>0</stdout></command>
+    <command args="run build/object-spread.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-iterators">
     <description>tests/iterators.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/iterators.ts"/>
-    <command args="run build/iterators.wasm"><stdout>0</stdout></command>
+    <command args="run build/iterators.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-sets">
     <description>tests/sets.js compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/sets.js"/>
-    <command args="run build/sets.wasm"><stdout>0</stdout></command>
+    <command args="run build/sets.tsb"><stdout>0</stdout></command>
   </case>
   <case id="compiled-math">
     <description>Covers signed zero, NaN, empty folds and source-order evaluation of extra arguments.</description>
     <command args="compile --out build/ tests/math.js"/>
-    <command args="run build/math.wasm"><stdout exact="true">
+    <command args="run build/math.tsb"><stdout exact="true">
 0
 -Infinity
 -Infinity
@@ -308,7 +415,7 @@ Infinity
   <case id="compiled-math-exact">
     <description>tests/math-exact.js compiled prints exact results.</description>
     <command args="compile --out build/ tests/math-exact.js"/>
-    <command args="run build/math-exact.wasm"><stdout exact="true">
+    <command args="run build/math-exact.tsb"><stdout exact="true">
 41
 42
 43
@@ -328,12 +435,12 @@ export function main() {
     </file>
     <file name="expected-strings" encoding="hex">f09faab2f09faab2f09faab20aefbfbd78efbfbd0a4142710a610062080b0c0a</file>
     <command args="compile --out build/ strings.js"/>
-    <command args="run build/strings.wasm"><stdout file="expected-strings" exact="true"/></command>
+    <command args="run build/strings.tsb"><stdout file="expected-strings" exact="true"/></command>
   </case>
   <case id="compiled-strings">
     <description>tests/strings.ts compiled prints its string results exactly.</description>
     <command args="compile --out build/ tests/strings.ts"/>
-    <command args="run build/strings.wasm"><stdout exact="true">
+    <command args="run build/strings.tsb"><stdout exact="true">
 🪲
 2
 1
@@ -368,7 +475,7 @@ empty
   <case id="compiled-conditionals">
     <description>Every printed probe is an observable effect from a selected operand.</description>
     <command args="compile --out build/ tests/conditionals.js"/>
-    <command args="run build/conditionals.wasm"><stdout exact="true">
+    <command args="run build/conditionals.tsb"><stdout exact="true">
 2
 2
 2
@@ -405,11 +512,30 @@ NaN
     <description>A conditional of a number and a boolean.</description>
     <file name="mixed.js">export function main() { return true ? 1 : false; }</file>
     <command args="compile --out build/ mixed.js"/>
-    <command args="run build/mixed.wasm"><stdout>1</stdout></command>
+    <command args="run build/mixed.tsb"><stdout>1</stdout></command>
   </case>
   <case id="compiled-tagged">
     <description>tests/tagged.ts compiled to an image runs and returns 0.</description>
     <command args="compile --out build/ tests/tagged.ts"/>
-    <command args="run build/tagged.wasm"><stdout>0</stdout></command>
+    <command args="run build/tagged.tsb"><stdout>0</stdout></command>
+  </case>
+  <case id="wasm-host-image">
+    <description>A program compiled for an external WebAssembly host (--target wasm) imports its memory and exception tag and keeps its literals in tinyscript.data; run prepares it as the runtime does (ta_tinyscript_runtime_image) and gives what the default image gives, through objects, closures, a native call with a frame and a caught error.</description>
+    <file name="host.js">
+const scale = 3;
+function point(x, y) { return { x, y }; }
+export function main() {
+  const points = [];
+  for (let i = 0; i &lt; 4; i++) points.push(point(i, i * scale));
+  let total = 0;
+  for (const p of points) total += p.x + p.y;
+  let caught = "";
+  try { null.field; } catch (error) { caught = error.constructor.name; }
+  return `${total} ${points.map((p) =&gt; p.y).join(",")} ${caught} ${10n ** 20n}`;
+}
+    </file>
+    <command args="compile --target wasm --out build/ host.js"/>
+    <command args="run build/host.wasm"><stdout>"24 0,3,6,9 TypeError 100000000000000000000"</stdout></command>
+    <command args="run host.js"><stdout>"24 0,3,6,9 TypeError 100000000000000000000"</stdout></command>
   </case>
 </cases>

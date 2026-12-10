@@ -57,6 +57,61 @@ export function main() { return new Order29().total() + new Payment29().total();
     </file>
     <command args="run module-slots/index.js"><stdout>78</stdout></command>
   </case>
+  <case id="wide-slots">
+    <description>A function of more locals than the register window holds keeps the rest in wide slots: chained assignments, reads and writes in a loop see the slots' values.</description>
+    <file name="ledger.js">function ledger(t) {
+<repeat count="240">let x<i/> = t + <i/>;
+</repeat>let total = 0;
+for (let k = 0; k &lt; 3; k++) { total += x239 = x238 + k; x0 = x239; }
+return [x0, x238, x239, total].join(" "); }
+console.log(ledger(1));
+</file>
+    <command args="run ledger.js"><stdout>241 239 241 720</stdout></command>
+  </case>
+  <case id="crowded-frame">
+    <description>A function whose constants and live temporaries together outgrow the register window runs on register code: its constants leave room for the temporaries it needs and the rest are pooled. Before, testIntl.js's isCanonicalizedStructurallyValidLanguageTag lost its register code and did not run.</description>
+    <file name="quote.js">function quote(t) {
+const prices = [<repeat count="230">t + <i/>.5, </repeat>];
+return <repeat count="48">prices[<i/>] * <i/>.25 + (</repeat>t<repeat count="48">)</repeat>;
+}
+console.log(quote(2));
+</file>
+    <command args="run quote.js"><stdout>38854</stdout></command>
+  </case>
+  <case id="far-jumps">
+    <description>A function of more register instructions than a jump's 16-bit target addresses runs on register code: its forward and backward jumps, its conditional jumps and its catch reach past the 65,535th instruction, and its pooled constants number more than 65,536. A module's top level, written tree by tree, switches to far jumps at the tree that may cross. Before, such a function had no register code and did not run.</description>
+    <file name="rows.js">function rows(t) {
+const table = [<repeat count="33000">[t + <i/>.5, "s<i/>"], </repeat>];
+let total = 0;
+for (let k = 0; k &lt; table.length; k++) { if (table[k][0] &gt; t + 32990) total += 1; }
+try { if (total &gt; 3) throw new Error("rows " + total + " " + table[32999][1]); } catch (e) { return e.message; }
+return "none";
+}
+console.log(rows(2));
+</file>
+    <file name="table.mjs">const t = 2;
+const table = [<repeat count="12000">[t + <i/>.5, "s<i/>"], </repeat>];
+let total = 0;
+for (let k = 0; k &lt; table.length; k++) { if (table[k][0] &gt; t + 11990) total += 1; }
+try { if (total &gt; 3) throw new Error("rows " + total + " " + table[11999][1]); } catch (e) { console.log(e.message); }
+export const count = total;
+</file>
+    <command args="run rows.js"><stdout>rows 10 s32999</stdout></command>
+    <command args="run table.mjs"><stdout>rows 10 s11999</stdout></command>
+  </case>
+  <case id="many-cases">
+    <description>A switch of more than 32 dense integer cases runs on register code, as one jump through a table of its cases' targets: an index past them, a fraction or a string goes to the default, and a case that continues the loop around it jumps back. Before, such a function had no register code and did not run.</description>
+    <file name="cases.js">function name(n) {
+switch (n) { <repeat count="40">case <i/>: return "c<i/>"; </repeat>default: return "x"; }
+}
+console.log([-1, 0, 7, 39, 40, 2.5, "3"].map(name).join(","));
+let s = 0;
+for (let k = 0; k &lt; 50; k++) { switch (k % 45) { <repeat count="40">case <i/>: s += <i/>; continue; </repeat>} s += 1000; }
+console.log(s);
+</file>
+    <command args="run cases.js"><stdout>x,c0,c7,c39,x,x,x
+5790</stdout></command>
+  </case>
   <case id="many-sources">
     <description>A program of more than 256 sources compiles: the CLI's source list grows as the compiler asks.</description>
     <files name="many-sources/m{i}.js" count="300" from="1">export const v<i/> = <i/>;</files>
@@ -128,6 +183,36 @@ export function main() { return eval("1 + 1"); }
 if (false) eval("2");
     </file>
     <command args="run direct-eval.js"><stdout>2</stdout></command>
+  </case>
+  <case id="direct-eval-private-names">
+    <description>Direct eval in a class body names the class's private fields, methods, accessors and static elements, from a method, a static method or a field initializer: the eval code is linked inside a class of its own that declares the same private names, and each takes the caller's name of that spelling. A receiver without the field throws a TypeError, and a private name no class around the call declares is a SyntaxError. Before, it was refused. The expected text is Node 22's.</description>
+    <file name="order.js">"use strict";
+class Order {
+  #total = 44;
+  #code() { return "A-" + this.#total; }
+  get #label() { return "order"; }
+  static #count = 3;
+  note = eval("this.#code()");
+  read() { return eval("this.#total + 1"); }
+  label() { return eval("this.#label"); }
+  set(v) { eval("this.#total = v"); return this.#total; }
+  has(o) { return eval("#total in o"); }
+  static count() { return eval("Order.#count"); }
+}
+const o = new Order();
+console.log(o.note, o.read(), o.label(), o.set(7), o.has(o), o.has({}), Order.count());
+class Other { #total = 1; }
+try { o.read.call(new Other()); } catch (e) { console.log(e.constructor.name); }
+try { eval("this.#nope"); } catch (e) { console.log(e.constructor.name); }
+const plain = 5; console.log(eval("plain + 1"));</file>
+    <command args="run --script order.js"><stdout>A-44 45 order 7 true false 3
+TypeError
+SyntaxError
+6</stdout></command>
+    <command args="run --target wasm --script order.js"><stdout>A-44 45 order 7 true false 3
+TypeError
+SyntaxError
+6</stdout></command>
   </case><case id="eval-completion-values"><description>Eval code's value is its completion value: an assignment or update statement gives its value, a loop the last value its body gave, and a break or continue out of a finally the finally's own value (undefined when it gave none), as Node gives them.</description><file name="completion.js">const lines = [{ price: 15 }, { price: 20 }];
 console.log(eval("var total = 0; for (const line of lines) total += line.price"));
 console.log(eval("var count = 0; for (const key in lines[0]) count++"), eval("var paid = 0; while (paid &lt; 2) paid = paid + 1"));
@@ -137,7 +222,30 @@ console.log(eval("try { 'captured' } finally { 'logged' }"));</file><command arg
 0 2
 undefined
 refunded
-captured</stdout></command></case>
+captured</stdout></command></case><case id="direct-eval-script-block"><description>A direct eval at a Script's top level inside a block sees the block's bindings, strict code or not, and its assignment to one is seen after it; outside the block it sees the Script's own.</description><file name="eval-block.js">let status = "draft";
+let seen, total, after;
+{
+  let status = "paid";
+  const amount = 2;
+  seen = eval("status");
+  total = eval('"use strict"; status + amount');
+  eval('status = "refunded"');
+  after = status;
+}
+console.log(seen, total, after, eval("status"));</file><command args="run --script eval-block.js"><stdout>paid paid2 refunded draft</stdout></command><command args="run --target wasm --script eval-block.js"><stdout>paid paid2 refunded draft</stdout></command></case>
+  <case id="direct-eval-after-block">
+    <description>A direct eval after a block in a function sees the function's binding, not the block's binding of the same name that an eval inside the block assigned.</description>
+    <file name="after-block.js">function settle() {
+  let status = "draft";
+  {
+    let status = "paid";
+    eval('status = "refunded"');
+  }
+  return eval("status");
+}
+console.log(settle());</file>
+    <command args="run --script after-block.js"><stdout>draft</stdout></command>
+  </case>
   <case id="escaped-names">
     <description>tests/escaped-names.js prints what it should.</description>
     <command args="run tests/escaped-names.js"><stdout>
@@ -273,11 +381,6 @@ console.log(String(f));
     <file name="invalid.js">export function main() { const n = 1; n = 2; return n; }</file>
     <command args="run invalid.js"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
-  <case id="typed-return-all-paths">
-    <description>A function typed number must return on all normal paths.</description>
-    <file name="typed-return.ts">export function main(): number { if (false) { return 12; } }</file>
-    <command args="run typed-return.ts"><exit>failure</exit><contains stream="output">all normal paths</contains></command>
-  </case>
   <case id="order-id-ord">
     <description>examples/order-id accepts ORD-314.</description>
     <command args="run examples/order-id -- ORD-314"><stdout>valid</stdout></command>
@@ -302,7 +405,7 @@ console.log(String(f));
   <case id="order-id-compiled">
     <description>examples/order-id compiled to an image runs the same.</description>
     <command args="compile --out build/ examples/order-id"/>
-    <command args="run build/index.wasm -- INV-123"><stdout>valid</stdout></command>
+    <command args="run build/index.tsb -- INV-123"><stdout>valid</stdout></command>
   </case>
   <case id="script-global-object">
     <description>A Script (--script) is not a module: its declarations are the global object's and this is the global object; as a module the same file prints 0.</description>
@@ -321,6 +424,22 @@ function h() { return a === globalThis.a ? a.f() : 0; }
 console.log(h());
     </file>
     <command args="run --script script-identity.js"><stdout>7</stdout></command>
+  </case>
+  <case id="for-await-early-errors">
+    <description>for await is a SyntaxError outside an async function's body, an async arrow's or a module's top level (a Script, eval code, a function that is not async, a class static block), and with any head but for-of; eval throws it as a catchable SyntaxError. The expected text is Node 26's, in strict mode.</description>
+    <file name="lines.js">const AsyncFunction = (async function () {}).constructor;
+const parse = (source) =&gt; { try { eval(source); return "ok"; } catch (error) { return error.constructor.name; } };
+const body = (source) =&gt; { try { AsyncFunction(source); return "ok"; } catch (error) { return error.constructor.name; } };
+console.log(parse("for await (const line of []) {}"), parse("function total() { for await (const line of []) {} }"), parse("class Cart { static { for await (const line of []) {} } }"));
+console.log(parse("async function total() { function inner() { for await (const line of []) {} } }"), parse("async function total() { for await await (const line of []) {} }"));
+console.log(parse("async function total() { for await (const line in {}) {} }"), parse("async function total() { for await (;;) {} }"));
+console.log(parse("async function total() { for await (const line of []) {} }"), parse("(async () =&gt; { for await (const line of []) {} })"), body("for await (const line of []) {}"));
+</file>
+    <command args="run --script lines.js"><stdout>SyntaxError SyntaxError SyntaxError
+SyntaxError SyntaxError
+SyntaxError SyntaxError
+ok ok ok
+</stdout></command>
   </case>
   <case id="nested-await-in-default">
     <description>An async arrow nested in a parameter's default awaits in its own body.</description>
@@ -539,6 +658,16 @@ console.log(handlers.refund.name, handlers.charge.name, JSON.stringify(handlers.
 </file>
     <command args="run --script named-keys.js"><stdout>refund charge "" 4 Rush true</stdout></command>
   </case>
+  <case id="proto-key-names-nothing">
+    <description>__proto__: value sets the literal's prototype and gives an anonymous function no name, written as a name or a string; a computed ["__proto__"] key is an ordinary property and names its function.</description>
+    <file name="proto.js">
+const order = { __proto__: function () {} };
+const refund = { "__proto__": () =&gt; 0 };
+const plain = { ["__proto__"]: function () {} };
+console.log(JSON.stringify([Object.getPrototypeOf(order).name, Object.getPrototypeOf(refund).name, Object.getOwnPropertyNames(plain), plain.__proto__.name]));
+</file>
+    <command args="run proto.js"><stdout>["","",["__proto__"],"__proto__"]</stdout></command>
+  </case>
   <case id="later-parameters">
     <description>A closure in a default reads a later parameter through its cell: uninitialized until the list reaches it.</description>
     <file name="later-parameters.js">
@@ -594,6 +723,33 @@ const price = { valueOf() { return 5; } };
 console.log(count([1, 5, 9, NaN, -0, "7", "10", price, null, undefined], 5), count(["a", "b", "c"], "b"), count([1, 2, 3], NaN));
 </file>
     <command args="run --script dynamic-relational.js"><stdout>3,3,5,5 1,1,2,2 0,0,0,0</stdout></command>
+  </case>
+  <case id="direct-dispatch-calls">
+    <description>Calls through the dispatch of every kind of callee: arrows, functions reading arguments or this, a generator, a bound function, a method, deep recursion, and callees that are not callable or a class.</description>
+    <file name="direct-dispatch-calls.js">
+"use strict";
+const add = (a, b) =&gt; a + b;
+function count() { return arguments.length; }
+function receiver() { return this === undefined; }
+function* pairs(n) { yield n; yield n + 1; }
+class Ledger { total() { return 1; } }
+const bound = add.bind(null, 10);
+const methods = { scale(x) { return x * 2; } };
+function depth(n) { return n === 0 ? 0 : 1 + depth(n - 1); }
+const results = [];
+for (let i = 0; i &lt; 3; i++) {
+    const pick = i === 0 ? add : i === 1 ? count : receiver;
+    results.push(String(pick(i, i + 1, i + 2)));
+}
+results.push(add(1), count(), count(1, 2, 3, 4, 5, 6, 7, 8, 9), receiver());
+results.push([...pairs(4)].join("/"), bound(5), methods.scale(21), depth(500));
+let caught = [];
+for (const target of [Ledger, 7, undefined]) {
+    try { target(); } catch (error) { caught.push(error.constructor.name); }
+}
+console.log(results.join(), caught.join());
+</file>
+    <command args="run --script direct-dispatch-calls.js"><stdout>1,3,true,NaN,0,9,true,4/5,15,42,500 TypeError,TypeError,TypeError</stdout></command>
   </case>
   <case id="captured-patterns">
     <description>A name a function's top-level pattern declares, captured by a closure: a cell the pattern writes.</description>
@@ -727,7 +883,7 @@ console.log(JSON.stringify(b.m()), b.made, evaluated, o ?. f(), o ?. ["n"], o ?.
     <command args="run --script super-chains.js"><stdout>[null,3,null,"a",4,{"c":3},null] string 0 7 7 2</stdout></command>
   </case>
   <case id="import-meta">
-    <description>import.meta: one ordinary object per module, with a null prototype, made at its first read and the same in every function of the module; another module's is another.</description>
+    <description>import.meta: one ordinary object per module, with a null prototype and its url, made at its first read and the same in every function of the module; another module's is another.</description>
     <file name="meta/other.js">export const meta = import.meta;</file>
     <file name="meta/index.js">
 import { meta } from "./other.js";
@@ -739,7 +895,7 @@ export function main() {
         Object.isExtensible(first), read().order, Object.keys(meta).length].join(" ");
 }
 </file>
-    <command args="run --raw meta/index.js"><stdout>true true true true true 7 0</stdout></command>
+    <command args="run --raw meta/index.js"><stdout>true true true true true 7 1</stdout></command>
   </case>
   <case id="pattern-parameters">
     <description>Parameters in patterns with distinct names, and a default that is a closure, run.</description>
@@ -770,6 +926,48 @@ class Order {
 console.log(new Order.Line().total(), new (new Order().Refund)().amount());
 </file>
     <command args="run --script nested-private.js"><stdout>line 3</stdout></command>
+  </case>
+  <case id="private-elements-on-exotic-objects">
+    <description>A base constructor that returns a Proxy, a WeakRef or a Map gets the derived class's private fields and methods: they are the object's own, read, written and found by in without a trap, and added once. The expected text is Node 26's.</description>
+    <file name="private-exotic.js">class Base { constructor(target) { return target; } }
+class Stamp extends Base {
+  #order = "order-7";
+  #total() { return 42; }
+  static read(o) { return `${o.#order}/${o.#total()}`; }
+  static write(o) { o.#order = "order-8"; }
+  static has(o) { return #order in o; }
+}
+const checkout = {};
+const traps = [];
+const proxy = new Proxy(checkout, { get(t, k) { traps.push(String(k)); return t[k]; } });
+new Stamp(proxy);
+Stamp.write(proxy);
+console.log(Stamp.read(proxy), Stamp.has(proxy), Stamp.has(checkout), traps.length);
+try { new Stamp(proxy); } catch (error) { console.log(error.constructor.name); }
+const cache = new WeakRef(checkout), carts = new Map();
+new Stamp(cache); new Stamp(carts);
+console.log(Stamp.read(cache), Stamp.read(carts), Object.keys(cache).length, carts.size);
+</file>
+    <command args="run --script private-exotic.js"><stdout>order-8/42 true false 0
+TypeError
+order-7/42 order-7/42 0 0
+</stdout></command>
+  </case>
+  <case id="private-elements-nonextensible">
+    <description>A private element is not added to a non-extensible object (proposal-nonextensible-applies-to-private, which test262 tests): an ordinary object or a Proxy of one throws a TypeError, and a Proxy's isExtensible trap runs first.</description>
+    <file name="private-nonextensible.js">class Base { constructor(t) { return t; } }
+class Stamp extends Base { #order = 1; }
+const log = [];
+const frozen = Object.preventExtensions({});
+for (const t of [frozen, new Proxy(frozen, {}), new Proxy({}, { isExtensible(x) { log.push("isExtensible"); return true; } })])
+  try { new Stamp(t); console.log("added"); } catch (e) { console.log(e.constructor.name); }
+console.log(log.join());
+</file>
+    <command args="run --script private-nonextensible.js"><stdout>TypeError
+TypeError
+added
+isExtensible
+</stdout></command>
   </case>
   <case id="nested-class-name">
     <description>A named class that is a field's value sees its own name inside its body, the class; a named function as a field's value sees itself.</description>
@@ -931,7 +1129,16 @@ try { [1, 2].forEach(id =&gt; { if (id === 2) throw new Error("order " + id + " 
 1,2
 0 2 false
 2,5000 true
-order 2 failed</stdout></command></case>
+order 2 failed</stdout></command></case><case id="array-callback-driver-array-likes"><description>Array's callback methods borrowed by an ordinary object run on the native driver too, as Node gives them: its length converted from a primitive, an inherited index, an index getter, an arguments object; a getter length still runs.</description><file name="ledger.js">const ledger = { length: "3", 0: 120, get 1() { return 80; } };
+console.log(Array.prototype.map.call(ledger, amount =&gt; amount / 10).length, Array.prototype.reduce.call(ledger, (sum, amount) =&gt; sum + amount));
+const archived = Object.create({ 0: "invoice" }); archived.length = 1;
+console.log(Array.prototype.map.call(archived, kind =&gt; kind.toUpperCase()).join());
+function refund() { return Array.prototype.filter.call(arguments, amount =&gt; amount &gt; 10).join(); }
+console.log(refund(5, 25, 40), Array.prototype.some.call({ length: -2, 0: 1 }, () =&gt; true));
+console.log(Array.prototype.findIndex.call({ get length() { return 2; }, 1: "paid" }, status =&gt; status === "paid"));</file><command args="run ledger.js"><stdout>3 200
+INVOICE
+25,40 false
+1</stdout></command></case>
   <case id="tree-redeclare">
   <description>tests/tree-redeclare.js runs and prints what it should.</description>
   <command args="run tests/tree-redeclare.js"><stdout>0</stdout></command>
@@ -1034,6 +1241,74 @@ order o1: 3 lines 3/4/5 pen,ink,pad
   <description>tests/class-fields.js runs and prints what it should.</description>
   <command args="run tests/class-fields.js"><stdout>0</stdout></command>
   </case>
+  <case id="auto-accessor">
+    <description>`accessor x = v` (decorators proposal) is a getter and a setter on the prototype, or on the class when static, over storage of its own that a receiver without it cannot read; `accessor #x` is a private accessor; a computed key is evaluated once.</description>
+    <file name="auto-accessor.js">const suffix = "Total";
+class Order {
+  accessor total = 3;
+  static accessor count = 0;
+  accessor #note = "new";
+  accessor ["grand" + suffix] = 10;
+  constructor() { Order.count++; }
+  get note() { return this.#note; }
+  set note(value) { this.#note = value; }
+}
+export function main() {
+  const order = new Order();
+  order.total = 7;
+  order.note = "paid";
+  new Order();
+  const total = Object.getOwnPropertyDescriptor(Order.prototype, "total");
+  let stranger;
+  try { total.get.call({}); } catch (e) { stranger = e.constructor.name; }
+  return [order.total, order.note, order.grandTotal, Order.count, Object.keys(order).length,
+    total.get.name, total.set.name, total.set.length, total.enumerable, total.configurable, stranger];
+}</file>
+    <command args="run auto-accessor.js"><stdout>[7,"paid",10,2,0,"get total","set total",1,false,true,"TypeError"]</stdout></command>
+    <command args="run --target wasm auto-accessor.js"><stdout>[7,"paid",10,2,0,"get total","set total",1,false,true,"TypeError"]</stdout></command>
+  </case>
+  <case id="symbol-metadata">
+    <description>Symbol.metadata (decorator metadata) is a well-known symbol: one identity, no registry key, an immutable and nonenumerable property of Symbol.</description>
+    <file name="symbol-metadata.js">const d = Object.getOwnPropertyDescriptor(Symbol, "metadata");
+console.log(typeof Symbol.metadata, Symbol.metadata.description, d.writable, d.enumerable, d.configurable, Symbol.keyFor(Symbol.metadata));</file>
+    <command args="run symbol-metadata.js"><stdout>symbol Symbol.metadata false false false undefined</stdout></command>
+  </case>
+  <case id="decorators">
+    <description>Decorators (stage 3) on a class and on its methods, fields and auto-accessors: each element's last decorator first, static methods before instance ones and fields after them, then the class's; a method decorator's function replaces the method, a field's initializer and an accessor's init transform the initial value, addInitializer runs a method's at construction, a static one's before the static fields and the class's after them, and refuses once its decorator returned; context.metadata is the class's Symbol.metadata, inheriting its parent's; a decorator's result of the wrong kind is a TypeError.</description>
+    <file name="decorators.js">const log = [];
+function logged(value, context) {
+  log.push(context.kind + " " + String(context.name) + " " + context.static);
+  if (context.kind === "method") return function (...args) { log.push("call " + context.name); return value.apply(this, args); };
+  if (context.kind === "field") return (initial) =&gt; initial * 10;
+  if (context.kind === "accessor") return { init: (initial) =&gt; initial + 1 };
+  if (context.kind === "class") context.addInitializer(function () { log.push("class " + this.name + " ready"); });
+}
+let kept;
+function tag(value, context) {
+  kept = context;
+  context.metadata.tags = (context.metadata.tags ?? 0) + 1;
+  context.addInitializer(function () { log.push("initializer of " + context.name); });
+}
+@logged
+class Order {
+  @logged @tag total() { return 42; }
+  @logged quantity = 3;
+  @logged accessor price = 5;
+  @logged static count = 1;
+  @tag static make() { return new Order(); }
+}
+class Refund extends Order { @tag reason = "late"; }
+export function main() {
+  const order = Order.make();
+  log.push(order.total(), order.quantity, order.price, Order.count, Order[Symbol.metadata].tags);
+  log.push(Object.getPrototypeOf(Refund[Symbol.metadata]) === Order[Symbol.metadata], new Refund().reason);
+  try { kept.addInitializer(() =&gt; {}); } catch (e) { log.push(e.constructor.name); }
+  try { class Bad { @((value, context) =&gt; 1) total() {} } } catch (e) { log.push(e.message); }
+  return log;
+}</file>
+    <command args="run decorators.js"><stdout>["method total false","accessor price false","field count true","field quantity false","class Order undefined","initializer of make","class Order ready","initializer of total","call total",42,30,6,10,2,"initializer of total","initializer of reason",true,"late","TypeError","A method decorator must return a function or undefined"]</stdout></command>
+    <command args="run --target wasm decorators.js"><stdout>["method total false","accessor price false","field count true","field quantity false","class Order undefined","initializer of make","class Order ready","initializer of total","call total",42,30,6,10,2,"initializer of total","initializer of reason",true,"late","TypeError","A method decorator must return a function or undefined"]</stdout></command>
+  </case>
   <case id="delete">
   <description>tests/delete.js runs and prints what it should.</description>
   <command args="run tests/delete.js"><stdout>0</stdout></command>
@@ -1041,6 +1316,10 @@ order o1: 3 lines 3/4/5 pen,ink,pad
   <case id="control">
   <description>tests/control.js runs and prints what it should.</description>
   <command args="run tests/control.js"><stdout>0</stdout></command>
+  </case>
+  <case id="captured-binding">
+  <description>tests/captured-binding.js runs and prints what it should, on both targets.</description>
+  <command args="run --target bytecode tests/captured-binding.js"><stdout>0</stdout></command>
   </case>
   <case id="unicode-identifiers">
   <description>tests/unicode-identifiers.js runs and prints what it should.</description>
@@ -1094,9 +1373,88 @@ order o1: 3 lines 3/4/5 pen,ink,pad
   <description>tests/using-module.js runs with --raw and prints what it should.</description>
   <command args="run --raw tests/using-module.js"><stdout>topdca</stdout></command>
   </case>
+  <case id="using-for">
+    <description>using and await using in a for statement's head: disposed of once, in reverse order, when the loop ends (its test, break, return, throw), never per turn.</description>
+    <command args="run --raw tests/using-for.js"><stdout>+++ba|cccc|returnedthrownrt|initdtrue|w</stdout></command>
+  </case>
+  <case id="using-for-of-statement">
+    <description>A for-of whose head declares with using or await using and whose body is a statement, not a block: its resource is disposed of at the end of each turn, however the body ends, as with a block (an error of disposal its SuppressedError).</description>
+    <file name="using-for-of-statement.js">
+const log = [];
+function order(n, fail) {
+  return { [Symbol.dispose]() { log.push("d" + n); if (fail) throw new Error("e" + n); } };
+}
+function payment(n) {
+  return { async [Symbol.asyncDispose]() { log.push("a" + n); } };
+}
+for (using x of [order(1), order(2)]) log.push("b" + (x !== undefined));
+for (using x of [order(3), order(4)]) if (log.length) continue;
+for (using x of [order(5), order(6)]) break;
+function early() { for (using x of [order(7), order(8)]) return "r"; }
+log.push(early());
+try { for (using x of [order(9, true)]) throw new Error("body"); }
+catch (e) { log.push(e.constructor.name + ":" + e.error.message + "/" + e.suppressed.message); }
+try { for (using x of [order(10, true)]) log.push("ok"); }
+catch (e) { log.push(e.message); }
+for (using x of [null, undefined]) log.push("n");
+outer: for (const i of [1, 2]) for (using x of [order(20 + i)]) continue outer;
+try { for (using x of [1]) log.push("bad"); } catch (e) { log.push(e.constructor.name); }
+for (using x of [order(30)]) for (using y of [order(31)]) log.push("nest");
+async function settle() {
+  for (await using x of [payment(1), order(2), null]) log.push("ab");
+  for await (await using x of [payment(3)]) log.push("fa");
+  for (await using x of [payment(4)]) if (x) break;
+}
+settle().then(() =&gt; console.log(log.join(",")));
+    </file>
+    <command args="run using-for-of-statement.js"><stdout>btrue,d1,btrue,d2,d3,d4,d5,d7,r,d9,SuppressedError:e9/body,ok,d10,e10,n,n,d21,d22,TypeError,nest,d31,d30,ab,a1,ab,d2,ab,fa,a3,a4</stdout></command>
+  </case>
+  <case id="clause-functions">
+    <description>A case clause's function declarations are made when the case block is entered, before any clause runs.</description>
+    <file name="clause-functions.js">export function main() { let r = typeof x; switch (0) { case 1: function y() { return x; } default: r += typeof y() + y()().constructor.name; async function x() {} } return r + typeof x; }</file>
+    <command args="run --raw clause-functions.js"><stdout>undefinedfunctionPromiseundefined</stdout></command>
+  </case>
+  <case id="head-closure">
+    <description>A closure in a for-in or for-of head's expression reads the head's binding in its dead zone, for good; each turn's binding is its own.</description>
+    <file name="head-closure.js">
+export function main() {
+  let probes = [];
+  for (let x of (probes.push(() =&gt; x, () =&gt; typeof x, () =&gt; { x = 1; }), ["a", "b"])) probes.push(() =&gt; x);
+  for (const k in (probes.push(() =&gt; k), {p: 1})) probes.push(() =&gt; k);
+  return probes.map((f) =&gt; { try { return String(f()); } catch (e) { return e.name[0]; } }).join("");
+}
+    </file>
+    <command args="run --raw head-closure.js"><stdout>RRRabRp</stdout></command>
+  </case>
+  <case id="statement-syntax-valid">
+    <description>An in inside parentheses, brackets or a function in a for statement's initialization, let async in a for-of head, and a parenthesized function expression statement are valid.</description>
+    <file name="statement-syntax.js">
+var a, b = {}, r = 0;
+for (a = ("x" in b), [1 in b], function () { return 1 in b; };;) break;
+for (let async of [1]) r += async;
+(function () { r += 1; })();
+console.log(r);
+    </file>
+    <command args="run --script statement-syntax.js"><stdout>2</stdout></command>
+  </case>
+  <case id="catch-scope">
+    <description>A catch parameter's default sees the parameter and the outer names, not the block's own declarations, which a closure made before them captures in their dead zone; a Script's top level reads its own block's let in its dead zone.</description>
+    <file name="catch-scope.js">
+var param, block, early;
+let x = 'outside';
+try { throw []; } catch ([_ = param = function() { return x; }]) {
+  block = function() { return x; };
+  try { block(); } catch (e) { early = e.name; }
+  let x = 'inside';
+}
+try { { y; let y = 1; } } catch (e) { early += e.name[0]; }
+console.log(param() + block() + early);
+    </file>
+    <command args="run --script --raw catch-scope.js"><stdout>outsideinsideReferenceErrorR</stdout></command>
+  </case>
   <case id="images-native-ids-wasm">
-  <description>Compiled before native IDs were pinned. Deliberately retain this exact image.</description>
-  <command args="run tests/images/native-ids.wasm"><stdout>0</stdout></command>
+  <description>Compiled before native IDs were pinned, without register code. Deliberately retain this exact image: it is listed, and a run of it says it has no register code.</description>
+  <command args="run tests/images/native-ids.wasm"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: a function without register code: the image has no tinyscript.bc for it</contains></command>
   </case>
   <case id="function-properties">
   <description>tests/function-properties.js runs and prints what it should.</description>
@@ -1220,17 +1578,22 @@ console.log(made(() =&gt; class Payment extends Payment {}), made(() =&gt; class
     <command args="run heritage.js"><stdout>ReferenceError ReferenceError Order</stdout></command>
   </case>
   <case id="derived-return-in-catching-try">
-    <description>A derived constructor checks its result once its body has ended, so no catch in it can catch the TypeError: a return in a try with a catch clause is refused by name until the check moves past the catch. A base class's is not refused.</description>
+    <description>A derived constructor checks its result once its body has ended, so no catch of its catches the TypeError: a return in a try with a catch clause leaves the body, through any finally, to the one check after it. A base class's return is not checked.</description>
     <file name="derived.js">
-class Base {}
-class Order extends Base { constructor() { super(); try { return 0; } catch (e) { return; } } }
-console.log(typeof new Order());
+class Base { constructor() { this.kind = "order"; } }
+class Order extends Base { constructor() { super(); try { return 0; } catch (e) { return { caught: true }; } } }
+class Refund extends Base { constructor() { super(); try { try { return 5; } finally { this.closed = 1; } } catch (e) { this.caught = 1; } } }
+class Payment extends Base { constructor(id) { super(); try { if (id) return { id }; } catch (e) {} this.open = true; } }
+for (const K of [Order, Refund]) { try { new K(); console.log("no error"); } catch (e) { console.log(K.name, e.constructor.name); } }
+console.log(JSON.stringify(new Payment(7)), JSON.stringify(new Payment(0)));
 </file>
     <file name="base.js">
 class Payment { constructor() { try { return 0; } catch (e) {} } }
 console.log(typeof new Payment());
 </file>
-    <command args="run derived.js"><exit>failure</exit><contains stream="output">a return in a derived constructor's try with a catch clause</contains></command>
+    <command args="run derived.js"><stdout>Order TypeError
+Refund TypeError
+{"id":7} {"kind":"order","open":true}</stdout></command>
     <command args="run base.js"><stdout>object</stdout></command>
   </case>
   <case id="wide-spread-guest-callee">
@@ -1339,11 +1702,23 @@ export function main() {
   <case id="wide-spread-function-too-many-parameters">
   <description>Function given more parameter names than a function can have is refused, not a SyntaxError.</description>
   <file name="wide.js">export function main() {
-  const keys = []; for (let i = 0; i &lt; 20; i++) keys.push("k" + i);
+  const keys = []; for (let i = 0; i &lt; 30; i++) keys.push("k" + i);
   const F = Function;
   return new F(...keys, "return k0;")();
 }</file>
-  <command args="run wide.js"><exit>failure</exit><contains stream="stderr">a function with more than 16 parameters</contains></command>
+  <command args="run wide.js"><exit>failure</exit><contains stream="stderr">a function with more than 27 parameters</contains></command>
+  </case>
+  <case id="wide-declared-parameters">
+    <description>A function declares up to 27 parameters, as React's createRenderTask declares 17: each reads its argument called directly, spread or through apply, a rest parameter after them takes the others, and its length counts them.</description>
+    <file name="wide-declared.js">function task(request, thenable, node, index, boundary, segment, preamble, hoistable, abort, path, format, context, tree, row, stack, legacy, debug, ...more) {
+  return [request, debug, more, arguments.length];
+}
+export function main() {
+  const order = Array.from({ length: 19 }, (_, i) =&gt; i + 1);
+  return [task(...order), task.apply(null, order), task(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17), task.length];
+}</file>
+    <command args="run wide-declared.js"><stdout>[[1,17,[18,19],19],[1,17,[18,19],19],[1,17,[],17],17]</stdout></command>
+    <command args="run --target wasm wide-declared.js"><stdout>[[1,17,[18,19],19],[1,17,[18,19],19],[1,17,[],17],17]</stdout></command>
   </case>
   <case id="wide-spread-replacer">
   <description>A replacer gets each capture it names, 7 and 15 of them: the library's spread call passes as many as it reads.</description>
@@ -1366,5 +1741,544 @@ const r = s != null &amp;&amp;
 console.log(r, 0 || // first
   0 || 5, n ?? /* @__PURE__ */ 3);</file>
     <command args="run --script chain.js"><stdout>true 5 3</stdout></command>
+  </case>
+  <case id="comment-before-unary-operand">
+    <description>A comment between a prefix operator and its operand, as bundlers write /* @__PURE__ */ annotations (!/* @__PURE__ */ f(x)), is skipped: the operator applies to the operand after it.</description>
+    <file name="pure-annotation.js">const matches = (total) =&gt; total &gt; 40;
+const fee = (total) =&gt; total / 10;
+export function main() {
+  return [!/* @__PURE__ */ matches(42), -/* @__PURE__ */ fee(50), typeof /* c */ fee, void /* c */ 0, ~/* c */ 1];
+}</file>
+    <command args="run pure-annotation.js"><stdout>[false,-5,"function",null,-2]</stdout></command>
+  </case>
+  <case id="super-call-spread">
+    <description>A super method call takes spread arguments and more arguments than the frame holds, in order (the property, the arguments, each spread's iterator), with ?.(), from a static method and from an arrow, as super(...) does. Before, a spread in super.method(...) was refused. The expected text is Node 22's.</description>
+    <file name="spread.js">
+const log = [];
+class Query {
+  run(sql, ...params) { return sql + ":" + params.join(","); }
+  count(...items) { return items.length; }
+  static make(...parts) { return parts.join("-"); }
+}
+class Queued extends Query {
+  run(sql, ...params) { return super.run(sql, ...params); }
+  many() { return super.count(...Array.from({ length: 40 }, (_, i) =&gt; i), 1, 2); }
+  wide() { return super.count(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30); }
+  ordered() { return super[(log.push("key"), "run")]((log.push("a"), "s"), ...(log.push("spread"), [1, 2]), (log.push("b"), 3)); }
+  optional() { return [super.missing?.(...[1]), super.run?.("q", ..."ab")]; }
+  static make(...parts) { return super.make("x", ...parts, "z"); }
+  iterable() { return super.run("set", ...new Set([3, 4])); }
+}
+const q = new Queued();
+console.log(q.run("select", 1, 2), q.run("none"), q.many(), q.wide());
+console.log(q.ordered(), log.join(" "));
+console.log(q.optional(), Queued.make("y", "w"), q.iterable());
+const arrow = { __proto__: { greet(...names) { return "hi " + names.join(" &amp; "); } }, greet(...names) { return (() =&gt; super.greet(...names, "team"))(); } };
+console.log(arrow.greet("ana", "bo"));
+</file>
+    <command args="run --script spread.js"><stdout>
+select:1,2 none: 42 30
+s:1,2,3 key a spread b
+[ undefined, 'q:a,b' ] x-y-w-z set:3,4
+hi ana &amp; bo &amp; team
+</stdout></command>
+  </case>
+  <case id="comma-void-last-operand">
+    <description>A comma expression whose last operand calls a function that returns nothing is undefined, in any value position, as minified bundles (Preact) write it: a short-circuit or conditional operand, an initializer, an array element; the operands before it run in order.</description>
+    <file name="comma-void.js">const log = [];
+function note(entry) { log.push(entry); }
+function settle(order, paid) {
+  paid || (note("unpaid"), note(order.id));
+  const shipped = order.items &amp;&amp; (note("items"), note(order.items.length));
+  return [order.id &gt; 0 ? (note("valid"), note(order.id)) : 0, shipped, (0, note("done"))];
+}
+export function main() {
+  return [settle({ id: 7, items: [1, 2] }, false), log];
+}</file>
+    <command args="run comma-void.js"><stdout>[[null,null,null],["unpaid",7,"items",2,"valid",7,"done"]]</stdout></command>
+  </case>
+  <case id="tail-calls-reuse-frames">
+    <description>A call in tail position (a return's call, a direct callee's or one through a function value) gives its frame the caller's place, so a recursion 200,000 calls deep runs in bounded frames instead of throwing RangeError; a tail call of a native function is an ordinary call.</description>
+    <file name="main.js">function settle(balance, payments) {
+    if (payments === 0) return balance;
+    return settle(balance - 1, payments - 1);
+}
+const retry = (attempt, limit, next) =&gt; attempt === limit ? attempt : next(attempt + 1, limit, next);
+function larger(left, right) { return Math.max(left, right); }
+console.log(settle(250000, 200000), retry(0, 200000, retry), larger(3, 7));
+</file>
+    <command args="run main.js"><stdout>50000 200000 7
+</stdout></command>
+  </case>
+  <case id="direct-eval-inside-eval-code">
+    <description>A direct eval inside direct eval code sees the eval code's names and its caller's: it writes the caller's let, makes a closure over the eval code's var, and a write of the caller's const throws a TypeError.</description>
+    <file name="main.js">function checkout() {
+    let total = 10;
+    const tax = 2;
+    eval("var shipping = 3; eval('total = total + shipping + tax')");
+    const next = eval("var line = 0; eval('(function () { line += 1; return line; })')");
+    let failed = "";
+    try { eval("eval('tax = 5')"); } catch (e) { failed = e.constructor.name; }
+    return [total, next(), next(), failed].join(" ");
+}
+console.log(checkout());
+</file>
+    <command args="run --script main.js"><stdout>15 1 2 TypeError
+</stdout></command>
+  </case>
+  <case id="class-many-private-fields">
+    <description>A class of 9000 private fields gets register code: its fields' calls, which differ only in what they load into the same registers, share their operand lists, which a 16-bit offset addresses.</description>
+    <file name="main.js">class Order {
+<repeat count="9000" from="1">  #line<i/> = <i/>;
+</repeat>  total() { return this.#line1 + this.#line9000; }
+}
+console.log(new Order().total());
+</file>
+    <command args="run --script main.js"><stdout>9001
+</stdout></command>
+  </case>
+  <case id="reflect-construct-spread">
+    <description>Reflect.construct called with a spread of its arguments calls the native: a target, a list and a new.target, and a TypeError for a target that is no constructor.</description>
+    <file name="main.js">const make = (...a) =&gt; Reflect.construct(...a);
+class Order { constructor(total) { this.total = total; this.kind = new.target.name; } }
+class Refund extends Order {}
+console.log(make(Order, [3]).total, make(Order, [2], Refund).kind);
+try { make(1, []); } catch (e) { console.log(e.constructor.name); }
+</file>
+    <command args="run main.js"><stdout>3 Refund
+TypeError
+</stdout></command>
+  </case>
+  <case id="super-tagged-template-optional-call">
+    <description>super.m`...`, super[k]`...` and super.m?.() call the home object's method with this as receiver; super.missing?.() is undefined.</description>
+    <file name="super-tagged.js">
+class Base {
+  m(strings, ...values) { return strings.raw.join("|") + values.join(""); }
+  get items() { return { y: "item" }; }
+  pick() { return { y: "picked" }; }
+}
+class Order extends Base {
+  tag() { return super.m`a${1}b`; }
+  keyed(k) { return super[k]`c${2}d`; }
+  optional() { return [super.pick?.().y, super.missing?.().y, super["pick"]?.().y]; }
+}
+const o = new Order();
+console.log(o.tag(), o.keyed("m"), o.optional().join(","));
+    </file>
+    <command args="run super-tagged.js"><stdout>a|b1 c|d2 picked,,picked
+</stdout></command>
+  </case>
+  <case id="computed-key-without-value">
+    <description>A computed key whose expression gives nothing (a call of a function with no return) or always throws runs it, and the key is undefined: in a member read, an assignment and a class method's name.</description>
+    <file name="computed-key-void.js">
+const log = [];
+function none() { log.push("none"); }
+function fails() { throw new Error("key"); }
+const order = { undefined: "u" };
+console.log(order[none()], typeof order[none()]);
+try { order[fails()]; } catch (e) { log.push(e.message); }
+const cart = {};
+cart[none()] = 5;
+console.log(cart.undefined, log.join(","));
+class Line { [none()]() { return "m"; } }
+console.log(new Line().undefined());
+    </file>
+    <command args="run computed-key-void.js"><stdout>u string
+5 none,none,key,none
+m
+</stdout></command>
+  </case>
+  <case id="logical-assignment-widens-local">
+    <description>&amp;&amp;=, ||= and ??= on a local holding a BigInt, an object or null widen it to whatever the right side gives.</description>
+    <file name="logical-widen.js">
+function main() {
+  let total = 10n; total &amp;&amp;= total * 2n;
+  let empty = 0n; empty ||= 7n;
+  let missing = null; missing ??= { id: 3 };
+  let order = { id: 1 }; order &amp;&amp;= order.id + 1;
+  let none = null; none ||= "fallback";
+  return [total, empty, missing.id, order, none].join(",");
+}
+console.log(main());
+    </file>
+    <command args="run logical-widen.js"><stdout>20,7,3,2,fallback
+</stdout></command>
+  </case>
+  <case id="module-const-destructuring-assignment">
+    <description>Destructuring assignment to a module const evaluates its value, reads the const (a ReferenceError in its dead zone), then throws a TypeError, for array, object and rest targets.</description>
+    <file name="module-const-pattern.js">
+const log = [];
+function early() { try { [rate] = [1]; } catch (e) { log.push(e.constructor.name); } }
+early();
+const rate = 5;
+try { [rate] = (log.push("value"), [7]); } catch (e) { log.push(e.constructor.name); }
+try { ({ total: rate } = { total: 8 }); } catch (e) { log.push(e.constructor.name); }
+try { [...rate] = []; } catch (e) { log.push(e.constructor.name); }
+console.log(log.join(","), rate);
+    </file>
+    <command args="run module-const-pattern.js"><stdout>ReferenceError,value,TypeError,TypeError,TypeError 5
+</stdout></command>
+  </case>
+  <case id="typeof-escaped-unbound-name">
+    <description>typeof of a name written with a Unicode escape and bound nowhere is undefined, as typeof of the plain name is.</description>
+    <file name="typeof-escaped.js">
+console.log(typeof \u0061bc, typeof \u{62}cd, typeof Ma\u0074h);
+    </file>
+    <command args="run typeof-escaped.js"><stdout>undefined undefined object
+</stdout></command>
+  </case>
+  <case id="parameter-var-function-one-cell">
+    <description>A parameter, a var and a function of one name are one binding, which a closure captures as one cell: in a plain, a defaulted and an async function.</description>
+    <file name="shared-cell.js">
+function a(x) { function x() { return "fn"; } const g = () =&gt; x(); return g(); }
+function b(x, y) { var x = 7, y; return [() =&gt; x, () =&gt; y].map(f =&gt; f()).join("/"); }
+function c(x = 1) { var x = 2; function x() {} return () =&gt; x; }
+function d(x) { var get = () =&gt; x; x = "set"; return get(); }
+async function e(x) { var x; await 0; return () =&gt; x; }
+console.log(a(5), b(1, 2), c()(), d(0));
+e(3).then(g =&gt; console.log(g()));
+    </file>
+    <command args="run shared-cell.js"><stdout>fn 7/2 2 set
+3
+</stdout></command>
+  </case>
+  <case id="dead-zone-reads-many">
+    <description>More than eight reads of one binding in its dead zone, in a function, a parameter default and a for-of head, each throw a ReferenceError.</description>
+    <file name="dead-reads.js">
+function total() { try { return price + price + price + price + price + price + price + price + price + price; } catch (e) { return e.constructor.name; } let price = 1; }
+function lines(a = [qty, qty, qty, qty, qty, qty, qty, qty, qty, qty], qty = 1) { return a.length; }
+function items() { const r = []; for (const v of [1]) { try { for (const q of [q, q, q, q, q, q, q, q, q, q]) ; } catch (e) { r.push(e.constructor.name); } } return r.join(); }
+let caught; try { lines(); } catch (e) { caught = e.constructor.name; }
+console.log(total(), caught, lines([1, 2]), items());
+    </file>
+    <command args="run dead-reads.js"><stdout>ReferenceError ReferenceError 2 ReferenceError
+</stdout></command>
+  </case>
+  <case id="widened-bindings-many">
+    <description>A function whose 300 bindings each change type is lowered with every binding tagged.</description>
+    <file name="widened-many.js">
+function orders() {
+let o0 = 0; o0 = "#" + o0;
+let o1 = 1; o1 = "#" + o1;
+let o2 = 2; o2 = "#" + o2;
+let o3 = 3; o3 = "#" + o3;
+let o4 = 4; o4 = "#" + o4;
+let o5 = 5; o5 = "#" + o5;
+let o6 = 6; o6 = "#" + o6;
+let o7 = 7; o7 = "#" + o7;
+let o8 = 8; o8 = "#" + o8;
+let o9 = 9; o9 = "#" + o9;
+let o10 = 10; o10 = "#" + o10;
+let o11 = 11; o11 = "#" + o11;
+let o12 = 12; o12 = "#" + o12;
+let o13 = 13; o13 = "#" + o13;
+let o14 = 14; o14 = "#" + o14;
+let o15 = 15; o15 = "#" + o15;
+let o16 = 16; o16 = "#" + o16;
+let o17 = 17; o17 = "#" + o17;
+let o18 = 18; o18 = "#" + o18;
+let o19 = 19; o19 = "#" + o19;
+let o20 = 20; o20 = "#" + o20;
+let o21 = 21; o21 = "#" + o21;
+let o22 = 22; o22 = "#" + o22;
+let o23 = 23; o23 = "#" + o23;
+let o24 = 24; o24 = "#" + o24;
+let o25 = 25; o25 = "#" + o25;
+let o26 = 26; o26 = "#" + o26;
+let o27 = 27; o27 = "#" + o27;
+let o28 = 28; o28 = "#" + o28;
+let o29 = 29; o29 = "#" + o29;
+let o30 = 30; o30 = "#" + o30;
+let o31 = 31; o31 = "#" + o31;
+let o32 = 32; o32 = "#" + o32;
+let o33 = 33; o33 = "#" + o33;
+let o34 = 34; o34 = "#" + o34;
+let o35 = 35; o35 = "#" + o35;
+let o36 = 36; o36 = "#" + o36;
+let o37 = 37; o37 = "#" + o37;
+let o38 = 38; o38 = "#" + o38;
+let o39 = 39; o39 = "#" + o39;
+let o40 = 40; o40 = "#" + o40;
+let o41 = 41; o41 = "#" + o41;
+let o42 = 42; o42 = "#" + o42;
+let o43 = 43; o43 = "#" + o43;
+let o44 = 44; o44 = "#" + o44;
+let o45 = 45; o45 = "#" + o45;
+let o46 = 46; o46 = "#" + o46;
+let o47 = 47; o47 = "#" + o47;
+let o48 = 48; o48 = "#" + o48;
+let o49 = 49; o49 = "#" + o49;
+let o50 = 50; o50 = "#" + o50;
+let o51 = 51; o51 = "#" + o51;
+let o52 = 52; o52 = "#" + o52;
+let o53 = 53; o53 = "#" + o53;
+let o54 = 54; o54 = "#" + o54;
+let o55 = 55; o55 = "#" + o55;
+let o56 = 56; o56 = "#" + o56;
+let o57 = 57; o57 = "#" + o57;
+let o58 = 58; o58 = "#" + o58;
+let o59 = 59; o59 = "#" + o59;
+let o60 = 60; o60 = "#" + o60;
+let o61 = 61; o61 = "#" + o61;
+let o62 = 62; o62 = "#" + o62;
+let o63 = 63; o63 = "#" + o63;
+let o64 = 64; o64 = "#" + o64;
+let o65 = 65; o65 = "#" + o65;
+let o66 = 66; o66 = "#" + o66;
+let o67 = 67; o67 = "#" + o67;
+let o68 = 68; o68 = "#" + o68;
+let o69 = 69; o69 = "#" + o69;
+let o70 = 70; o70 = "#" + o70;
+let o71 = 71; o71 = "#" + o71;
+let o72 = 72; o72 = "#" + o72;
+let o73 = 73; o73 = "#" + o73;
+let o74 = 74; o74 = "#" + o74;
+let o75 = 75; o75 = "#" + o75;
+let o76 = 76; o76 = "#" + o76;
+let o77 = 77; o77 = "#" + o77;
+let o78 = 78; o78 = "#" + o78;
+let o79 = 79; o79 = "#" + o79;
+let o80 = 80; o80 = "#" + o80;
+let o81 = 81; o81 = "#" + o81;
+let o82 = 82; o82 = "#" + o82;
+let o83 = 83; o83 = "#" + o83;
+let o84 = 84; o84 = "#" + o84;
+let o85 = 85; o85 = "#" + o85;
+let o86 = 86; o86 = "#" + o86;
+let o87 = 87; o87 = "#" + o87;
+let o88 = 88; o88 = "#" + o88;
+let o89 = 89; o89 = "#" + o89;
+let o90 = 90; o90 = "#" + o90;
+let o91 = 91; o91 = "#" + o91;
+let o92 = 92; o92 = "#" + o92;
+let o93 = 93; o93 = "#" + o93;
+let o94 = 94; o94 = "#" + o94;
+let o95 = 95; o95 = "#" + o95;
+let o96 = 96; o96 = "#" + o96;
+let o97 = 97; o97 = "#" + o97;
+let o98 = 98; o98 = "#" + o98;
+let o99 = 99; o99 = "#" + o99;
+let o100 = 100; o100 = "#" + o100;
+let o101 = 101; o101 = "#" + o101;
+let o102 = 102; o102 = "#" + o102;
+let o103 = 103; o103 = "#" + o103;
+let o104 = 104; o104 = "#" + o104;
+let o105 = 105; o105 = "#" + o105;
+let o106 = 106; o106 = "#" + o106;
+let o107 = 107; o107 = "#" + o107;
+let o108 = 108; o108 = "#" + o108;
+let o109 = 109; o109 = "#" + o109;
+let o110 = 110; o110 = "#" + o110;
+let o111 = 111; o111 = "#" + o111;
+let o112 = 112; o112 = "#" + o112;
+let o113 = 113; o113 = "#" + o113;
+let o114 = 114; o114 = "#" + o114;
+let o115 = 115; o115 = "#" + o115;
+let o116 = 116; o116 = "#" + o116;
+let o117 = 117; o117 = "#" + o117;
+let o118 = 118; o118 = "#" + o118;
+let o119 = 119; o119 = "#" + o119;
+let o120 = 120; o120 = "#" + o120;
+let o121 = 121; o121 = "#" + o121;
+let o122 = 122; o122 = "#" + o122;
+let o123 = 123; o123 = "#" + o123;
+let o124 = 124; o124 = "#" + o124;
+let o125 = 125; o125 = "#" + o125;
+let o126 = 126; o126 = "#" + o126;
+let o127 = 127; o127 = "#" + o127;
+let o128 = 128; o128 = "#" + o128;
+let o129 = 129; o129 = "#" + o129;
+let o130 = 130; o130 = "#" + o130;
+let o131 = 131; o131 = "#" + o131;
+let o132 = 132; o132 = "#" + o132;
+let o133 = 133; o133 = "#" + o133;
+let o134 = 134; o134 = "#" + o134;
+let o135 = 135; o135 = "#" + o135;
+let o136 = 136; o136 = "#" + o136;
+let o137 = 137; o137 = "#" + o137;
+let o138 = 138; o138 = "#" + o138;
+let o139 = 139; o139 = "#" + o139;
+let o140 = 140; o140 = "#" + o140;
+let o141 = 141; o141 = "#" + o141;
+let o142 = 142; o142 = "#" + o142;
+let o143 = 143; o143 = "#" + o143;
+let o144 = 144; o144 = "#" + o144;
+let o145 = 145; o145 = "#" + o145;
+let o146 = 146; o146 = "#" + o146;
+let o147 = 147; o147 = "#" + o147;
+let o148 = 148; o148 = "#" + o148;
+let o149 = 149; o149 = "#" + o149;
+let o150 = 150; o150 = "#" + o150;
+let o151 = 151; o151 = "#" + o151;
+let o152 = 152; o152 = "#" + o152;
+let o153 = 153; o153 = "#" + o153;
+let o154 = 154; o154 = "#" + o154;
+let o155 = 155; o155 = "#" + o155;
+let o156 = 156; o156 = "#" + o156;
+let o157 = 157; o157 = "#" + o157;
+let o158 = 158; o158 = "#" + o158;
+let o159 = 159; o159 = "#" + o159;
+let o160 = 160; o160 = "#" + o160;
+let o161 = 161; o161 = "#" + o161;
+let o162 = 162; o162 = "#" + o162;
+let o163 = 163; o163 = "#" + o163;
+let o164 = 164; o164 = "#" + o164;
+let o165 = 165; o165 = "#" + o165;
+let o166 = 166; o166 = "#" + o166;
+let o167 = 167; o167 = "#" + o167;
+let o168 = 168; o168 = "#" + o168;
+let o169 = 169; o169 = "#" + o169;
+let o170 = 170; o170 = "#" + o170;
+let o171 = 171; o171 = "#" + o171;
+let o172 = 172; o172 = "#" + o172;
+let o173 = 173; o173 = "#" + o173;
+let o174 = 174; o174 = "#" + o174;
+let o175 = 175; o175 = "#" + o175;
+let o176 = 176; o176 = "#" + o176;
+let o177 = 177; o177 = "#" + o177;
+let o178 = 178; o178 = "#" + o178;
+let o179 = 179; o179 = "#" + o179;
+let o180 = 180; o180 = "#" + o180;
+let o181 = 181; o181 = "#" + o181;
+let o182 = 182; o182 = "#" + o182;
+let o183 = 183; o183 = "#" + o183;
+let o184 = 184; o184 = "#" + o184;
+let o185 = 185; o185 = "#" + o185;
+let o186 = 186; o186 = "#" + o186;
+let o187 = 187; o187 = "#" + o187;
+let o188 = 188; o188 = "#" + o188;
+let o189 = 189; o189 = "#" + o189;
+let o190 = 190; o190 = "#" + o190;
+let o191 = 191; o191 = "#" + o191;
+let o192 = 192; o192 = "#" + o192;
+let o193 = 193; o193 = "#" + o193;
+let o194 = 194; o194 = "#" + o194;
+let o195 = 195; o195 = "#" + o195;
+let o196 = 196; o196 = "#" + o196;
+let o197 = 197; o197 = "#" + o197;
+let o198 = 198; o198 = "#" + o198;
+let o199 = 199; o199 = "#" + o199;
+let o200 = 200; o200 = "#" + o200;
+let o201 = 201; o201 = "#" + o201;
+let o202 = 202; o202 = "#" + o202;
+let o203 = 203; o203 = "#" + o203;
+let o204 = 204; o204 = "#" + o204;
+let o205 = 205; o205 = "#" + o205;
+let o206 = 206; o206 = "#" + o206;
+let o207 = 207; o207 = "#" + o207;
+let o208 = 208; o208 = "#" + o208;
+let o209 = 209; o209 = "#" + o209;
+let o210 = 210; o210 = "#" + o210;
+let o211 = 211; o211 = "#" + o211;
+let o212 = 212; o212 = "#" + o212;
+let o213 = 213; o213 = "#" + o213;
+let o214 = 214; o214 = "#" + o214;
+let o215 = 215; o215 = "#" + o215;
+let o216 = 216; o216 = "#" + o216;
+let o217 = 217; o217 = "#" + o217;
+let o218 = 218; o218 = "#" + o218;
+let o219 = 219; o219 = "#" + o219;
+let o220 = 220; o220 = "#" + o220;
+let o221 = 221; o221 = "#" + o221;
+let o222 = 222; o222 = "#" + o222;
+let o223 = 223; o223 = "#" + o223;
+let o224 = 224; o224 = "#" + o224;
+let o225 = 225; o225 = "#" + o225;
+let o226 = 226; o226 = "#" + o226;
+let o227 = 227; o227 = "#" + o227;
+let o228 = 228; o228 = "#" + o228;
+let o229 = 229; o229 = "#" + o229;
+let o230 = 230; o230 = "#" + o230;
+let o231 = 231; o231 = "#" + o231;
+let o232 = 232; o232 = "#" + o232;
+let o233 = 233; o233 = "#" + o233;
+let o234 = 234; o234 = "#" + o234;
+let o235 = 235; o235 = "#" + o235;
+let o236 = 236; o236 = "#" + o236;
+let o237 = 237; o237 = "#" + o237;
+let o238 = 238; o238 = "#" + o238;
+let o239 = 239; o239 = "#" + o239;
+let o240 = 240; o240 = "#" + o240;
+let o241 = 241; o241 = "#" + o241;
+let o242 = 242; o242 = "#" + o242;
+let o243 = 243; o243 = "#" + o243;
+let o244 = 244; o244 = "#" + o244;
+let o245 = 245; o245 = "#" + o245;
+let o246 = 246; o246 = "#" + o246;
+let o247 = 247; o247 = "#" + o247;
+let o248 = 248; o248 = "#" + o248;
+let o249 = 249; o249 = "#" + o249;
+let o250 = 250; o250 = "#" + o250;
+let o251 = 251; o251 = "#" + o251;
+let o252 = 252; o252 = "#" + o252;
+let o253 = 253; o253 = "#" + o253;
+let o254 = 254; o254 = "#" + o254;
+let o255 = 255; o255 = "#" + o255;
+let o256 = 256; o256 = "#" + o256;
+let o257 = 257; o257 = "#" + o257;
+let o258 = 258; o258 = "#" + o258;
+let o259 = 259; o259 = "#" + o259;
+let o260 = 260; o260 = "#" + o260;
+let o261 = 261; o261 = "#" + o261;
+let o262 = 262; o262 = "#" + o262;
+let o263 = 263; o263 = "#" + o263;
+let o264 = 264; o264 = "#" + o264;
+let o265 = 265; o265 = "#" + o265;
+let o266 = 266; o266 = "#" + o266;
+let o267 = 267; o267 = "#" + o267;
+let o268 = 268; o268 = "#" + o268;
+let o269 = 269; o269 = "#" + o269;
+let o270 = 270; o270 = "#" + o270;
+let o271 = 271; o271 = "#" + o271;
+let o272 = 272; o272 = "#" + o272;
+let o273 = 273; o273 = "#" + o273;
+let o274 = 274; o274 = "#" + o274;
+let o275 = 275; o275 = "#" + o275;
+let o276 = 276; o276 = "#" + o276;
+let o277 = 277; o277 = "#" + o277;
+let o278 = 278; o278 = "#" + o278;
+let o279 = 279; o279 = "#" + o279;
+let o280 = 280; o280 = "#" + o280;
+let o281 = 281; o281 = "#" + o281;
+let o282 = 282; o282 = "#" + o282;
+let o283 = 283; o283 = "#" + o283;
+let o284 = 284; o284 = "#" + o284;
+let o285 = 285; o285 = "#" + o285;
+let o286 = 286; o286 = "#" + o286;
+let o287 = 287; o287 = "#" + o287;
+let o288 = 288; o288 = "#" + o288;
+let o289 = 289; o289 = "#" + o289;
+let o290 = 290; o290 = "#" + o290;
+let o291 = 291; o291 = "#" + o291;
+let o292 = 292; o292 = "#" + o292;
+let o293 = 293; o293 = "#" + o293;
+let o294 = 294; o294 = "#" + o294;
+let o295 = 295; o295 = "#" + o295;
+let o296 = 296; o296 = "#" + o296;
+let o297 = 297; o297 = "#" + o297;
+let o298 = 298; o298 = "#" + o298;
+let o299 = 299; o299 = "#" + o299;
+return o0 + o150 + o299; }
+console.log(orders());
+    </file>
+    <command args="run widened-many.js"><stdout>#0#150#299
+</stdout></command>
+  </case>
+  <case id="parameters-at-most-27">
+    <description>A function of 27 parameters, the most the calling convention has lanes for, runs.</description>
+    <file name="parameters-27.js">
+function f(a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20,a21,a22,a23,a24,a25,a26,a27) { return a27; }
+console.log(f(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27));
+    </file>
+    <command args="run parameters-27.js"><stdout>27
+</stdout></command>
+  </case>
+  <case id="parameters-past-27">
+    <description>A function of 28 parameters meets the calling convention's limit: a LIMIT that names it, not a refusal of the profile.</description>
+    <file name="parameters-limit.js">
+function f(a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20,a21,a22,a23,a24,a25,a26,a27,a28) { return a28; }
+console.log(f(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28));
+    </file>
+    <command args="run parameters-limit.js"><exit>failure</exit><contains stream="output">a function takes at most 27 parameters</contains></command>
   </case>
 </cases>

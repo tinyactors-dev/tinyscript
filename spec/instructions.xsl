@@ -22,7 +22,7 @@
   <xsl:function name="wasm:symbol" as="xs:string">
     <!-- An operator's grammar symbol, spelled as tools/grammar-symbols.xq spells it: a word as the grammar's keyword, division as Div (the token the grammar tells from a regular expression), punctuation as TOKEN_ and a word per character. -->
     <xsl:param name="text" as="xs:string"/>
-    <xsl:variable name="words" select="map { '=': 'EQUALS', '+': 'PLUS', '-': 'MINUS', '*': 'ASTERISK', '/': 'SLASH', '%': 'PERCENT', '!': 'EXCLAMATION', '~': 'TILDE', '?': 'QUESTION', '&amp;': 'AMPERSAND', '|': 'BAR', '^': 'CARET', '&lt;': 'LESS', '&gt;': 'GREATER' }"/>
+    <xsl:variable name="words" select="map { '=': 'EQUALS', '+': 'PLUS', '-': 'MINUS', '*': 'ASTERISK', '/': 'SLASH', '%': 'PERCENT', '!': 'EXCLAMATION', '~': 'TILDE', '?': 'QUESTION', '&amp;': 'AMPERSAND', '|': 'BAR', '^': 'CARET', '&lt;': 'LESS', '>': 'GREATER' }"/>
     <xsl:sequence select="if ($text = '/') then 'TA_GRAMMAR_Div' else if (matches($text, '^[a-z]+$')) then 'TA_GRAMMAR_kw_' || $text else 'TA_GRAMMAR_TOKEN_' || string-join(string-to-codepoints($text) ! $words(codepoints-to-string(.)), '_')"/>
   </xsl:function>
   <xsl:output method="text"/>
@@ -134,8 +134,8 @@ static const struct { const char *name; uint8_t length; uint8_t units[</xsl:text
  * owner. Only native.c reads the table: another file calls ta_native_method_at, so the table, static
  * in this header, is in native.o alone. */
 typedef struct { const char *name; uint8_t length; uint8_t units[</xsl:text>
-    <xsl:value-of select="2 * max(($accessors ! string-length(.), object-prototype/method/@name ! string-length(.), $callable-methods/@member ! string-length(wasm:member-name(.)), $global-functions/@name ! string-length(.), ($static-functions, $prototype-functions)/@path ! string-length(wasm:member-name(.))))"/>
-    <xsl:text>]; uint8_t arity, intrinsic, result; uint16_t owner; } ta_native_method;
+    <xsl:value-of select="2 * max(($accessors ! string-length(.), object-prototype/method/@name ! string-length(.), $callable-methods/@member ! string-length(wasm:member-name(.)), $global-functions/@name ! string-length(.), ($static-functions, $prototype-functions)/@path ! string-length(wasm:member-name(.)), native-methods/intrinsic-object/@function-name ! string-length(.)))"/>
+    <xsl:text>]; uint8_t arity; uint16_t intrinsic; uint8_t result; uint16_t owner; } ta_native_method;
 const ta_native_method *ta_native_method_at(uint32_t id); /* native.c */
 static const ta_native_method ta_native_methods[TA_NATIVE_COUNT] = {
 </xsl:text>
@@ -165,14 +165,11 @@ static const ta_native_method ta_native_methods[TA_NATIVE_COUNT] = {
       <xsl:value-of select="'    [TA_NATIVE_' || (if ($get) then 'GET_' else 'SET_') || upper-case(translate(../@path, '.@', '_')) || '] = { &quot;' || . || '&quot;, ' || (2 * string-length(.)) || ', {' || string-join(string-to-codepoints(.) ! (string(.) || ', 0'), ', ') || '}, ' || (if ($get) then '0' else '1') || ', 0, 0, 0 },&#xA;'"/>
     </xsl:for-each>
     <xsl:text>    [TA_NATIVE_PROTO_FUNCTION_PROTOTYPE] = { "", 0, {0}, 0, 0, 0, TA_FUNCTION },
-    [TA_NATIVE_PROMISE_RESOLVE_FUNCTION] = { "", 0, {0}, 1, 0, TA_DYNAMIC, TA_PROMISE },
-    [TA_NATIVE_PROMISE_REJECT_FUNCTION] = { "", 0, {0}, 1, 0, TA_DYNAMIC, TA_PROMISE },
 </xsl:text>
-    <xsl:text>    [TA_NATIVE_ERROR_TOSTRING] = { "toString", 16, {'t',0,'o',0,'S',0,'t',0,'r',0,'i',0,'n',0,'g',0}, 0, 0, 0, TA_RECORD },
+    <xsl:for-each select="native-methods/intrinsic-object"><xsl:variable name="name" select="string(@function-name)"/><xsl:variable name="units" select="if (string-length($name) gt 0) then string-join(string-to-codepoints($name) ! (string(.) || ', 0'), ', ') else '0'"/><xsl:variable name="result" select="if (@result-kind) then 'TA_' || upper-case(@result-kind) else '0'"/><xsl:variable name="owner" select="if (@owner) then 'TA_' || upper-case(@owner) else '0'"/><xsl:value-of select="'    [TA_NATIVE_' || @name || '] = { &quot;' || $name || '&quot;, ' || (2 * string-length($name)) || ', {' || $units || '}, ' || @length || ', 0, ' || $result || ', ' || $owner || ' },&#xA;'"/></xsl:for-each><xsl:text>    [TA_NATIVE_ERROR_TOSTRING] = { "toString", 16, {'t',0,'o',0,'S',0,'t',0,'r',0,'i',0,'n',0,'g',0}, 0, 0, 0, TA_RECORD },
     [TA_NATIVE_CONSOLE_LOG] = { "log", 6, {'l',0,'o',0,'g',0}, 0, 0, 0, 0 },
     [TA_NATIVE_CONSOLE_WARN] = { "warn", 8, {'w',0,'a',0,'r',0,'n',0}, 0, 0, 0, 0 },
     [TA_NATIVE_CONSOLE_ERROR] = { "error", 10, {'e',0,'r',0,'r',0,'o',0,'r',0}, 0, 0, 0, 0 },
-    [TA_NATIVE_GET_TYPEDARRAY_TOSTRINGTAG] = { "get [Symbol.toStringTag]", 48, {'g',0,'e',0,'t',0,' ',0,'[',0,'S',0,'y',0,'m',0,'b',0,'o',0,'l',0,'.',0,'t',0,'o',0,'S',0,'t',0,'r',0,'i',0,'n',0,'g',0,'T',0,'a',0,'g',0,']',0}, 0, 0, 0, 0 },
 };
 </xsl:text>
     <!-- The methods of each owner after Object.prototype's, by id, so a member lookup reads only its owner's. -->
@@ -208,7 +205,9 @@ static const struct { uint16_t owner, first, count; } ta_native_owners[] = {
     </xsl:for-each>
     <xsl:text>};
 </xsl:text>
-    <xsl:text>static const uint8_t ta_visitor_modes[TA_NATIVE_COUNT] = {
+    <!-- A member that is another member's function object (Annex B's String.trimLeft is trimStart): its owner, its name and the other's native. --><xsl:text>static const struct { uint8_t owner; const char *name; uint16_t id; } ta_native_aliases[] = {
+</xsl:text><xsl:for-each select="member-coverage/member[@same-as]"><xsl:variable name="target" select="string(@same-as)"/><xsl:variable name="native" select="($callable-methods[@member = $target] ! ('TA_NATIVE_' || upper-case(@name)), $prototype-functions[@path = $target] ! ('TA_NATIVE_PROTO_' || upper-case(translate(@path, '.@', '_'))))[1]"/><xsl:if test="empty($native)"><xsl:message terminate="yes">same-as names no native member: <xsl:value-of select="$target"/></xsl:message></xsl:if><xsl:value-of select="'    { TA_' || upper-case(substring-before(@path, '.')) || ', &quot;' || substring-after(@path, '.') || '&quot;, ' || $native || ' },&#xA;'"/></xsl:for-each><xsl:text>};
+</xsl:text><xsl:text>static const uint8_t ta_visitor_modes[TA_NATIVE_COUNT] = {
 </xsl:text>
     <xsl:for-each select="array-visitors/method[not(@lowered = 'true')]">
       <xsl:variable name="mode" select="count(preceding-sibling::method) + 1"/>
@@ -216,14 +215,24 @@ static const struct { uint16_t owner, first, count; } ta_native_owners[] = {
     </xsl:for-each>
     <xsl:text>};
 </xsl:text>
-    <xsl:text>static const uint16_t ta_iterator_next_ids[] = {
+    <!-- The array callback methods by name, for the prescan's argument width (binding.c), and the names of the members
+         whose bytecode (builtins/array.ts, arrWide) calls back with up to four arguments (ta_note_wide_names). --><xsl:text>static const struct { const char *name; bool numeric; } ta_array_visitors[] = {
+</xsl:text><xsl:for-each select="array-visitors/method[not(@direct = 'false')]"><xsl:value-of select="'    { &quot;' || @name || '&quot;, ' || (if (@name = ('reduce', 'reduceRight')) then 'true' else 'false') || ' },&#xA;'"/></xsl:for-each><xsl:text>};
+enum { TA_ARRAY_VISITORS = sizeof ta_array_visitors / sizeof ta_array_visitors[0] };
+</xsl:text><xsl:variable name="wide-names" select="distinct-values(array-visitors/method[@direct = 'false'] ! ((substring-after(@path, '.'))[. != ''], string(@name))[1])"/><xsl:value-of select="'static const char *const ta_wide_visitor_names[] = { ' || string-join($wide-names ! ('&quot;' || . || '&quot;'), ', ') || ' };&#xA;enum { TA_WIDE_VISITOR_NAMES = sizeof ta_wide_visitor_names / sizeof ta_wide_visitor_names[0], TA_WIDE_VISITOR_LENGTHS = ' || string-join(distinct-values($wide-names ! string-length(.)) ! ('(1u &lt;&lt; ' || . || ')'), ' | ') || ' };&#xA;'"/><xsl:text>static const uint16_t ta_iterator_next_ids[] = {
 </xsl:text>
     <xsl:for-each select="native-methods/iterator">
       <xsl:value-of select="'    [TA_' || upper-case(@source) || '] = TA_NATIVE_' || upper-case(@source) || '_ITERATOR_NEXT,&#xA;'"/>
     </xsl:for-each>
     <xsl:text>};
 </xsl:text>
-    <xsl:text>static const bool ta_initial_binding[TA_NATIVE_COUNT] = {
+    <xsl:text>static const bool ta_native_restartable[TA_NATIVE_COUNT] = { false,
+</xsl:text><xsl:for-each select="native-abi/entry[@restartable = 'true']"><xsl:value-of select="'    [TA_NATIVE_' || @name || '] = true,&#xA;'"/></xsl:for-each><xsl:text>};
+</xsl:text>
+    <xsl:text>enum { TA_NATIVE_PROXY_REFUSE = 0, TA_NATIVE_PROXY_KEEP, TA_NATIVE_PROXY_ITERATOR, TA_NATIVE_PROXY_OWN };
+static const uint8_t ta_native_proxy_policy[TA_NATIVE_COUNT] = { 0,
+</xsl:text><xsl:for-each select="native-abi/entry[@proxy]"><xsl:value-of select="'    [TA_NATIVE_' || @name || '] = TA_NATIVE_PROXY_' || upper-case(@proxy) || ',&#xA;'"/></xsl:for-each><xsl:text>};
+</xsl:text><xsl:text>static const bool ta_initial_binding[TA_NATIVE_COUNT] = {
 </xsl:text>
     <!-- A constructor is a global binding only when its feature names a global-type: %TypedArray% is a constructor and no global. -->
     <xsl:for-each select="$global-functions[@global-type]"><xsl:value-of select="'    [TA_NATIVE_GLOBAL_' || upper-case(@name) || '] = true,&#xA;'"/></xsl:for-each>
@@ -324,30 +333,43 @@ static const struct { uint8_t arguments[</xsl:text><xsl:value-of select="max(was
     </xsl:for-each>
     <xsl:text>};
 </xsl:text>
-    <xsl:value-of select="'enum { TA_BASE_SIGNATURES = ' || count(wasm-signatures/signature[not(@extension)]) ||                           ', TA_ALL_SIGNATURES = ' || count(wasm-signatures/signature) ||                           ', TA_BASE_INTRINSICS = ' || count(wasm-intrinsics/intrinsic[not(@extension)]) ||                           ', TA_ALL_INTRINSICS = ' || count(wasm-intrinsics/intrinsic) || ' };&#xA;'"/>
+    <xsl:value-of select="'enum { TA_BASE_SIGNATURES = ' || count(wasm-signatures/signature[not(@extension)]) ||                           ', TA_ALL_SIGNATURES = ' || count(wasm-signatures/signature) ||                           ', TA_BASE_INTRINSICS = ' || count(wasm-intrinsics/intrinsic[not(@extension)]) ||                           ', TA_ALL_INTRINSICS = ' || (max(wasm-intrinsics/intrinsic/@id ! xs:integer(.)) + 1) || ' };&#xA;'"/>
     <xsl:text>static const struct { const char *name; const char *method; uint8_t type, native; bool preserves_intrinsics; uint8_t coerce_mask, coerce_hint[3]; } ta_intrinsics[] = {
 </xsl:text>
-    <xsl:for-each select="wasm-intrinsics/intrinsic">
+    <xsl:for-each select="wasm-intrinsics/intrinsic"><xsl:for-each select="(xs:integer((preceding-sibling::intrinsic[1]/@id, -1)[1]) + 1) to (xs:integer(@id) - 1)"><xsl:text>    { "", "", 0, 0, false, 0, {0} }, /* An id no packet's block has used yet (d-id-blocks). */
+</xsl:text></xsl:for-each>
       <xsl:value-of select="'    { &quot;' || @name || '&quot;, &quot;' || @method || '&quot;, TA_INTRINSIC_' || upper-case(translate(@type, '-', '_')) || ', ' || (if (@function-length) then 'TA_NATIVE_' || upper-case(@name) else '0') || ', ' || (if (@preserves-intrinsics='true' and not(@coerce-hint)) then 'true' else 'false') || ', ' || (if (@coerce-hint) then @coerce-mask || ', {' || string-join(for $i in 1 to 3 return (let $mask := xs:integer(@coerce-mask), $hints := tokenize(@coerce-hint), $bit := (1, 2, 4)[$i] return if ($mask idiv $bit mod 2 = 1) then 'TA_HINT_' || upper-case(if (count($hints) = 1) then $hints else $hints[count((1, 2, 4)[position() lt $i][$mask idiv . mod 2 = 1]) + 1]) else '0'), ', ') || '}' else '0, {0}') || ' },&#xA;'"/>
     </xsl:for-each>
     <xsl:text>};
 </xsl:text>
-    <xsl:value-of select="'enum { TA_HOST_PROTOCOL_VERSION = ' || host-protocol/@version || ' };&#xA;'"/>
     <xsl:text>enum ta_intrinsic {
 </xsl:text>
     <xsl:for-each select="wasm-intrinsics/intrinsic">
       <xsl:value-of select="'    TA_INTRINSIC_' || upper-case(@name) || ' = ' || @id || ',&#xA;'"/>
     </xsl:for-each>
     <xsl:text>};
+/* The privileged intrinsics (d-bc-builtins): only the built-ins' bytecode imports them, a body of a
+ * built-in's source (builtins/NAME.ts) calls one by its name, a user module's import of one is
+ * refused at prepare, and the wasm-host runtime exports none. */
 </xsl:text>
-    <xsl:text>static const uint8_t ta_static_intrinsics[TA_NATIVE_COUNT] = {
+    <xsl:variable name="privileged" select="wasm-intrinsics/intrinsic[@privileged = 'true']"/>
+    <xsl:value-of select="'enum { TA_PRIVILEGED_INTRINSICS = ' || count($privileged) || ' };&#xA;'"/>
+    <xsl:text>static const uint16_t ta_privileged_intrinsics[TA_PRIVILEGED_INTRINSICS + 1] = {
+</xsl:text>
+    <xsl:for-each select="$privileged">
+      <xsl:value-of select="'    TA_INTRINSIC_' || upper-case(@name) || ',&#xA;'"/>
+    </xsl:for-each>
+    <xsl:text>    UINT16_MAX,
+};
+</xsl:text>
+    <xsl:text>static const uint16_t ta_static_intrinsics[TA_NATIVE_COUNT] = {
 </xsl:text>
     <xsl:for-each select="$static-functions[@static-intrinsic]">
       <xsl:value-of select="'    [TA_NATIVE_STATIC_' || upper-case(translate(wasm:static-path(@path), '.', '_')) || '] = TA_INTRINSIC_' || upper-case(@static-intrinsic) || ',&#xA;'"/>
     </xsl:for-each>
     <xsl:text>};
 </xsl:text>
-    <xsl:text>static const struct { const char *name; uint8_t owner, intrinsic, result; } ta_builtin_members[] = {
+    <xsl:text>static const struct { const char *name; uint8_t owner; uint16_t intrinsic; uint8_t result; } ta_builtin_members[] = {
 </xsl:text>
     <xsl:for-each select="wasm-intrinsics/intrinsic[@member]">
       <xsl:variable name="owner" select="upper-case(replace(substring-before(@member, '.'), '^Weak', 'Weak_'))"/>
@@ -362,11 +384,11 @@ static const struct { uint8_t arguments[</xsl:text><xsl:value-of select="max(was
       <xsl:value-of select="'    [' || wasm:opcode(@name, $instruction-names) || '] = true,&#xA;'"/>
     </xsl:for-each>
     <xsl:text>};
-/* The token compiler finds an operator by its text, the lowering from the tree by its grammar symbol. */
-static const struct { const char *text; uint8_t opcode, precedence; uint16_t symbol; } ta_binary_operators[] = {
+/* The lowering from the tree finds a binary operator by its grammar symbol (instanceof has a lowering of its own). */
+static const struct { const char *text; uint8_t opcode; uint16_t symbol; } ta_binary_operators[] = {
 </xsl:text>
-    <xsl:for-each select="operators/binary">
-      <xsl:value-of select="'    { &quot;' || replace(@text, '\?', '\\?') || '&quot;, ' || wasm:opcode(@opcode, $instruction-names) || ', ' || @precedence || ', ' || wasm:symbol(@text) || ' },&#xA;'"/>
+    <xsl:for-each select="operators/binary[@text != 'instanceof']">
+      <xsl:value-of select="'    { &quot;' || replace(@text, '\?', '\\?') || '&quot;, ' || wasm:opcode(@opcode, $instruction-names) || ', ' || wasm:symbol(@text) || ' },&#xA;'"/>
     </xsl:for-each>
     <xsl:text>};
 static const struct { const char *text; uint8_t opcode; uint16_t symbol; } ta_assignment_operators[] = {

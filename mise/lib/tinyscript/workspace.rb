@@ -116,7 +116,7 @@ module Tinyscript
                else git.commit(reference)
                end
       directory = @repository.parent.join("cg-#{commit}")
-      unless directory.join('tinyscript/Makefile').file?
+      unless directory.join('tinyscript/spec/tinyscript.xml').file?
         FileUtils.mkdir_p(directory)
         Workspace.export(git, commit, directory, Checks::PROJECTS)
       end
@@ -234,10 +234,29 @@ module Tinyscript
         JUNK.any? { |pattern| parts.last.match?(pattern) } ||
           (parts[0...-1].include?('build') && git.entry(@base, path).nil?)
       end
-      return if junk.empty?
+      unless junk.empty?
+        raise Failed, "refusing files that look like leftovers or build outputs:\n#{junk.map { |path| "  #{path}" }.join("\n")}\n" \
+                      'remove them from the workspace, or leave them out of the paths you land'
+      end
 
-      raise Failed, "refusing files that look like leftovers or build outputs:\n#{junk.map { |path| "  #{path}" }.join("\n")}\n" \
-                    'remove them from the workspace, or leave them out of the paths you land'
+      refuse_conflicts(change)
+    end
+
+    # The markers a three-way merge leaves (`--refresh` writes them with the
+    # labels workspace and origin): a file that holds one was never resolved.
+    CONFLICT = /^(<{7}|>{7})( |$)/
+
+    def refuse_conflicts(change)
+      marked = change.select do |path, entry|
+        next false unless entry
+        before = git.entry(@base, path)
+        text = entry.content.b
+        text.match?(CONFLICT) && !(before && before.content.b.match?(CONFLICT))
+      end.keys
+      return if marked.empty?
+
+      raise Failed, "refusing files with merge conflict markers:\n#{marked.map { |path| "  #{path}" }.join("\n")}\n" \
+                    'resolve the conflicts in the workspace (keep both sides where both changed), and land again'
     end
 
     # The specification as the workspace's updates make it from its base;
@@ -258,7 +277,7 @@ module Tinyscript
     # changed it too (conflict markers, reported, where both did); the
     # specification is target's with the updates applied again (none after
     # a landing: `landed`, the updates it holds, are gone; one written while
-    # it ran stays), and README.md's table is generated again.
+    # it ran stays), and PLAN.md's table is generated again.
     # Answers the paths left in conflict.
     def rebase!(target, landed: false)
       old = @base
@@ -267,7 +286,7 @@ module Tinyscript
       # Only the updates that landed: one written while the land ran stays.
       landed.each { |file| file.delete if file.exist? } if landed
       git.changed_paths(old, target).each do |path|
-        next if [Spec::DOCUMENT, Spec::README].include?(path)
+        next if [Spec::DOCUMENT, Spec::PLAN].include?(path)
 
         conflicts << path unless move_file(path, old, target)
       end
@@ -277,7 +296,7 @@ module Tinyscript
       rescue Spec::Failed => e
         conflicts << "#{Spec::DOCUMENT} (#{e.message})"
       end
-      conflicts << Spec::README unless move_readme(old, target)
+      conflicts << Spec::PLAN unless move_plan(old, target)
       @base = target
       save
       conflicts
@@ -301,17 +320,17 @@ module Tinyscript
       true
     end
 
-    def move_readme(old, target)
-      ours = read(Spec::README)
-      before = Spec.without_table(git.entry(old, Spec::README).content)
-      after = Spec.without_table(git.entry(target, Spec::README).content)
+    def move_plan(old, target)
+      ours = read(Spec::PLAN)
+      before = Spec.without_table(git.entry(old, Spec::PLAN).content)
+      after = Spec.without_table(git.entry(target, Spec::PLAN).content)
       mine = Spec.without_table(ours.content)
       merged, conflicts = if mine == before then [after, 0]
                           elsif mine == after then [mine, 0]
                           else git.merge_contents(mine, before, after, ['workspace', 'base', 'origin'])
                           end
       table = Spec.table(read(Spec::DOCUMENT).content, sxml: Tinyscript.sxml(self))
-      write(Spec::README, Git::Entry.new(Spec.with_table(merged, table), ours.mode))
+      write(Spec::PLAN, Git::Entry.new(Spec.with_table(merged, table), ours.mode))
       conflicts.zero?
     end
   end

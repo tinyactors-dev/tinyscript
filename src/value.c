@@ -95,7 +95,9 @@ const ta_binary64 *ta_boxed_primitive(const ta_tinyscript_executor *state, ta_bi
     if (ta_tag_kind(receiver.bits) != TA_RECORD) return NULL;
     const ta_object *object = ta_object_at(state, ta_unpack_scalar(receiver), TA_OBJECT_RECORD);
     if (!object || !object->value.ordinary.boxed || object->value.ordinary.brand == TA_BRAND_DATE ||
-        object->value.ordinary.brand == TA_BRAND_COLLECTION || object->value.ordinary.brand == TA_BRAND_FINALIZATION) return NULL;
+        object->value.ordinary.brand == TA_BRAND_COLLECTION || object->value.ordinary.brand == TA_BRAND_FINALIZATION ||
+        object->value.ordinary.brand == TA_BRAND_ITERATOR_HELPER || object->value.ordinary.brand == TA_BRAND_INTL ||
+        object->value.ordinary.brand == TA_BRAND_DISPOSABLE || object->value.ordinary.brand == TA_BRAND_ASYNC_DISPOSABLE) return NULL;
     return &((const ta_boxed_record *)object->value.ordinary.record)->primitive;
 }
 
@@ -135,6 +137,96 @@ static bool ta_regexp_record_text(ta_tinyscript_executor *state, const ta_record
     return true;
 }
 
+/* Whether the method of the key found on value's chain is the native id. */
+static bool ta_chain_native(const ta_tinyscript_executor *state, ta_binary64 value, unsigned id)
+{
+    ta_key key = ta_native_key(id);
+    ta_binary64 raw = {.bits = ta_tag_prefix(TA_VOID)};
+    ta_chain_lookup(state, (ta_key_query){value, &key}, &raw.bits);
+    /* A guest realm's toString, valueOf or join is the built-in: on a callable or an array it throws
+     * nothing, so it answers the same in any realm. */
+    return ta_realm_native_target(state, raw).bits == ta_pack_value(TA_NATIVE, id).bits;
+}
+
+/* Whether ToPrimitive of an array or a function runs only the built-in methods this file answers
+ * for: no @@toPrimitive on its chain, the built-in valueOf unless the hint is string (OrdinaryToPrimitive
+ * tries it first otherwise), the built-in toString, and for an array the built-in join that its toString
+ * calls. The operators run a method of the program's on a guest frame (ta_guest_conversion); a native
+ * that meets one refuses it (ta_builtin_conversion): a native calls no guest code. */
+static bool ta_conversion_methods(const ta_tinyscript_executor *state, ta_binary64 value, ta_primitive_hint hint)
+{
+    bool array = ta_tag_kind(value.bits) == TA_ARRAY;
+    if ((!array && !ta_callable(value)) || ta_proxy_object(state, value)) return true; /* A Proxy: ta_proxy_primitive. */
+    const ta_array *elements = array ? ta_array_at(state, ta_unpack_scalar(value)) : NULL;
+    const ta_hot_state *hot = ta_hot_view(state);
+    /* An index getter of its own or of an array on its chain (Array.prototype) is guest code in join
+     * (builtins/array.ts): an accessor under a name marks an array too. */
+    for (ta_binary64 holder = value; elements && hot->has_guest_accessors && ta_tag_kind(holder.bits) == TA_ARRAY; holder = ta_parent_ref(state, holder)) {
+        const ta_array *held = ta_array_at(state, ta_unpack_scalar(holder));
+        if (!held || held->has_own_accessors) return false;
+    }
+    if (elements && elements->elements.dense && !elements->elements.properties && hot->array_methods.epoch == hot->field_epoch &&
+        hot->array_methods.parent == ta_array_parent(state, elements))
+        return hint == TA_HINT_STRING ? hot->array_methods.string : hot->array_methods.other;
+    ta_key special = ta_protocol_key(TA_WELL_KNOWN_TOPRIMITIVE);
+    uint64_t exotic = ta_tag_prefix(TA_VOID);
+    ta_chain_lookup(state, (ta_key_query){value, &special}, &exotic);
+    return (ta_tag_kind(exotic) == TA_VOID || ta_tag_kind(exotic) == TA_NULL) &&
+        (hint == TA_HINT_STRING || ta_chain_native(state, value, TA_NATIVE_VALUEOF)) &&
+        ta_chain_native(state, value, array ? TA_NATIVE_PROTO_ARRAY_TOSTRING : TA_NATIVE_PROTO_FUNCTION_TOSTRING) &&
+        (!array || ta_chain_native(state, value, TA_NATIVE_PROTO_ARRAY_JOIN));
+}
+
+/* Whether the method of the key found on value's chain is guest code: a function or an accessor (a
+ * Proxy met on the chain is one). */
+static bool ta_chain_guest(const ta_tinyscript_executor *state, ta_binary64 value, ta_key key)
+{
+    uint64_t raw = ta_tag_prefix(TA_VOID);
+    ta_chain_lookup(state, (ta_key_query){value, &key}, &raw);
+    return ta_tag_kind(raw) == TA_FUNCTION || ta_tag_kind(raw) == TA_ACCESSOR;
+}
+
+bool ta_text_guest(const ta_tinyscript_executor *state, ta_binary64 value)
+{
+    uint8_t kind = ta_tag_kind(value.bits);
+    if (!ta_object_type(kind)) return false;
+    if (ta_proxy_object(state, value)) return true;
+    if (kind == TA_ARRAY || ta_callable(value)) {
+        if (!ta_conversion_methods(state, value, TA_HINT_STRING)) return true;
+        const ta_array *array = kind == TA_ARRAY ? ta_array_at(state, ta_unpack_scalar(value)) : NULL;
+        for (uint32_t i = 0; array && array->elements.dense && i < array->elements.size && i < array->length; ++i)
+            if (ta_object_type(ta_tag_kind(array->elements.values[i]))) return true;
+        return false;
+    }
+    return ta_chain_guest(state, value, ta_protocol_key(TA_WELL_KNOWN_TOPRIMITIVE)) ||
+        ta_chain_guest(state, value, ta_native_key(TA_NATIVE_TOSTRING)) || ta_chain_guest(state, value, ta_native_key(TA_NATIVE_VALUEOF));
+}
+
+bool ta_elements_text_guest(const ta_tinyscript_executor *state, const ta_array *array)
+{
+    if (!array || !array->elements.dense) return false;
+    const uint64_t *values = array->elements.values;
+    uint32_t count = array->elements.size < array->length ? array->elements.size : array->length;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t kind = ta_tag_kind(values[i]);
+        if (kind != TA_STRING && kind != TA_NUMBER && ta_text_guest(state, (ta_binary64){.bits = values[i]})) return true;
+    }
+    return false;
+}
+
+/* ta_conversion_methods, and for an array no element whose ToString in its join is guest code. */
+static bool ta_conversion_builtin(const ta_tinyscript_executor *state, ta_binary64 value, ta_primitive_hint hint)
+{
+    if (!ta_conversion_methods(state, value, hint)) return false;
+    if (ta_tag_kind(value.bits) != TA_ARRAY || ta_proxy_object(state, value)) return true;
+    return !ta_elements_text_guest(state, ta_array_at(state, ta_unpack_scalar(value)));
+}
+
+bool ta_guest_conversion(const ta_tinyscript_executor *state, ta_binary64 value)
+{
+    return !ta_conversion_builtin(state, value, TA_HINT_DEFAULT);
+}
+
 /* A failed ta_record_primitive traps, unless it refused a guest conversion method by name or a
  * native method threw (Date.prototype.valueOf on an object that is no Date). */
 static bool ta_primitive_refused(ta_tinyscript_executor *state)
@@ -142,12 +234,76 @@ static bool ta_primitive_refused(ta_tinyscript_executor *state)
     return state->hot.status == TA_TINYSCRIPT_UNSUPPORTED || state->hot.pending_error ? false : ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
 }
 
+/* A conversion that needs guest code, met by a native: the primitive a restartable native's journal
+ * logged for it at the cursor, or the request for it, which unwinds the native's C call to the replay
+ * driver (d-native-coercion-replay); for any other native, refused. The journal's object must be
+ * this one: a native whose replay meets other objects is not deterministic. Exotic: the conversion
+ * is the object's @@toPrimitive, else its valueOf or toString. */
+typedef struct { ta_binary64 object; ta_primitive_hint hint; bool exotic; } ta_replayed_conversion;
+
+static bool ta_primitive_replayed(ta_tinyscript_executor *state, const ta_replayed_conversion *conversion, ta_binary64 *result)
+{
+    const char *reason = conversion->exotic ? "converting an object whose Symbol.toPrimitive is guest code, where no guest frame runs it" :
+        "converting an object whose conversion method is guest code, where no guest frame runs it";
+    ta_replay *replay = state->replay;
+    if (replay == NULL) return ta_unsupported(state, reason);
+    ta_binary64 object = conversion->object;
+    if (replay->cursor < replay->logged) {
+        const ta_array *journal = ta_array_at(state, replay->journal);
+        uint32_t at = replay->first + 2u * replay->cursor++;
+        if (journal == NULL || journal->elements.values[at] != object.bits) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+        result->bits = journal->elements.values[at + 1];
+        return true;
+    }
+    if (replay->closed) return ta_unsupported(state, reason);
+    replay->requested = true;
+    replay->object = object;
+    replay->hint = (uint8_t)conversion->hint;
+    replay->exotic = conversion->exotic;
+    return ta_unsupported(state, reason);
+}
+
+/* ToPrimitive of an array or a function: its built-in conversion leaves *value as it is, for the
+ * caller's text; one that runs guest code is replayed as a record's is, *value then its primitive. */
+static bool ta_builtin_conversion(ta_tinyscript_executor *state, ta_binary64 *value, ta_primitive_hint hint)
+{
+    const ta_array *array = ta_tag_kind(value->bits) == TA_ARRAY ? ta_array_at(state, ta_unpack_scalar(*value)) : NULL;
+    ta_hot_state *hot = ta_hot(state);
+    if (array && array->elements.dense && !array->elements.properties && !ta_proxy_object(state, *value) &&
+        (hot->array_methods.epoch != hot->field_epoch || hot->array_methods.parent != ta_array_parent(state, array))) {
+        /* Its prototype's conversion methods, remembered for the arrays that inherit from it. */
+        hot->array_methods.epoch = 0;
+        bool string = ta_conversion_methods(state, *value, TA_HINT_STRING), other = ta_conversion_methods(state, *value, TA_HINT_DEFAULT);
+        hot->array_methods.string = string;
+        hot->array_methods.other = other;
+        hot->array_methods.parent = ta_array_parent(state, array);
+        hot->array_methods.epoch = hot->field_epoch;
+    }
+    if (ta_conversion_builtin(state, *value, hint)) return true;
+    ta_key special = ta_protocol_key(TA_WELL_KNOWN_TOPRIMITIVE);
+    uint64_t exotic = ta_tag_prefix(TA_VOID);
+    ta_chain_lookup(state, (ta_key_query){*value, &special}, &exotic);
+    bool exotic_method = ta_tag_kind(exotic) != TA_VOID && ta_tag_kind(exotic) != TA_NULL;
+    return ta_primitive_replayed(state, &(ta_replayed_conversion){*value, hint, exotic_method}, value);
+}
+
+/* A guest realm's function object for a built-in conversion method, as the built-in where running it
+ * here is not observable: in the running realm, or Object.prototype's toString and valueOf, which
+ * throw nothing on an object. Any other method word as it is. */
+static uint64_t ta_conversion_native(const ta_tinyscript_executor *state, uint64_t method)
+{
+    ta_binary64 found = {.bits = method}, target = ta_realm_native_target(state, found);
+    if (target.bits == method) return method;
+    bool generic = target.bits == ta_pack_value(TA_NATIVE, TA_NATIVE_TOSTRING).bits || target.bits == ta_pack_value(TA_NATIVE, TA_NATIVE_VALUEOF).bits;
+    return generic || ta_running_native(state, found).bits == target.bits ? target.bits : method;
+}
+
 /* ToPrimitive by @@toPrimitive (exotic) or, else, OrdinaryToPrimitive, when the methods are natives. */
 static bool ta_primitive_by_methods(ta_tinyscript_executor *state, ta_primitive_call call)
 {
     const ta_record *record = call.record;
     ta_primitive_hint hint = call.hint;
-    uint64_t method = call.method;
+    uint64_t method = ta_conversion_native(state, call.method);
     ta_binary64 *result = call.result;
     bool exotic = method != ta_tag_prefix(TA_VOID) && method != ta_tag_prefix(TA_NULL);
     if (exotic && method == ta_pack_value(TA_NATIVE, TA_NATIVE_PROTO_DATE_TOPRIMITIVE).bits) {
@@ -160,14 +316,15 @@ static bool ta_primitive_by_methods(ta_tinyscript_executor *state, ta_primitive_
             unsigned id = ((hint == TA_HINT_STRING) != (attempt != 0)) ? TA_NATIVE_TOSTRING : TA_NATIVE_VALUEOF;
             ta_key name = ta_native_key(id);
             if (!ta_record_lookup(state, (ta_record_key){record, &name}, &method)) continue;
+            method = ta_conversion_native(state, method);
             /* A guest method is called on a guest frame: a native conversion that skipped it would
              * answer without the object's own valueOf or toString, so it is refused instead. */
             if (ta_tag_kind(method) == TA_FUNCTION || ta_tag_kind(method) == TA_ACCESSOR)
-                return ta_unsupported(state, "converting an object whose conversion method is guest code, where no guest frame runs it");
+                return ta_primitive_replayed(state, &(ta_replayed_conversion){ta_pack_value(TA_RECORD, record->identity), hint, false}, result);
             if (ta_tag_kind(method) != TA_NATIVE) continue;
         } else if (ta_tag_kind(method) == TA_FUNCTION || ta_tag_kind(method) == TA_ACCESSOR)
             /* @@toPrimitive is guest code, refused as a guest valueOf or toString is. */
-            return ta_unsupported(state, "converting an object whose Symbol.toPrimitive is guest code, where no guest frame runs it");
+            return ta_primitive_replayed(state, &(ta_replayed_conversion){ta_pack_value(TA_RECORD, record->identity), hint, true}, result);
         else if (ta_tag_kind(method) != TA_NATIVE) /* GetMethod (7.3.11): a value that is not callable. */
             return ta_language_error(state, TA_ERROR_TYPEERROR, "Symbol.toPrimitive is not a function");
         switch ((uint32_t)method) {
@@ -203,10 +360,34 @@ static bool ta_primitive_by_methods(ta_tinyscript_executor *state, ta_primitive_
                 *result = ta_pack_value(TA_BOOLEAN, stored && ((uint32_t)method != TA_NATIVE_PROPERTYISENUMERABLE || !stored->hidden));
                 return true;
             }
-            default: return false;
+            default:
+                if (ta_temporal_native((uint32_t)method)) return ta_temporal_primitive(state, &(ta_primitive_call){record, hint, method, result});
+                return false;
         }
     }
     return false;
+}
+
+/* ToPrimitive that ta_primitive_by_methods left with no value, status or error: neither method
+ * callable is a TypeError (OrdinaryToPrimitive, 7.1.1.1 step 6); a method that converts nothing here
+ * (a native such as URL.prototype.toString) is called on a restartable native's replay driver, as a
+ * guest one is, *value then its primitive; any other native refuses it. */
+static bool ta_primitive_unconverted(ta_tinyscript_executor *state, const ta_primitive_call *call)
+{
+    const ta_record *record = call->record;
+    uint32_t status = state->hot.status;
+    if (state->hot.pending_error || status == TA_TINYSCRIPT_UNSUPPORTED || status == TA_TINYSCRIPT_TRAP || status == TA_TINYSCRIPT_LIMIT)
+        return false;
+    for (unsigned id = TA_NATIVE_TOSTRING, attempt = 0; attempt < 2; ++attempt, id = TA_NATIVE_VALUEOF) {
+        ta_key name = ta_native_key(id);
+        uint64_t method = ta_tag_prefix(TA_VOID);
+        /* Object.prototype.valueOf answers the object itself, which OrdinaryToPrimitive passes over. */
+        if (ta_record_lookup(state, (ta_record_key){record, &name}, &method) && ta_callable((ta_binary64){.bits = method}) &&
+            method != ta_pack_value(TA_NATIVE, TA_NATIVE_VALUEOF).bits)
+            return ta_primitive_replayed(state, &(ta_replayed_conversion){ta_pack_value(TA_RECORD, record->identity),
+                call->hint == TA_HINT_TEXT ? TA_HINT_STRING : call->hint, false}, call->result);
+    }
+    return ta_language_error(state, TA_ERROR_TYPEERROR, "Cannot convert object to primitive value");
 }
 
 bool ta_record_primitive(ta_tinyscript_executor *state, ta_binary64 *value, ta_primitive_hint hint)
@@ -216,7 +397,8 @@ bool ta_record_primitive(ta_tinyscript_executor *state, ta_binary64 *value, ta_p
     ta_key special = ta_protocol_key(TA_WELL_KNOWN_TOPRIMITIVE);
     uint64_t method = ta_tag_prefix(TA_VOID);
     ta_record_lookup(state, (ta_record_key){record, &special}, &method);
-    return ta_primitive_by_methods(state, (ta_primitive_call){record, hint, method, value});
+    ta_primitive_call call = {record, hint, method, value};
+    return ta_primitive_by_methods(state, call) || ta_primitive_unconverted(state, &call);
 }
 
 bool ta_ordinary_primitive(ta_tinyscript_executor *state, ta_binary64 *value, ta_primitive_hint hint)
@@ -224,17 +406,8 @@ bool ta_ordinary_primitive(ta_tinyscript_executor *state, ta_binary64 *value, ta
     if (ta_tag_kind(value->bits) != TA_RECORD) return ta_binary_primitive(state, value, hint);
     const ta_record *record = ta_record_at(state, ta_unpack_scalar(*value));
     if (!record) return false;
-    if (!ta_primitive_by_methods(state, (ta_primitive_call){record, hint, ta_tag_prefix(TA_VOID), value})) {
-        if (state->hot.status == TA_TINYSCRIPT_UNSUPPORTED || state->hot.pending_error) return false;
-        /* OrdinaryToPrimitive: neither method callable is a TypeError; a native that converts nothing here is refused. */
-        for (unsigned id = TA_NATIVE_TOSTRING, attempt = 0; attempt < 2; ++attempt, id = TA_NATIVE_VALUEOF) {
-            ta_key name = ta_native_key(id);
-            uint64_t method = ta_tag_prefix(TA_VOID);
-            if (ta_record_lookup(state, (ta_record_key){record, &name}, &method) && ta_callable((ta_binary64){.bits = method}))
-                return ta_unsupported(state, "an object converted by its own toString or valueOf");
-        }
-        return ta_language_error(state, TA_ERROR_TYPEERROR, "Cannot convert object to primitive value");
-    }
+    ta_primitive_call call = {record, hint, ta_tag_prefix(TA_VOID), value};
+    if (!ta_primitive_by_methods(state, call)) return ta_primitive_unconverted(state, &call);
     uint8_t kind = ta_tag_kind(value->bits);
     if (kind != TA_OBJECT_TAG_TEXT && kind != TA_ERROR_TEXT && kind != TA_BOXED_PRIMITIVE_TEXT) return true;
     if (!ta_value_string(state, *value)) return false;
@@ -245,7 +418,9 @@ bool ta_ordinary_primitive(ta_tinyscript_executor *state, ta_binary64 *value, ta
 /* BuiltinBrand and @@toStringTag are distinct. Map, Symbol and iterator
  * prototypes supply their own tag before a change to Object.prototype can
  * be observed; ordinary objects and arrays consult their actual chain. */
-bool ta_write_object_tag(ta_tinyscript_executor *state, ta_binary64 receiver, ta_writer *writer)
+/* An object's builtin tag (20.1.3.6 steps 4 to 14, the name before @@toStringTag), with *custom the
+ * value of @@toStringTag its chain holds (undefined for none): NULL where the kind has no tag. */
+static const char *ta_builtin_tag(ta_tinyscript_executor *state, ta_binary64 receiver, uint64_t *found)
 {
     uint8_t kind = ta_tag_kind(receiver.bits);
     double ref = ta_unpack_scalar(receiver);
@@ -255,12 +430,11 @@ bool ta_write_object_tag(ta_tinyscript_executor *state, ta_binary64 receiver, ta
     switch (kind) {
         case TA_RECORD: {
             const ta_object *object = ta_object_at(state, ref, TA_OBJECT_RECORD);
-            if (!object) return false;
+            if (!object) return NULL;
             ta_record_lookup(state, (ta_record_key){object->value.ordinary.record, &key}, &custom);
             name = object->value.ordinary.error ? "Error" : object->value.ordinary.regexp ? "RegExp" :
                 object->value.ordinary.brand == TA_BRAND_ARGUMENTS ? "Arguments" :
-                object->value.ordinary.brand == TA_BRAND_DATE ? "Date" :
-                object->value.ordinary.brand == TA_BRAND_UINT8ARRAY ? ta_typedarray_name(object->value.ordinary.record) : "Object";
+                object->value.ordinary.brand == TA_BRAND_DATE ? "Date" : "Object"; /* A typed array's name is its getter's. */
             if (object->value.ordinary.boxed && object->value.ordinary.brand == TA_BRAND_NONE) {
                 uint8_t primitive = ta_tag_kind(((const ta_boxed_record *)object->value.ordinary.record)->primitive.bits);
                 if (primitive == TA_BOOLEAN) name = "Boolean";
@@ -271,14 +445,14 @@ bool ta_write_object_tag(ta_tinyscript_executor *state, ta_binary64 receiver, ta
         }
         case TA_ARRAY: {
             const ta_array *array = ta_array_at(state, ref);
-            if (!array) return false;
+            if (!array) return NULL;
             ta_array_lookup(state, (ta_array_key){array, &key}, &custom);
             name = "Array";
             break;
         }
         case TA_ITERATOR: {
             const ta_object *object = ta_iterator_object(state, ref);
-            if (!object) return false;
+            if (!object) return NULL;
             const ta_iterator *it = object->value.iterator;
             uint32_t record = it->properties ? it->properties : state->hot.well_known[TA_WELL_KNOWN_ITERATOR_SPECIES + ta_iterator_family(it)];
             if (record) {
@@ -303,11 +477,11 @@ bool ta_write_object_tag(ta_tinyscript_executor *state, ta_binary64 receiver, ta
                 prototype ? "Object" : kind == TA_SYMBOL ? "Symbol" : "BigInt";
             break;
         }
-        case TA_WEAK_REF: name = "WeakRef"; break;
-        case TA_MAP: name = "Map"; break;
-        case TA_SET: name = "Set"; break;
-        case TA_WEAK_MAP: name = "WeakMap"; break;
-        case TA_WEAK_SET: name = "WeakSet"; break;
+        /* No builtin tag of their own (20.1.3.6): the name is their prototype's @@toStringTag. */
+        case TA_WEAK_REF: case TA_MAP: case TA_SET: case TA_WEAK_MAP: case TA_WEAK_SET:
+            ta_chain_lookup(state, (ta_key_query){receiver, &key}, &custom);
+            name = "Object";
+            break;
         case TA_NAMESPACE: custom = ta_pack_value(TA_STRING, TA_FIELD_MODULE).bits; name = "Module"; break;
         case TA_FUNCTION: {
             /* A generator's or an async function's prototype carries its tag (GeneratorFunction,
@@ -316,11 +490,11 @@ bool ta_write_object_tag(ta_tinyscript_executor *state, ta_binary64 receiver, ta
             uint8_t callable = ta_function_info(state, receiver).callable_kind;
             if (callable == TA_JS_GENERATOR || callable == TA_JS_ASYNC || callable == TA_JS_ASYNC_GENERATOR) {
                 ta_binary64 properties = receiver;
-                if (!ta_function_properties(state, &properties)) return false;
+                if (!ta_function_properties(state, &properties)) return NULL;
                 const ta_object *object = ta_object_at(state, ta_unpack_scalar(properties), TA_OBJECT_RECORD);
-                if (!object) return false;
+                if (!object) return NULL;
                 ta_record_lookup(state, (ta_record_key){object->value.ordinary.record, &key}, &custom);
-            } else ta_record_lookup(state, (ta_record_key){state->hot.root, &key}, &custom);
+            } else ta_chain_lookup(state, (ta_key_query){receiver, &key}, &custom); /* Its own, then its chain's. */
             name = "Function";
             break;
         }
@@ -328,8 +502,44 @@ bool ta_write_object_tag(ta_tinyscript_executor *state, ta_binary64 receiver, ta
             ta_record_lookup(state, (ta_record_key){state->hot.root, &key}, &custom);
             switch (kind) {
                 case TA_NATIVE: name = "Function"; break;
-                default: return false;
+                default: return NULL;
             }
+    }
+    *found = custom;
+    return name;
+}
+
+bool ta_write_object_tag(ta_tinyscript_executor *state, ta_binary64 receiver, ta_writer *writer)
+{
+    uint8_t kind = ta_tag_kind(receiver.bits);
+    uint64_t custom;
+    const char *name = ta_builtin_tag(state, receiver, &custom);
+    if (!name) return false;
+    if (ta_tag_kind(custom) == TA_ACCESSOR) {
+        /* %TypedArray%.prototype's getter answers a typed array's name, and undefined for any other
+         * receiver, whose builtin tag name is.
+         * Iterator.prototype's answers "Iterator" for every receiver. Any other accessor runs its
+         * getter on ToObject(this) via replay (20.1.3.6). */
+        ta_accessor_descriptor pair;
+        if (!ta_accessor_pair(state, custom, &pair)) return false;
+        if (pair.get.bits == ta_pack_value(TA_NATIVE, TA_NATIVE_GET_ITERATOR_TOSTRINGTAG).bits) {
+            name = "Iterator";
+            custom = ta_tag_prefix(TA_VOID);
+        } else if (pair.get.bits == ta_pack_value(TA_NATIVE, TA_NATIVE_GET_TYPEDARRAY_TOSTRINGTAG).bits) {
+            custom = ta_tag_prefix(TA_VOID);
+            const ta_object *object = kind == TA_RECORD ? ta_object_at(state, ta_unpack_scalar(receiver), TA_OBJECT_RECORD) : NULL;
+            if (object && object->value.ordinary.brand == TA_BRAND_UINT8ARRAY) name = ta_typedarray_name(object->value.ordinary.record);
+        } else {
+            ta_binary64 target = receiver;
+            if (!ta_object_type(kind)) {
+                if (!ta_box_object(state, receiver, TA_BOX_TO_OBJECT)) return false;
+                target = ta_pop_slot(state);
+            }
+            ta_binary64 got = ta_pack_value(TA_VOID, 0);
+            if (!ta_replay_getter(state, &(ta_getter_read){custom, target, "an @@toStringTag accessor, whose getter is not run here"}, &got))
+                return false;
+            custom = got.bits;
+        }
     }
     ta_write_ascii_units(writer, ta_text("[object "));
     if (ta_tag_kind(custom) == TA_STRING) {
@@ -344,6 +554,7 @@ bool ta_write_object_tag(ta_tinyscript_executor *state, ta_binary64 receiver, ta
 static bool ta_write_callable_text(ta_tinyscript_executor *state, ta_binary64 receiver, ta_writer *writer)
 {
     ta_bytes name = {0};
+    receiver = ta_realm_native_target(state, receiver); /* A guest realm's built-in reads as the built-in. */
     if (ta_tag_kind(receiver.bits) == TA_NATIVE) {
         uint32_t id = (uint32_t)receiver.bits;
         if (!id || id >= TA_NATIVE_COUNT) return false;
@@ -432,8 +643,7 @@ bool ta_finish_string(ta_tinyscript_executor *state, ta_buffer *storage, size_t 
     }
     if (storage->length / 2 > INT32_MAX) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
     ta_heap_room_keep(&state->hot.managed, storage);
-    storage->capacity = storage->length;
-    return ta_store_object(state, (ta_object){.kind = TA_OBJECT_STRING, .value.string = {storage, storage->length}});
+    return ta_store_object(state, ta_flat_string(storage->data, (uint32_t)storage->length));
 }
 
 /* A Number's text, at most 25 units, made at its size: written into the free arena's room for an
@@ -443,25 +653,28 @@ static bool ta_number_string(ta_tinyscript_executor *state, double number)
     uint8_t digits[32];
     size_t length = ta_number_ascii(number, digits);
     if (length == 1) return ta_push(state, (double)INT32_MIN + 1 + digits[0]);
-    ta_arena *arena = &state->hot.managed;
-    ta_buffer *storage = ta_allocate(arena, sizeof *storage, _Alignof(ta_buffer));
-    uint8_t *units = storage ? ta_allocate(arena, 2 * length, 1) : NULL;
+    uint8_t *units = ta_allocate(&state->hot.managed, 2 * length, 1);
     if (!units) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
     for (size_t i = 0; i < length; ++i) {
         units[2 * i] = digits[i];
         units[2 * i + 1] = 0;
     }
-    *storage = (ta_buffer){units, 2 * length, 2 * length};
-    return ta_store_object(state, (ta_object){.kind = TA_OBJECT_STRING, .value.string = {storage, 2 * length}});
+    return ta_store_object(state, ta_flat_string(units, (uint32_t)(2 * length)));
 }
 
 /* ToPrimitive of a proxy reads @@toPrimitive, toString and valueOf through its traps, which run as
- * guest code that no conversion here can call: refused, where its tag would otherwise answer. */
-static bool ta_proxy_converted(ta_tinyscript_executor *state, ta_binary64 value)
+ * guest code: a restartable native's replay converts it in bytecode (builtins/object.ts's
+ * p6rToPrimitive) and *value becomes its primitive; any other native refuses it. A callable proxy
+ * without a get trap reads its function target's methods, and Function.prototype.toString of a proxy
+ * is NativeFunction text, which its tag answers: *value stays. */
+static bool ta_proxy_primitive(ta_tinyscript_executor *state, ta_binary64 *value, ta_primitive_hint hint)
 {
-    uint8_t kind = ta_tag_kind(value.bits);
-    return (kind == TA_PROXY || kind == TA_FUNCTION) && ta_proxy_object(state, value) &&
-        !ta_unsupported(state, "converting a Proxy to a primitive (its methods are read through its traps)");
+    uint8_t kind = ta_tag_kind(value->bits);
+    if ((kind != TA_PROXY && kind != TA_FUNCTION) || !ta_proxy_object(state, *value)) return true;
+    bool untrapped = false;
+    if (kind == TA_FUNCTION && !ta_proxy_untrapped_get(state, *value, &untrapped)) return false;
+    if (untrapped) return true;
+    return ta_primitive_replayed(state, &(ta_replayed_conversion){*value, hint == TA_HINT_TEXT ? TA_HINT_STRING : hint, false}, value);
 }
 
 /* Write UTF-16 once into the free arena. Array traversal frames grow
@@ -471,21 +684,42 @@ static __attribute__((noinline)) bool ta_value_text(ta_tinyscript_executor *stat
     if (ta_tag_kind(value.bits) == TA_NUMBER) return ta_number_string(state, ta_unpack_scalar(value));
     ta_arena *arena = &state->hot.managed;
     size_t before = arena->used;
-    ta_buffer *storage = ta_allocate(arena, sizeof *storage, _Alignof(ta_buffer));
-    if (!storage) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
     size_t room = arena->capacity - arena->used;
-    *storage = (ta_buffer){arena->data + arena->used, room, 0};
+    ta_buffer storage_value = {arena->data + arena->used, room, 0};
+    ta_buffer *storage = &storage_value;
     ta_binary64 original = value;
+    /* A restartable native's journal position: writing again converts the same objects again, so it
+     * reads the primitives the first writing logged rather than ask for each a second time. */
+    uint32_t cursor = state->replay ? state->replay->cursor : 0;
 again:;
+    if (state->replay) state->replay->cursor = cursor;
     ta_writer writer = {storage, false};
     ta_join_frame *frame = NULL;
     value = original;
     for (;;) {
-        if (ta_proxy_converted(state, value)) return false;
+        ta_binary64 unconverted = value;
+        if (!ta_proxy_primitive(state, &value, TA_HINT_STRING)) {
+            arena->used = before;
+            return false;
+        }
+        if (value.bits != unconverted.bits && ta_tag_kind(value.bits) == TA_SYMBOL) {
+            arena->used = before;
+            return ta_language_error(state, TA_ERROR_TYPEERROR, "Cannot convert a Symbol to a string");
+        }
         uint8_t kind = ta_tag_kind(value.bits);
         if (kind == TA_RECORD) {
             if (!ta_record_primitive(state, &value, TA_HINT_STRING))
                 return ta_primitive_refused(state);
+            kind = ta_tag_kind(value.bits);
+            if (kind == TA_SYMBOL) {
+                arena->used = before;
+                return ta_language_error(state, TA_ERROR_TYPEERROR, "Cannot convert a Symbol to a string");
+            }
+        } else if (kind == TA_ARRAY || ta_callable(value)) {
+            if (!ta_builtin_conversion(state, &value, TA_HINT_STRING)) {
+                arena->used = before;
+                return false;
+            }
             kind = ta_tag_kind(value.bits);
             if (kind == TA_SYMBOL) {
                 arena->used = before;
@@ -517,7 +751,7 @@ again:;
             return ta_language_error(state, TA_ERROR_TYPEERROR, "Cannot convert a Symbol to a string");
         } else if (!frame || frame->error || (kind != TA_VOID && kind != TA_NULL)) {
             if (!ta_write_value_text(state, value, &writer)) {
-                if (kind != TA_NAMESPACE) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+                if (kind != TA_NAMESPACE) return ta_primitive_refused(state);
                 if (ta_module_namespace_converts(state, value)) return ta_unsupported(state, "a module namespace's own toString or valueOf");
                 arena->used = before; /* No @@toPrimitive, toString or valueOf: a namespace has no prototype. */
                 return ta_language_error(state, TA_ERROR_TYPEERROR, "Cannot convert a module namespace object to a primitive value");
@@ -538,6 +772,16 @@ again:;
                 frame->after_name = storage->length;
                 if (storage->length > frame->start) ta_write_ascii_units(&writer, ta_text(": "));
                 value = ta_error_field(state, frame->error, (ta_error_part){TA_FIELD_MESSAGE, INT32_MIN});
+            }
+            if (ta_tag_kind(value.bits) == TA_ACCESSOR) { /* A getter of the program's (20.5.3.4 steps 3, 5), journaled. */
+                ta_binary64 got;
+                if (!ta_replay_getter(state, &(ta_getter_read){value.bits, ta_pack_value(TA_RECORD, frame->error->identity),
+                        "an error's name or message getter (a native calls no guest code)"}, &got)) {
+                    arena->used = before;
+                    return false;
+                }
+                value = ta_tag_kind(got.bits) != TA_VOID ? got :
+                    ta_pack_value(TA_STRING, frame->next == 1 ? TA_ERROR_NAME_REFERENCE + TA_ERROR_ERROR : INT32_MIN);
             }
         } else {
             if (frame->next) ta_write(&writer, (ta_bytes){(const uint8_t *)",\0", 2});
@@ -574,11 +818,16 @@ bool ta_numeric_type_error(ta_tinyscript_executor *state, ta_binary64 value, con
 bool ta_value_convert(ta_tinyscript_executor *state, uint32_t intrinsic)
 {
     ta_binary64 value = state->hot.values[--state->hot.value_count];
-    if (ta_proxy_converted(state, value)) return false;
+    if (!ta_proxy_primitive(state, &value, TA_HINT_NUMBER)) return false;
     uint8_t kind = ta_tag_kind(value.bits);
     double scalar = ta_unpack_scalar(value);
     if (kind == TA_RECORD) {
         if (!ta_record_primitive(state, &value, TA_HINT_NUMBER)) return ta_primitive_refused(state);
+        kind = ta_tag_kind(value.bits);
+        scalar = ta_unpack_scalar(value);
+    }
+    if (kind == TA_ARRAY || ta_callable(value)) {
+        if (!ta_builtin_conversion(state, &value, TA_HINT_NUMBER)) return false;
         kind = ta_tag_kind(value.bits);
         scalar = ta_unpack_scalar(value);
     }
@@ -617,6 +866,19 @@ bool ta_value_convert(ta_tinyscript_executor *state, uint32_t intrinsic)
         case TA_STRING: {
             ta_string_view text;
             if (!ta_string_view_at(state, scalar, &text)) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+            /* One to fifteen decimal digits, a version's or an index's part: exact as an integer, the
+             * value StringToNumber gives. Anything else (signs, spaces, points, exponents) is parsed. */
+            size_t units = text.units.length / 2;
+            if (units - 1u < 15u) {
+                uint64_t digits = 0;
+                size_t i = 0;
+                for (; i < units; ++i) {
+                    unsigned unit = text.units.data[2 * i] | (unsigned)text.units.data[2 * i + 1] << 8;
+                    if (unit - '0' > 9u) break;
+                    digits = digits * 10u + (unit - '0');
+                }
+                if (i == units) return ta_push(state, (double)digits);
+            }
             double result;
             if (!ta_parse_number(text.units, TA_NUMBER_STRING, &result)) result = ta_binary64_nan();
             return ta_push(state, result);
@@ -640,11 +902,15 @@ bool ta_same_value(ta_tinyscript_executor *state, ta_binary64 left, ta_binary64 
 bool ta_binary_primitive(ta_tinyscript_executor *state, ta_binary64 *value, ta_primitive_hint hint)
 {
     if (!ta_object_type(ta_tag_kind(value->bits))) return true;
-    if (ta_proxy_converted(state, *value)) return false;
+    if (!ta_proxy_primitive(state, value, hint)) return false;
+    if (!ta_object_type(ta_tag_kind(value->bits))) return true;
     if (ta_tag_kind(value->bits) == TA_RECORD) {
         if (!ta_record_primitive(state, value, hint)) return ta_primitive_refused(state);
         if (ta_tag_kind(value->bits) != TA_OBJECT_TAG_TEXT && ta_tag_kind(value->bits) != TA_ERROR_TEXT &&
             ta_tag_kind(value->bits) != TA_BOXED_PRIMITIVE_TEXT) return true;
+    } else {
+        if (!ta_builtin_conversion(state, value, hint)) return false;
+        if (!ta_object_type(ta_tag_kind(value->bits))) return true;
     }
     if (!ta_value_string(state, *value)) return false;
     *value = ta_pack_value(TA_STRING, ta_pop(state));
@@ -908,4 +1174,11 @@ bool ta_value_add(ta_tinyscript_executor *state)
     ta_binary64 *top = &state->hot.values[state->hot.value_count - 1];
     *top = ta_pack_value(kind, top->number);
     return true;
+}
+
+bool ta_builtin_tag_value(ta_tinyscript_executor *state, ta_binary64 object)
+{
+    uint64_t custom;
+    const char *name = ta_builtin_tag(state, object, &custom);
+    return name ? ta_ascii_value(state, ta_text(name)) : ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
 }

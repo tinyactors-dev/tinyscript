@@ -3,6 +3,22 @@
     <description>tests/function-constructor.js prints tests/function-constructor.expected.</description>
     <command args="run --script tests/function-constructor.js"><stdout file="tests/function-constructor.expected"/></command>
   </case>
+  <case id="dynamic-function-name-binds-nothing">
+    <description>A function Function, GeneratorFunction or AsyncFunction makes is named anonymous and its source text says so, but the name binds nothing in its body, its nested functions or a direct eval there (CreateDynamicFunction parses an anonymous function): typeof anonymous is undefined, and a var of that name is the body's own. The expected text is Node 26's, in strict mode.</description>
+    <file name="orders.js">const AsyncFunction = (async function () {}).constructor, GeneratorFunction = (function* () {}).constructor;
+const total = new Function("order", "return [typeof anonymous, order.qty * order.price]");
+console.log(total({ qty: 3, price: 4 }).join(), total.name, JSON.stringify(String(total)));
+console.log(new Function("return function () { return typeof anonymous; }")()(), new Function("return () =&gt; { eval(''); return typeof anonymous; }")()());
+const steps = GeneratorFunction("yield typeof anonymous");
+console.log(steps().next().value, steps.name, new Function("var anonymous = 'line'; return anonymous")());
+AsyncFunction("return typeof anonymous")().then((kind) =&gt; console.log(kind));
+</file>
+    <command args="run --script orders.js"><stdout>undefined,12 anonymous "function anonymous(order\n) {\nreturn [typeof anonymous, order.qty * order.price]\n}"
+undefined undefined
+undefined anonymous line
+undefined
+</stdout></command>
+  </case>
   <case id="linked-async">
     <description>tests/linked-async.js prints tests/linked-async.expected.</description>
     <command args="run --script tests/linked-async.js"><stdout file="tests/linked-async.expected"/></command>
@@ -14,7 +30,7 @@
   <case id="linked-parity-debug-image">
     <description>A function compiled at run time reads, calls, constructs, compares and prints as the same function compiled ahead of time; its source text is kept beside a debug image, as the program's is.</description>
     <command args="compile -g --out build/ tests/linked-parity.js"/>
-    <command args="run build/linked-parity.wasm"><stdout>0</stdout></command>
+    <command args="run build/linked-parity.tsb"><stdout>0</stdout></command>
   </case>
   <case id="function-constructors">
   <description>tests/function-constructors.js runs with --raw and prints what it should.</description>
@@ -91,8 +107,104 @@ SyntaxError
 TypeError
 0</stdout></command>
   </case>
+  <case id="create-realm-builtins">
+    <description>tinyscript:compiler's createRealm makes a realm with built-ins of its own: other.Array is not Array, its prototype's constructor is other.Array, a getter of the realm throws its own TypeError, a constructor with another realm's new.target whose prototype is no object takes that realm's default prototype, another realm's Array is no species, a realm's Array[Symbol.species] is that realm's Array (the getter's this is the realm's function object), and the realm's own code uses its built-ins.</description>
+    <file name="realm.js">import { createRealm } from "tinyscript:compiler";
+export function main() {
+  const other = createRealm(), g = other.global;
+  console.log(g.Array === Array, g.Array.prototype.constructor === g.Array, g.Symbol.for === Symbol.for);
+  const flags = g.Object.getOwnPropertyDescriptor(g.RegExp.prototype, "global").get;
+  try { flags.call(RegExp.prototype); } catch (e) { console.log(e instanceof g.TypeError, e instanceof TypeError); }
+  const target = new g.Function();
+  target.prototype = null;
+  console.log(Object.getPrototypeOf(Reflect.construct(Object, [], target)) === g.Object.prototype,
+    Object.getPrototypeOf(Reflect.construct(Array, [], target)) === g.Array.prototype);
+  const list = [1, 2];
+  list.constructor = g.Array;
+  console.log(Object.getPrototypeOf(list.slice()) === Array.prototype, Object.getPrototypeOf(list.map(x =&gt; x)) === Array.prototype);
+  other.evalScript("var made = Array.from('ab').concat([1, 2].map(x =&gt; x * 2)).join(); var own = Object.getPrototypeOf(function () {}) === Function.prototype;");
+  console.log(g.made, g.own);
+  other.evalScript("var species = Array[Symbol.species] === Array &amp;&amp; Promise[Symbol.species] === Promise;");
+  console.log(g.Array[Symbol.species] === g.Array, g.species, g.Map[Symbol.species] === Map);
+  return 0;
+}</file>
+    <command args="run realm.js"><stdout>false true false
+true false
+true true
+true true
+a,b,2,4 true
+true true false
+0</stdout></command>
+  </case>
+  <case id="create-realm-program-arrays">
+    <description>An array the program makes inherits from the program's Array.prototype whichever realm's code looks at it: another realm's function reads it so, and instanceof with the other realm's Array, which runs in that realm, is false. Iterator.prototype.toArray makes its array in its own realm.</description>
+    <file name="arrays.js">import { createRealm } from "tinyscript:compiler";
+export function main() {
+  const g = createRealm().global;
+  const lines = [1, 2, 3];
+  const inherits = g.Function("x", "proto", "return Object.getPrototypeOf(x) === proto");
+  console.log(inherits(lines, Array.prototype), inherits(lines, g.Array.prototype), lines instanceof g.Array, lines instanceof Array);
+  const own = lines.values().toArray(), other = g.Iterator.prototype.toArray.call(lines.values());
+  console.log(own instanceof Array, own instanceof g.Array, other instanceof Array, other instanceof g.Array);
+  return 0;
+}</file>
+    <command args="run arrays.js"><stdout>true false false true
+true false false true
+0</stdout></command>
+  </case>
+  <case id="create-realm-program-constructors">
+    <description>A realm's built-in given the program's constructor constructs in the program's realm, the constructor's own: another realm's Array.from and Array.of with this the program's Array, and %TypedArray%.of and .from with the program's typed array constructor, make the program's objects; the realm's code calling or constructing the program's Array, Reflect.construct among them, makes the program's arrays; a strict mapping function gets undefined as this; ArrayBuffer.prototype.slice with another realm's species makes that realm's buffer. The expected text is Node 26's, whose vm contexts are realms.</description>
+    <file name="constructors.js">import { createRealm } from "tinyscript:compiler";
+export function main() {
+  const g = createRealm().global, quantities = [3, 1, 2];
+  const fromOther = g.Array.from.call(Array, quantities), ofOther = g.Array.of.call(Array, 4, 5);
+  console.log(fromOther instanceof Array, fromOther instanceof g.Array, ofOther instanceof Array, Array.from.call(g.Array, quantities) instanceof g.Array);
+  const totals = g.Uint16Array.of.call(Uint16Array, 120, 80), weights = g.Float64Array.from.call(Float64Array, quantities, (q) =&gt; q * 0.5);
+  console.log(totals instanceof Uint16Array, weights instanceof Float64Array, weights.join(), g.Int8Array.of(1) instanceof g.Int8Array, Int8Array.of.call(g.Int8Array, 1) instanceof g.Int8Array);
+  g.ProgramArray = Array;
+  const made = g.Function("return [new ProgramArray(2), ProgramArray(1, 2), Reflect.construct(ProgramArray, [])]")();
+  console.log(made.map((list) =&gt; (list instanceof Array) + "/" + (list instanceof g.Array)).join(" "));
+  let seen = "unset";
+  g.Array.from.call(Array, [1], function () { seen = this; });
+  console.log(String(seen));
+  const buffer = new Uint8Array([1, 2, 3, 4]).buffer;
+  buffer.constructor = { [Symbol.species]: g.ArrayBuffer };
+  const sliced = buffer.slice(1, 3);
+  console.log(sliced.constructor === g.ArrayBuffer, [...new Uint8Array(sliced)].join(), ArrayBuffer.prototype.slice.call(new g.ArrayBuffer(2)) instanceof g.ArrayBuffer);
+  return 0;
+}</file>
+    <command args="run constructors.js"><stdout>true false true true
+true true 1.5,0.5,1 true true
+true/false true/false true/false
+undefined
+true 2,3 true
+0</stdout></command>
+  </case>
+  <case id="create-realm-builtin-text">
+    <description>Another realm's built-ins convert to text as the built-ins do, from the program's code and the realm's own: String, a template, join and Function.prototype.toString name them in NativeFunction text. An object of the realm converts by the realm's Object.prototype.toString even in a native that runs no guest code (JSON.rawJSON), which throws its own realm's SyntaxError. The expected text is Node 26's, whose vm contexts are realms.</description>
+    <file name="text.js">import { createRealm } from "tinyscript:compiler";
+export function main() {
+  const g = createRealm().global;
+  const report = g.Function("return [String(Array), `${Map.prototype.get}`, String([Array, Object])].join(' | ')");
+  console.log(String(g.Array), Function.prototype.toString.call(g.Map), `${g.Object}` === String(g.Object));
+  console.log(report());
+  console.log([g.Array, g.Promise].join(), g.Array + "");
+  const check = (f) =&gt; { try { return String(f()); } catch (error) { return (error.constructor === g[error.name] ? "realm " : "program ") + error.name; } };
+  console.log(check(() =&gt; JSON.rawJSON(g.eval("({ sku: 7 })"))), check(() =&gt; g.JSON.rawJSON(g.eval("({})"))), check(() =&gt; JSON.rawJSON(g.eval("[42]")).rawJSON));
+  return 0;
+}</file>
+    <command args="run text.js"><stdout>function Array() { [native code] } function Map() { [native code] } true
+function Array() { [native code] } | function get() { [native code] } | function Array() { [native code] },function Object() { [native code] }
+function Array() { [native code] },function Promise() { [native code] } function Array() { [native code] }
+program SyntaxError realm SyntaxError 42
+0</stdout></command>
+  </case>
+  <case id="create-realm-constructors">
+    <description>Every built-in constructor of another realm makes that realm's objects (OrdinaryCreateFromConstructor's default is its realm's intrinsic): new g.Ctor(...), Reflect.construct with a third realm's new.target and the program's constructor with the realm's new.target, for the fundamental, collection, error, buffer, typed array, Web, Intl and Temporal constructors, Iterator, Proxy and the function kinds; the realm's literals, iterators, collections, structuredClone and Map.groupBy results are its own; and the program's collections, iterators and RegExps stay the program's when the realm's code looks at them. tests/realm-constructors.js prints each check that fails.</description>
+    <command args="run tests/realm-constructors.js"><stdout>0</stdout></command>
+  </case>
   <case id="run-global">
-  <description>tinyscript run --script --global NAME=FILE#EXPORT binds the realm's global NAME to what the module FILE's EXPORT returns, before the Script runs: here a $262 whose evalScript runs a second script.</description>
+  <description>tinyscript run --script --global NAME=FILE#EXPORT binds the realm's global NAME to what the module FILE's EXPORT returns, before the Script runs: here a $262 whose evalScript runs a second script. --global makes the entry a Script without --script.</description>
   <file name="host.js">import { evaluateScript } from "tinyscript:compiler";
 export function make() { return { evalScript(source) { return evaluateScript(source); }, global: globalThis }; }</file>
   <file name="test.js">$262.evalScript("var fromScript = 4; let lexical = 5;");
@@ -100,7 +212,11 @@ console.log(fromScript, lexical, $262.global === globalThis, typeof $262);
 try { $262.evalScript("var lexical;"); } catch (e) { console.log(e.name); }</file>
   <command args="run --script --global $262=host.js#make test.js"><stdout>4 5 true object
 SyntaxError</stdout></command>
-  <command args="run --global $262=host.js#make test.js"><exit>failure</exit></command>
+  <command args="run --global $262=host.js#make test.js"><stdout>4 5 true object
+SyntaxError</stdout></command>
+  <command args="--global $262=host.js#make test.js order"><exit>failure</exit><contains stream="stderr">a Script run with --global takes no arguments after FILE, not order</contains></command>
+  <command args="compile --target wasm --script --global $262=host.js#make --out test.wasm test.js"><exit>success</exit></command>
+  <command args="compile --target wasm --global $262=host.js#make --out test.wasm test.js"><exit>success</exit></command>
   </case>
   <case id="run-time-syntax-error-message">
   <description>Source compiled at run time that does not parse throws a SyntaxError with the message the compiler gives the same text ahead of time: through indirect eval, direct eval, Function's body and parameters, and evaluateScript.</description>
@@ -114,11 +230,11 @@ export function main() {
   }
   return 0;
 }</file>
-  <command args="run syntax.js"><stdout>true expected `super`, `import`, `new` or `)` here
-true expected `this`, `super`, `import` or `new` here
-true expected `this`, `super`, `import` or `new` here
+  <command args="run syntax.js"><stdout>true expected `)` here
+true expected `??`, `?`, `+=` or `,` here
+true expected `)` here
 true expected `=`, `,` or `)` here
-true expected `import`, `new`, identifier or end of input here
+true expected identifier, `void` or end of input here
 0</stdout></command>
   </case>
   <case id="script-function-over-protected-global">
@@ -150,6 +266,33 @@ export function main() {
   <command args="run eval-arguments.js"><stdout>4 payment 42 2
 0</stdout></command>
   </case>
+  <case id="direct-eval-field-initializer">
+    <description>A direct eval in a field's initializer, of a class with private fields too: its code runs, reads new.target as undefined and calls functions that have their own arguments; code naming the initializer's arguments, in an arrow of it too, is a SyntaxError and runs nothing.</description>
+    <file name="eval-initializer.js">let ran = 0;
+class Order {
+  #id = 7;
+  total = eval("ran++; 40 + 2");
+  target = eval("new.target");
+  count = eval("(function () { return arguments.length; })(1, 2)");
+  id() { return this.#id; }
+}
+class Refund {
+  #reason = eval("ran++; () =&gt; arguments");
+}
+class Credit {
+  amount = eval("ran++; arguments.length");
+}
+export function main() {
+  const order = new Order();
+  const errors = [];
+  for (const make of [() =&gt; new Refund(), () =&gt; new Credit()])
+    try { make(); } catch (e) { errors.push(e.constructor.name); }
+  console.log(order.total, order.target, order.count, order.id(), errors.join(), ran);
+  return 0;
+}</file>
+    <command args="run eval-initializer.js"><stdout>42 undefined 2 7 SyntaxError,SyntaxError 1
+0</stdout></command>
+  </case>
   <case id="direct-eval-new-target">
   <description>A direct eval's code reads its caller's new.target: constructed or called, through an arrow around the eval, and from a closure made in eval code; at a script's top level new.target in eval code is a SyntaxError.</description>
   <file name="eval-target.js">function Order() { this.seen = eval("new.target"); }
@@ -164,5 +307,74 @@ export function main() {
   <command args="run eval-target.js"><stdout>true undefined true true
 0</stdout></command>
   <command args="run --script top-target.js"><stdout>SyntaxError</stdout></command>
+  </case>
+  <case id="direct-eval-super">
+  <description>A direct eval's code has its caller's super: a method's super.x, a field initializer's and a static block's (new.target there undefined), a derived constructor's super() and this (in its dead zone before super(), a second super() a ReferenceError), through an arrow around the eval, with a spread; super outside a method or a derived constructor, or in a function in eval code, is a SyntaxError; super() where it would define the class's fields is refused where it runs.</description>
+  <file name="eval-super.js">class Base { constructor(...ids) { this.ids = ids; } label() { return "order"; } }
+class Order extends Base {
+  constructor(id) {
+    try { eval("this"); } catch (e) { console.log("before", e.name); }
+    console.log(eval("super(id); this") === this);
+    try { eval("super(id)"); } catch (e) { console.log("again", e.name); }
+  }
+  label() { return eval("super.label() + ':' + this.ids"); }
+}
+class Refund extends Base { constructor() { const ids = [8, 9]; (() =&gt; eval("super(...ids)"))(); } }
+class Plain { constructor() { try { eval("super()"); } catch (e) { console.log("plain", e.name); } } }
+function free() { try { eval("super.label"); } catch (e) { console.log("free", e.name); } }
+class Nested extends Base {
+  label() {
+    try { eval("(function () { return super.label(); })"); } catch (e) { console.log("nested", e.name); }
+    return eval("(() =&gt; super.label())()");
+  }
+}
+export function main() {
+  console.log(new Order(5).label(), new Refund().ids.join(), new Nested().label());
+  new Plain();
+  free();
+  return 0;
+}</file>
+  <file name="eval-fields.js">class Base {}
+class Order extends Base { total = 3; constructor() { eval("super()"); } }
+export function main() { return new Order().total; }</file>
+  <file name="eval-initializer.js">class Base { get total() { return 4; } static get kind() { return "order"; } }
+class Order extends Base {
+  total = eval("super.total + 1");
+  later = (() =&gt; eval("super.total + 2"))();
+  target = eval("new.target");
+  static kind;
+  static { this.kind = eval("super.kind"); }
+}
+export function main() {
+  const order = new Order();
+  console.log(order.total, order.later, order.target, Order.kind);
+  return 0;
+}</file>
+  <command args="run eval-super.js"><stdout>before ReferenceError
+true
+again ReferenceError
+nested SyntaxError
+order:5 8,9 order
+plain SyntaxError
+free SyntaxError
+0</stdout></command>
+  <command args="run eval-fields.js"><exit>failure</exit><stderr>
+tinyscript: unsupported runtime operation: super() in eval code of a constructor whose class has instance fields or parameter properties
+</stderr></command>
+  <command args="run eval-initializer.js"><stdout>5 6 undefined order
+0</stdout></command>
+  </case>
+  <case id="linked-regexp-literal">
+    <description>A regular expression literal in code compiled at run time is a new RegExp each evaluation, of its source and flags (escapes, named groups, the u flag, non-ASCII text); a pattern that does not parse is a SyntaxError when the code is compiled.</description>
+    <file name="linked-regexp.js">export function main() {
+  const make = () =&gt; eval("/(?&lt;id&gt;\\d+)\\/(\\w+)/gi");
+  const a = make(), b = make();
+  a.lastIndex = 4;
+  let early;
+  try { eval("/(/"); } catch (e) { early = e.constructor.name; }
+  return [a !== b, b.lastIndex, String(b), b.exec("order 42/Refund").groups.id,
+    eval("'café ☕'.replace(/é/u, 'e')"), eval("/[\\u{1F600}]/u.test('😀')"), early];
+}</file>
+    <command args="run linked-regexp.js"><stdout>[true,0,"/(?&lt;id&gt;\\d+)\\/(\\w+)/gi","42","cafe ☕",true,"SyntaxError"]</stdout></command>
   </case>
 </cases>

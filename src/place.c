@@ -91,21 +91,18 @@ bool ta_node_next(ta_syntax_node *node)
     return true;
 }
 
-bool ta_node_has(const ta_source_tree *tree, const ta_syntax_node *node, const char *spelling)
-{
-    ta_syntax_node child = *node;
-    for (bool more = ta_node_first(&child); more; more = ta_node_next(&child))
-        if (ta_equal(ta_node_text(tree, &child), ta_text(spelling))) return true;
-    return false;
-}
-
 bool ta_node_at(const ta_syntax *syntax, ta_node_sought sought, ta_syntax_node *node)
 {
     uint32_t offset = sought.offset;
     ta_grammar_symbol symbol = sought.symbol;
     ta_syntax_node at = {syntax, {0}};
-    tinyparse_tree_cursor_init(&at.storage, syntax->tree);
     tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&at.storage;
+    if (sought.near) {
+        /* A node that starts at offset and is not in this subtree is an ancestor of it, so starts where
+         * it does: up to one that starts before offset (or the root), whose subtree holds them all. */
+        at = *sought.near;
+        while ((ta_node_start(&at) >= offset || ta_node_end(&at) <= offset) && tinyparse_tree_cursor_goto_parent(cursor)) {}
+    } else tinyparse_tree_cursor_init(&at.storage, syntax->tree);
     bool found = false;
     for (;;) {
         if (ta_node_start(&at) == offset && ta_node_symbol(&at) == symbol) {
@@ -137,8 +134,10 @@ bool ta_reserved_binding(ta_bytes name)
         "true", "false", "var", "break", "continue", "class", "new", "this", "super",
         "yield", "null", "throw", "try", "for", "switch", "with", "debugger", "enum",
     };
+    /* The first byte first: most names differ there, and the word is not measured. */
     for (size_t index = 0; index < sizeof reserved / sizeof reserved[0]; ++index)
-        if (ta_equal(name, ta_text(reserved[index]))) return true;
+        if (name.length != 0 && name.data[0] == (uint8_t)reserved[index][0] && ta_equal(name, ta_text(reserved[index])))
+            return true;
     return false;
 }
 

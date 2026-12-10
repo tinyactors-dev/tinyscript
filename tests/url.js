@@ -58,5 +58,35 @@ export function main() {
   if (Object.prototype.toString.call(api) !== "[object URL]" || Object.prototype.toString.call(params) !== "[object URLSearchParams]") return 26;
   class Endpoint extends URL {}
   if (!(new Endpoint("https://api.example/v1") instanceof Endpoint) || new Endpoint("https://api.example/v1").pathname !== "/v1") return 27;
+  // forEach rereads the live list: a pair appended during the loop is visited, one removed is not.
+  const cart = new URLSearchParams("sku=a1&sku=b2&coupon=x");
+  const seen = [];
+  cart.forEach(function (value, name, owner) {
+    seen.push(name + ":" + value + ":" + (owner === cart) + ":" + (this === record));
+    if (value === "a1") { cart.delete("coupon"); cart.append("gift", "yes"); }
+  }, record);
+  if (seen.join(",") !== "sku:a1:true:true,sku:b2:true:true,gift:yes:true:true") return 28;
+  if (!throws(TypeError, () => cart.forEach(1)) || !throws(RangeError, () => cart.forEach(() => { throw new RangeError("stop"); }))) return 29;
+  // Any other iterable is read on the iteration driver: a Map, a generator, a custom iterator.
+  function* lines() { yield ["sku", "c3"]; yield ["qty", 2]; }
+  if (new URLSearchParams(new Map([["order", "17"]])).toString() !== "order=17" || new URLSearchParams(lines()).toString() !== "sku=c3&qty=2") return 30;
+  if (!throws(TypeError, () => new URLSearchParams(new Set([["only"]])))) return 31;
+  class Query extends URLSearchParams {}
+  if (!(new Query(new Set([["page", "2"]])) instanceof Query) || new Query(new Set([["page", "2"]])).get("page") !== "2") return 32;
+  // The iterators read the list as it is at each step, in its order.
+  const filters = new URLSearchParams("status=paid&status=open&sort=date");
+  if ([...filters].join("|") !== "status,paid|status,open|sort,date" || [...filters.keys()].join() !== "status,status,sort") return 33;
+  if ([...filters.values()].join() !== "paid,open,date" || filters[Symbol.iterator] !== filters.entries) return 34;
+  const walk = filters.keys();
+  if (walk.next().value !== "status") return 35;
+  filters.delete("status");
+  filters.append("page", "3");
+  const step = walk.next();
+  if (step.value !== "page" || step.done || !walk.next().done || !walk.next().done) return 36;
+  if (Object.prototype.toString.call(walk) !== "[object URLSearchParams Iterator]" || typeof walk[Symbol.iterator] !== "function") return 37;
+  if (!throws(TypeError, () => walk.next.call({})) || !throws(TypeError, () => walk.next.call(new Headers().keys()))) return 38;
+  const visited = [];
+  for (const [name, value] of new URLSearchParams({ order: "41", payment: "card" })) visited.push(name + "=" + value);
+  if (visited.join("&") !== "order=41&payment=card") return 39;
   return 0;
 }

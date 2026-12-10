@@ -1,0 +1,142 @@
+#!/usr/bin/env node
+// mise run wasm-host:test: each program compiled with --target wasm runs on Node.js's WebAssembly
+// engine against tinyscript-runtime.wasm, and must print what tinyscript run prints for it (its
+// console output, then main's result as JSON). A program listed in expected-failures.txt must fail,
+// with the reason given there; one that passes fails the run until its line goes.
+//
+//   node tests/wasm-host/test.mjs --tinyscript build/tinyscript --runtime build/tinyscript-runtime.wasm [--all] [--wasmtime] [file...]
+//
+// --wasmtime runs each program on Wasmtime instead (tests/wasm-host/wasmtime-run.py, through uv);
+// --merged compiles each program with --link into one module with the runtime and runs that.
+// --stress N collects at every Nth intrinsic call the runtime would collect at, to test the module's
+// shadow stack of roots (slow: each collection walks the whole heap).
+//
+// The default programs are tests/wasm-host/ladder/ and tests/wasm-host/dynamic/ (code compiled at run
+// time; with --core, which names the core runtime, each must end with its UNSUPPORTED refusal); --all adds every tests/*.js and tests/*.ts, whose
+// failures are reported but do not fail the run.
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Runtime, resultText } from './host.mjs';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const options = { files: [], all: false };
+for (let i = 2; i < process.argv.length; i++) {
+    const argument = process.argv[i];
+    if (argument === '--tinyscript') options.tinyscript = process.argv[++i];
+    else if (argument === '--runtime') options.runtime = process.argv[++i];
+    else if (argument === '--all') options.all = true;
+    else if (argument === '--wasmtime') options.wasmtime = true;
+    else if (argument === '--merged') options.merged = true;
+    else if (argument === '--core') options.core = true;
+    else if (argument === '--stress') options.stress = Number(process.argv[++i]);
+    else options.files.push(argument);
+}
+if (!options.tinyscript || !options.runtime) {
+    console.error('usage: test.mjs --tinyscript BIN --runtime WASM [--all] [file...]');
+    process.exit(2);
+}
+
+const ladder = readdirSync(join(here, 'ladder')).sort().map((name) => join(here, 'ladder', name));
+// Programs that compile code their host gives them at run time, each answered from the replies/
+// beside it (tinyscript run --host-replies).
+const dynamic = readdirSync(join(here, 'dynamic')).filter((name) => /\.(js|ts)$/.test(name)).sort().map((name) => join(here, 'dynamic', name));
+const required = options.files.length ? options.files : [...ladder, ...dynamic];
+// The directory that answers a program's tinyscript:host requests, when it has one.
+function repliesOf(file) {
+    const directory = join(dirname(file), 'replies');
+    return existsSync(directory) ? directory : null;
+}
+const tests = join(here, '..');
+const reported = options.all ? readdirSync(tests).filter((name) => /\.(js|ts)$/.test(name)).sort().map((name) => join(tests, name)) : [];
+const expected = new Map(readFileSync(join(here, 'expected-failures.txt'), 'utf8').split('\n')
+    .filter((line) => line.trim() && !line.startsWith('#')).map((line) => {
+        const [name, ...reason] = line.split(' ');
+        return [name, reason.join(' ')];
+    }));
+
+const runtimeModule = await WebAssembly.compile(readFileSync(options.runtime));
+const scratch = mkdtempSync(join(tmpdir(), 'wasm-host-'));
+
+// What the engine prints for the program, as tinyscript run would print it; or why it failed.
+async function hosted(file) {
+    const image = join(scratch, `${basename(file)}.wasm`);
+    const link = options.merged ? ['--link', options.runtime] : [];
+    const compiled = spawnSync(options.tinyscript, ['compile', '--target', 'wasm', ...link, '--out', image, file], { encoding: 'utf8' });
+    if (compiled.status !== 0) return { error: `compile: ${compiled.stderr.trim()}` };
+    if (options.wasmtime) {
+        const replies = repliesOf(file);
+        const run = spawnSync('uv', ['run', '--quiet', '--with', 'wasmtime==51.0.0', join(here, 'wasmtime-run.py'),
+                                     ...(replies ? ['--host-replies', replies] : []),
+                                     ...(options.merged ? [image] : [options.runtime, image])],
+                              { encoding: 'utf8' });
+        return run.status === 0 ? { output: run.stdout } : { output: run.stdout, error: run.stderr.trim() || `exit ${run.status}` };
+    }
+    const runtime = await Runtime.load(options.merged ? readFileSync(image) : runtimeModule);
+    let output = '';
+    runtime.onOutput = (text) => { output += text; };
+    runtime.hostReplies = repliesOf(file);
+    try {
+        if (options.merged) await runtime.openMerged();
+        else await runtime.open(readFileSync(image));
+        if (options.stress) runtime.runtime.ta_wasm_host_stress(options.stress);
+        if (runtime.program.main) {
+            const text = resultText(runtime.call('main'));
+            if (text) output += `${text}\n`;
+        }
+        return { output };
+    } catch (error) {
+        return { output, error: error.message };
+    }
+}
+
+function native(file) {
+    const replies = repliesOf(file);
+    const run = spawnSync(options.tinyscript, ['run', ...(replies ? ['--host-replies', replies] : []), file], { encoding: 'utf8' });
+    return run.status === 0 ? { output: run.stdout } : { error: run.stderr.trim() || `exit ${run.status}` };
+}
+
+let failed = 0;
+const summary = { passed: 0, failed: 0, skipped: 0 };
+for (const file of [...required, ...reported.filter((file) => !required.includes(file))]) {
+    const counts = required.includes(file);
+    const name = counts ? basename(file) : `tests/${basename(file)}`;
+    const want = native(file);
+    if (want.error) {
+        summary.skipped++;
+        continue;
+    }
+    const got = await hosted(file);
+    if (options.core && dirname(resolve(file)) === join(here, 'dynamic')) {
+        // The core runtime compiles nothing at run time: the program must stop with its refusal.
+        const refused = /UNSUPPORTED/.test(got.error ?? '') && /compiling at run time/.test(got.error ?? '');
+        console.log(refused ? `ok ${basename(file)} (refused: compiling at run time)` : `FAIL ${basename(file)}: expected the core runtime's refusal, got ${got.error ?? 'a result'}`);
+        if (refused) summary.passed++; else { summary.failed++; failed++; }
+        continue;
+    }
+    const passed = !got.error && got.output === want.output;
+    const reason = expected.get(basename(file));
+    if (passed) summary.passed++;
+    else summary.failed++;
+    if (!counts) {
+        if (!passed) console.log(`  ${name}: ${got.error ?? 'output differs'}`);
+        continue;
+    }
+    if (passed && reason === undefined) {
+        console.log(`ok ${name}`);
+    } else if (!passed && reason !== undefined) {
+        console.log(`known ${name}: ${reason}`);
+    } else if (passed) {
+        failed++;
+        console.log(`FIXED ${name}: passes now; remove its line from expected-failures.txt`);
+    } else {
+        failed++;
+        console.log(`FAIL ${name}: ${got.error ?? 'output differs'}`);
+        if (!got.error) console.log(`  expected: ${JSON.stringify(want.output)}\n  actual:   ${JSON.stringify(got.output)}`);
+    }
+}
+rmSync(scratch, { recursive: true, force: true });
+if (options.all) console.log(`all: ${summary.passed} passed, ${summary.failed} failed, ${summary.skipped} not run (tinyscript run fails)`);
+process.exit(failed ? 1 : 0);

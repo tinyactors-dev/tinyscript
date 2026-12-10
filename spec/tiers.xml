@@ -57,7 +57,7 @@
   <feature key="built-in:ReferenceError" status="partial" frequency="0.0002" projects="1" everyday-projects="0" tier="complete" keys="@ReferenceError"/>
   <feature key="built-in:Reflect" status="partial" frequency="0.0143" projects="10" everyday-projects="2" tier="complete" keys="@Reflect"/>
   <feature key="built-in:RegExp" status="partial" frequency="0.0187" projects="11" everyday-projects="4" tier="everyday" keys="@RegExp"/>
-  <feature key="built-in:Set" status="partial" frequency="0.1465" projects="11" everyday-projects="11" tier="everyday" keys="@Set"/>
+  <feature key="built-in:Set" status="partial" frequency="0.1465" projects="11" everyday-projects="11" tier="everyday" keys="@Set"/><feature key="built-in:ShadowRealm" status="partial" frequency="0.0000" projects="0" everyday-projects="0" tier="complete" measured="false"/>
   <feature key="built-in:SharedArrayBuffer" status="planned" frequency="0.0004" projects="3" everyday-projects="0" tier="complete" keys="@SharedArrayBuffer"/>
   <feature key="built-in:String" status="partial" frequency="0.1646" projects="11" everyday-projects="11" tier="everyday" keys="@String"/>
   <feature key="built-in:SuppressedError" status="partial" frequency="0.0000" projects="0" everyday-projects="0" tier="complete" keys="@SuppressedError"/>
@@ -98,6 +98,7 @@
   <feature key="language:async" status="partial" frequency="0.4451" projects="11" everyday-projects="11" tier="everyday" keys="arrow_function/async await_expression for_in_statement/await function/async function_declaration/async function_expression/async generator_function/async generator_function_declaration/async method_definition/async"/>
   <feature key="language:classes" status="partial" frequency="0.1959" projects="11" everyday-projects="11" tier="everyday" keys="abstract_class_declaration class class_declaration"/>
   <feature key="language:control flow" status="partial" frequency="0.8144" projects="11" everyday-projects="11" tier="everyday" keys="break_statement continue_statement do_statement for_statement if_statement return_statement while_statement"/>
+  <feature key="language:decorators" status="partial" frequency="0.0000" projects="0" everyday-projects="0" tier="complete" measured="false"/>
   <feature key="language:dynamic import" status="planned" frequency="0.0341" projects="8" everyday-projects="3" tier="complete" keys="import"/>
   <feature key="language:exceptions" status="partial" frequency="0.3768" projects="11" everyday-projects="11" tier="everyday" keys="throw_statement try_statement"/>
   <feature key="language:function" status="partial" frequency="0.6323" projects="11" everyday-projects="11" tier="everyday" keys="function function_declaration function_expression"/>
@@ -219,8 +220,8 @@
   <feature key="statements:with" status="excluded" frequency="0.0000" projects="0" everyday-projects="0" tier="complete" keys="with_statement"/>
   <feature key="web-platform:AbortController" status="planned" frequency="0.0190" projects="8" everyday-projects="4" tier="everyday" keys="@AbortController"/>
   <feature key="web-platform:AbortSignal" status="planned" frequency="0.0127" projects="8" everyday-projects="2" tier="complete" keys="@AbortSignal"/>
-  <feature key="web-platform:DOMException" status="implemented" frequency="0.0000" projects="0" everyday-projects="0" tier="complete" keys="@DOMException"/>
-  <feature key="web-platform:Headers" status="planned" frequency="0.0071" projects="7" everyday-projects="1" tier="complete" keys="@Headers"/>
+  <feature key="web-platform:DOMException" status="implemented" frequency="0.0000" projects="0" everyday-projects="0" tier="complete" keys="@DOMException"/><feature key="web-platform:Event" status="partial" frequency="0.0085" projects="4" everyday-projects="1" tier="complete" keys="@Event"/><feature key="web-platform:EventTarget" status="partial" frequency="0.0002" projects="2" everyday-projects="0" tier="complete" keys="@EventTarget"/>
+  <feature key="web-platform:Headers" status="planned" frequency="0.0071" projects="7" everyday-projects="1" tier="complete" keys="@Headers"/><feature key="web-platform:MessageChannel" status="implemented" frequency="0.0000" projects="0" everyday-projects="0" tier="complete" keys="@MessageChannel"/><feature key="web-platform:MessageEvent" status="partial" frequency="0.0000" projects="0" everyday-projects="0" tier="complete" keys="@MessageEvent"/><feature key="web-platform:MessagePort" status="partial" frequency="0.0000" projects="0" everyday-projects="0" tier="complete" keys="@MessagePort"/>
   <feature key="web-platform:Request" status="planned" frequency="0.0058" projects="7" everyday-projects="1" tier="complete" keys="@Request"/>
   <feature key="web-platform:Response" status="planned" frequency="0.0982" projects="11" everyday-projects="7" tier="everyday" keys="@Response"/>
   <feature key="web-platform:TextDecoder" status="partial" frequency="0.0131" projects="7" everyday-projects="2" tier="complete" keys="@TextDecoder"/>
@@ -230,7 +231,7 @@
   <feature key="web-platform:atob" status="implemented" frequency="0.0082" projects="9" everyday-projects="2" tier="complete" keys="@atob"/>
   <feature key="web-platform:btoa" status="implemented" frequency="0.0046" projects="8" everyday-projects="0" tier="complete" keys="@btoa"/>
   <feature key="web-platform:performance" status="partial" frequency="0.0055" projects="8" everyday-projects="0" tier="complete" keys="@performance"/>
-  <feature key="web-platform:structuredClone" status="planned" frequency="0.0102" projects="7" everyday-projects="2" tier="complete" keys="@structuredClone"/>
+  <feature key="web-platform:structuredClone" status="planned" frequency="0.0102" projects="7" everyday-projects="2" tier="complete" keys="@structuredClone"/><feature key="web-platform:setTimeout" status="partial" frequency="0.0824" projects="11" everyday-projects="10" tier="everyday" keys="@setTimeout"/><feature key="web-platform:clearTimeout" status="implemented" frequency="0.0329" projects="9" everyday-projects="6" tier="everyday" keys="@clearTimeout"/>
   <member area="builtins" path="AggregateError" status="partial" claimed="false" frequency="0.0014" projects="5" everyday-projects="0" tier="complete" keys="@AggregateError"/>
   <member area="builtins" path="AggregateError.AggregateError" status="partial" claimed="true" frequency="0.0014" projects="5" everyday-projects="0" tier="complete" keys="@AggregateError"/>
   <member area="builtins" path="AggregateError.errors" status="implemented" claimed="true" frequency="0.0107" projects="9" everyday-projects="2" tier="complete" keys=".errors"/>
@@ -1324,7 +1325,7 @@
     <key name=".now" share="0.0873" projects="11" everyday-projects="9"/>
     <key name=".output" share="0.0853" projects="10" everyday-projects="9"/>
     <key name="@console.error" share="0.0843" projects="10" everyday-projects="10"/>
-    <key name="@setTimeout" share="0.0824" projects="11" everyday-projects="10"/>
+    
     <key name=".code" share="0.0746" projects="10" everyday-projects="8"/>
     <key name=".object" share="0.0745" projects="9" everyday-projects="7"/>
     <key name=".string" share="0.0744" projects="9" everyday-projects="6"/>
@@ -1376,7 +1377,7 @@
     <key name=".write" share="0.0340" projects="10" everyday-projects="6"/>
     <key name=".current" share="0.0335" projects="10" everyday-projects="7"/>
     <key name="@document" share="0.0333" projects="10" everyday-projects="4"/>
-    <key name="@clearTimeout" share="0.0329" projects="9" everyday-projects="6"/>
+    
     <key name="@process.exitCode" share="0.0329" projects="9" everyday-projects="2"/>
     <key name=".body" share="0.0327" projects="9" everyday-projects="7"/>
     <key name=".destroy" share="0.0327" projects="10" everyday-projects="4"/>
@@ -1587,7 +1588,7 @@
     <key name=".draft" share="0.0100" projects="5" everyday-projects="2"/>
     <key name=".getOwnPropertyDescriptor" share="0.0100" projects="8" everyday-projects="2"/>
     <key name=".providerMetadata" share="0.0100" projects="5" everyday-projects="1"/>
-    <key name="@Event" share="0.0085" projects="4" everyday-projects="1"/>
+    
     <key name="@navigator" share="0.0077" projects="10" everyday-projects="1"/>
     <key name="@WebSocket" share="0.0063" projects="7" everyday-projects="1"/>
     <key name="@require" share="0.0051" projects="7" everyday-projects="1"/>
@@ -1599,7 +1600,7 @@
     <key name="@File" share="0.0012" projects="4" everyday-projects="0"/>
     <key name="@TextDecoderStream" share="0.0006" projects="2" everyday-projects="0"/>
     <key name="@WritableStream" share="0.0003" projects="2" everyday-projects="0"/>
-    <key name="@EventTarget" share="0.0002" projects="2" everyday-projects="0"/>
+    
     <key name="@TextEncoderStream" share="0.0001" projects="1" everyday-projects="0"/>
   </unmapped>
   <ignored>

@@ -4,4 +4,4 @@
 
 require_relative '../lib/tinyscript'
 
-Tinyscript.make('protocol-test')
+Tinyscript.run('protocol-test')

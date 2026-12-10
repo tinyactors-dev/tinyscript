@@ -104,6 +104,21 @@
     <file name="replacer.js">console.log("ab".replace("a", (c) =&gt; c + 1), "ab".replace(/b/, (c) =&gt; c + 2), "abab".replaceAll("a", () =&gt; "x"));</file>
     <command args="run replacer.js"><stdout>a1b ab2 xbxb</stdout></command>
   </case>
+  <case id="replacer-last-index-guest">
+    <description>A replacer function with a RegExp whose lastIndex converts through guest code (an object's valueOf or Symbol.toPrimitive): without g, RegExpBuiltinExec's ToLength runs it once, in bytecode; under g lastIndex is only written.</description>
+    <file name="replacer-last-index.js">
+const log = [];
+const order = /o(\d)/;
+order.lastIndex = { valueOf() { log.push("valueOf"); return 3; } };
+const tagged = /o(\d)/;
+tagged.lastIndex = { [Symbol.toPrimitive](hint) { log.push(hint); return 0; } };
+const global = /o(\d)/g;
+global.lastIndex = { valueOf() { log.push("never"); return 0; } };
+console.log("o1 o2".replace(order, (m, d) =&gt; "#" + d), "o1 o2".replace(tagged, (m, d) =&gt; "#" + d),
+  "o1 o2".replaceAll(global, (m, d) =&gt; "#" + d), log.join(","));
+    </file>
+    <command args="run replacer-last-index.js"><stdout>#1 o2 #1 o2 #1 #2 valueOf,number</stdout></command>
+  </case>
   <case id="effect-natives">
     <description>console.log and Date.now read as values finish their call with the direct call's effect; map's call logs every argument it passes.</description>
     <file name="effect-natives.js">
@@ -174,13 +189,168 @@ console.log(many("ab", new Set([1, 2])), [...[...new Set("abca")].map((c) =&gt; 
 get id, ownKeys, describe total, get total, ownKeys, describe id, get id, describe total, get total, status</stdout>
     </command>
   </case>
+  <case id="proxy-calls-and-inheritance">
+    <description>A callable Proxy's call and construction read the trap through a handler that is a Proxy, a getter on the handler or a construct trap that is a built-in; an object inheriting from a Proxy lists its own keys and converts through Object.prototype.toString with its builtin tag; spread, rest and for-in over Proxies run the traps in order; the get invariant holds through a Proxy of a Proxy; as Node gives them.</description>
+    <file name="proxy-cross-calls.js">const log = [];
+const meta = new Proxy({}, { get(t, trap) { log.push("trap " + String(trap)); return trap === "construct" ? (target, args) =&gt; new target(...args) : undefined; } });
+class Order { constructor(id) { this.id = id; } }
+const Built = new Proxy(Order, meta);
+const made = new Built(3);
+console.log(made.id, made instanceof Order, log.join());
+log.length = 0;
+const Logged = new Proxy(Order, { construct(t, args, nt) { log.push("construct " + args.join()); return Reflect.construct(t, args, nt); } });
+console.log(new Logged(4).id, new (new Proxy(Logged, {}))(5).id, log.join());
+const frozen = Object.freeze({ status: "paid" });
+const inner = new Proxy(frozen, {});
+const outer = new Proxy(inner, { get: () =&gt; "refunded" });
+try { outer.status; } catch (error) { console.log(error.name); }
+const base = new Proxy({ currency: "EUR" }, {});
+const invoice = Object.create(base); invoice.total = 9;
+console.log(Object.keys(invoice).join(), JSON.stringify(Object.entries(invoice)), JSON.stringify(invoice), String(invoice), `${invoice}`);
+const tracked = new Proxy({ id: 1, secret: 2, note: "x" }, { getOwnPropertyDescriptor(t, k) { log.push("gopd " + k); return Reflect.getOwnPropertyDescriptor(t, k); } });
+log.length = 0;
+const { secret, ...rest } = tracked; const copy = { ...tracked };
+console.log(secret, JSON.stringify(rest), JSON.stringify(copy), log.join());
+const keyed = new Proxy({}, { ownKeys: () =&gt; ["b", "a"], getOwnPropertyDescriptor: () =&gt; ({ value: 1, enumerable: true, configurable: true }) });
+const seen = []; for (const k in keyed) seen.push(k); console.log(seen.join(), Object.values(keyed).join());
+const p = new Proxy([1, 2, 3], {}); console.log(Array.isArray(p), `${p}`, p + "", [...p].join());</file>
+    <file name="proxy-call-traps.js">const log = [];
+const meta = new Proxy({}, { get(t, trap) { log.push("trap " + String(trap)); return trap === "construct" ? (target, args) =&gt; new target(...args) : undefined; } });
+class Order { constructor(id) { this.id = id; } }
+const Built = new Proxy(Order, meta);
+const made = new Built(3);
+console.log(made.id, made instanceof Order, log.join());
+log.length = 0;
+const total = new Proxy(function (a, b) { return a + b; }, meta);
+console.log(total(2, 3), total.call(null, 4, 5), log.join());
+const accessorHandler = { get apply() { log.push("read apply"); return (t, self, args) =&gt; "applied " + args.join(); } };
+log.length = 0; console.log(new Proxy(() =&gt; 0, accessorHandler)(1, 2), log.join());
+const BuiltinTrap = new Proxy(Order, { construct: Reflect.construct });
+console.log(new BuiltinTrap(8).id);</file>
+    <file name="proxy-inherited-tag.js">const base = new Proxy({ currency: "EUR" }, {});
+const invoice = Object.create(base); invoice.total = 9;
+console.log(String(invoice), `${invoice}`, Object.prototype.toString.call(invoice));
+const tagged = new Proxy({}, { get: (t, k) =&gt; k === Symbol.toStringTag ? "Refund" : t[k] });
+console.log(Object.prototype.toString.call(Object.create(tagged)), String(tagged));
+const err = new Error("x"); Object.setPrototypeOf(err, base); console.log(Object.prototype.toString.call(err));
+const d = new Date(0); Object.setPrototypeOf(d, base); console.log(Object.prototype.toString.call(d));
+const a = [1]; Object.setPrototypeOf(a, base); console.log(Object.prototype.toString.call(a));
+console.log(Object.prototype.toString.call(new Proxy([], {})), Object.prototype.toString.call(new Proxy(() =&gt; 1, {})));</file>
+    <command args="run proxy-cross-calls.js"><stdout>3 true trap construct
+4 5 construct 4,construct 5
+TypeError
+total [["total",9]] {"total":9} [object Object] [object Object]
+2 {"id":1,"note":"x"} {"id":1,"secret":2,"note":"x"} gopd id,gopd note,gopd id,gopd secret,gopd note
+b,a ,
+true 1,2,3 1,2,3 1,2,3</stdout></command>
+    <command args="run proxy-call-traps.js"><stdout>3 true trap construct
+5 9 trap apply,trap get,trap apply
+applied 1,2 read apply
+8</stdout></command>
+    <command args="run proxy-inherited-tag.js"><stdout>[object Object] [object Object] [object Object]
+[object Refund] [object Refund]
+[object Error]
+[object Date]
+[object Array]
+[object Array] [object Function]</stdout></command>
+  </case>
   <case id="proxy-to-primitive">
-    <description>Converting a Proxy to a primitive (a template, a concatenation, String, a comparison) is refused by name, not trapped: ToPrimitive reads its methods through its traps.</description>
-    <file name="proxy-text.js">const order = new Proxy({ id: 1 }, { get: (t, k) =&gt; k === "toString" ? () =&gt; "order 1" : t[k] }); console.log(`${order}`);</file>
-    <command args="run proxy-text.js">
-      <exit>failure</exit>
-      <contains stream="stderr" line="true">tinyscript: unsupported runtime operation: converting a Proxy to a primitive (its methods are read through its traps)</contains>
-    </command>
+    <description>Converting a Proxy to a primitive (a template, a concatenation, String, join, a loose comparison, arithmetic) reads @@toPrimitive, toString and valueOf through its get trap in ECMA-262's order; a callable Proxy's text is NativeFunction's; a module namespace converts by its exported toString and may be a prototype, answering reads and in from its exports; a Map takes another prototype; as Node gives them.</description>
+    <file name="proxy-text.js">const log = [];
+const order = new Proxy({ id: 1 }, { get: (t, k) =&gt; { log.push(String(k)); return k === "toString" ? () =&gt; "order 1" : t[k]; } });
+console.log(`${order}`, order + "!", String(order), [order].join(), order == "order 1");
+console.log(log.join());
+const amount = new Proxy({}, { get: (t, k) =&gt; k === Symbol.toPrimitive ? (hint) =&gt; hint === "number" ? 42 : "forty-two" : undefined });
+console.log(+amount, `${amount}`, amount + 1, amount * 2, amount &gt; 40);
+console.log(String(new Proxy(function total() {}, {})), String(new Proxy({ a: 1 }, {})));
+try { `${new Proxy({}, { get: () =&gt; undefined })}`; } catch (error) { console.log(error.name); }
+const store = new Map([["sku", 2]]);
+Object.setPrototypeOf(store, { describe() { return "items " + this.size; } });
+console.log(store.describe(), store instanceof Map, Map.prototype.get.call(store, "sku"));</file>
+    <file name="ptp-mod.mjs">export const currency = "EUR";
+export function toString() { return "pricing module"; }</file>
+    <file name="ptp-main.mjs">import * as pricing from "./ptp-mod.mjs";
+const quote = Object.create(pricing);
+Object.defineProperty(quote, "total", { value: 12, enumerable: true });
+try { quote.tax = 1; } catch (error) { console.log(error.name); }
+console.log(`${pricing}`, quote.currency, "currency" in quote, "tax" in quote, Object.keys(quote).join(), `${quote}`);</file>
+    <command args="run proxy-text.js"><stdout>order 1 order 1! order 1 order 1 true
+Symbol(Symbol.toPrimitive),toString,Symbol(Symbol.toPrimitive),valueOf,toString,Symbol(Symbol.toPrimitive),toString,Symbol(Symbol.toPrimitive),toString,Symbol(Symbol.toPrimitive),valueOf,toString
+42 forty-two forty-two1 84 true
+function () { [native code] } [object Object]
+TypeError
+items undefined false 2</stdout></command>
+    <command args="run ptp-main.mjs"><stdout>TypeError
+pricing module EUR true false total pricing module</stdout></command>
+  </case>
+  <case id="proxy-for-in">
+    <description>A for-in over a Proxy lists its keys through its ownKeys, getOwnPropertyDescriptor and getPrototypeOf traps, at the top level and inside a function (whose names come through the library image), as Node gives them.</description>
+    <file name="proxy-for-in.js">const order = Object.create({ inherited: 1 }); order.id = 1; order.total = 2; Object.defineProperty(order, "hidden", { value: 0 }); for (const key in new Proxy(order, {})) console.log(key);</file>
+    <file name="proxy-for-in-function.js">export function main() { const seen = []; const listed = new Proxy({ id: 1 }, { ownKeys: () =&gt; ["id", "extra"], getOwnPropertyDescriptor: (t, k) =&gt; k === "extra" ? { value: 2, enumerable: true, configurable: true } : Reflect.getOwnPropertyDescriptor(t, k) }); for (const key in listed) seen.push(key); return seen.join(); }</file>
+    <command args="run proxy-for-in.js"><stdout>id
+total
+inherited</stdout></command>
+    <command args="run proxy-for-in-function.js"><stdout>"id,extra"</stdout></command>
+  </case>
+  <case id="proxy-prototype">
+    <description>A Proxy as an object's or an array's prototype answers what the object does not hold itself: its get, has and set traps run with the object as the receiver, a set without a trap defines the property on the object, and a field read in a loop asks the trap each time, at the top level and inside a function, as Node gives them.</description>
+    <file name="proxy-prototype.js">export function main() { const log = []; const defaults = new Proxy({ currency: "EUR", status: "open" }, { get(t, k, r) { log.push("get " + String(k)); return k === "owner" ? r.id : t[k]; }, has(t, k) { log.push("has " + String(k)); return k in t; }, set(t, k, v, r) { log.push("set " + String(k)); return Reflect.set(t, k, v, r); } }); const order = Object.create(defaults); order.id = 7; const seen = []; for (let i = 0; i &lt; 3; ++i) seen.push(order.currency); seen.push(order.owner, "status" in order, "id" in order, order.id); order.total = 12; seen.push(Object.keys(order).join(), Object.getPrototypeOf(order) === defaults); const quiet = Object.setPrototypeOf({ id: 8 }, new Proxy({ tax: 0.2 }, {})); quiet.note = "gift"; seen.push(quiet.tax, Object.keys(quiet).join()); const lines = Object.setPrototypeOf([], new Proxy({ 0: "default line" }, {})); seen.push(lines[0], lines.length); return seen.join("|") + " :: " + log.join(","); }</file>
+    <file name="proxy-prototype-top.js">const log = []; const defaults = new Proxy({ currency: "EUR" }, { get(t, k, r) { log.push("get " + String(k)); return t[k]; } }); const order = Object.create(defaults); order.id = 1; console.log(order.currency, order.currency, order.id, "currency" in order); console.log(log.join(","));</file>
+    <command args="run proxy-prototype.js"><stdout>"EUR|EUR|EUR|7|true|true|7|id,total|true|0.2|id,note|default line|0 :: set id,get currency,get currency,get currency,get owner,has status,set total"</stdout></command>
+    <file name="proxy-prototype-loop.js">export function main() { const log = []; const defaults = new Proxy({ currency: "EUR" }, { has(t, k) { log.push("has " + String(k)); return k in t; }, set(t, k, v, r) { log.push("set " + String(k)); return Reflect.set(t, k, v, r); } }); const order = Object.create(defaults); let n = 0; for (let i = 0; i &lt; 3; ++i) { if ("currency" in order) n++; order.total = i; } const items = Object.setPrototypeOf([1], defaults); for (let i = 0; i &lt; 2; ++i) items[3] = i; return n + " " + order.total + " " + items.length + " " + log.join(","); }</file>
+    <command args="run proxy-prototype-top.js"><stdout>EUR EUR 1 true
+get currency,get currency</stdout></command>
+    <command args="run proxy-prototype-loop.js"><stdout>"3 2 4 has currency,set total,has currency,has currency,set 3"</stdout></command>
+  </case>
+  <case id="proxy-cross-product">
+    <description>Every operation on a Proxy runs its internal methods generically, as Node gives them: live traps on get, set, has, deleteProperty, ownKeys and getOwnPropertyDescriptor in order; a handler that is itself a Proxy; a target that is a Map; an object inheriting from a Proxy; a trap that is a getter of the handler; the get invariant through a Proxy of a Proxy; getPrototypeOf behind __proto__, instanceof and isPrototypeOf; Object.prototype.toString, Object.assign, Object.isFrozen and Reflect.set.</description>
+    <file name="proxy-cross-product.js">const log = [];
+const order = { id: 7, total: 12 };
+const traced = new Proxy(order, {
+  get(t, k, r) { log.push("get " + String(k)); return Reflect.get(t, k, r); },
+  set(t, k, v, r) { log.push("set " + String(k)); return Reflect.set(t, k, v, r); },
+  has(t, k) { log.push("has " + String(k)); return k in t; },
+  deleteProperty(t, k) { log.push("delete " + String(k)); return delete t[k]; },
+  ownKeys(t) { log.push("ownKeys"); return Reflect.ownKeys(t); },
+  getOwnPropertyDescriptor(t, k) { log.push("gopd " + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); },
+});
+traced.status = "open";
+delete traced.total;
+console.log(traced.id, "id" in traced, "total" in traced, JSON.stringify(Object.entries(traced)));
+console.log(log.join(","));
+log.length = 0;
+const forwarding = new Proxy({}, { get(t, name) { log.push(name); return (...args) =&gt; Reflect[name](...args); } });
+const payment = new Proxy({ amount: 5 }, forwarding);
+payment.currency = "EUR";
+console.log(payment.amount, "currency" in payment, delete payment.amount, JSON.stringify(Object.keys(payment)), log.join(","));
+const lines = new Proxy(new Map([["sku-1", 2]]), {});
+try { lines.get("sku-1"); } catch (e) { console.log(e.constructor.name); }
+console.log(Object.prototype.toString.call(lines), Object.getPrototypeOf(lines) === Map.prototype);
+const draft = Object.create(traced); draft.note = "gift";
+console.log(JSON.stringify(Object.keys(draft)), draft.id);
+const lazyHandler = {}; Object.defineProperty(lazyHandler, "get", { get() { return (t, k) =&gt; "lazy " + String(k); } });
+console.log(new Proxy({}, lazyHandler).customer);
+const settled = Object.freeze({ total: 1 });
+for (const view of [new Proxy(settled, { get() { return 2; } }), new Proxy(new Proxy(settled, {}), { get() { return 2; } })])
+  try { view.total; } catch (e) { console.log(e.constructor.name); }
+const history = new Proxy({}, { getPrototypeOf() { return Array.prototype; } });
+console.log(history.__proto__ === Array.prototype, history instanceof Array, Array.prototype.isPrototypeOf(history));
+console.log(Object.prototype.toString.call(new Proxy([], {})), Object.prototype.toString.call(new Proxy({ [Symbol.toStringTag]: "Invoice" }, {})));
+console.log(JSON.stringify(Object.assign({}, traced)), Object.isFrozen(new Proxy(settled, {})), Reflect.set(traced, "id", 8), traced.id);
+</file>
+    <command args="run proxy-cross-product.js"><stdout>7 true false [["id",7],["status","open"]]
+set status,gopd status,delete total,get id,has id,has total,ownKeys,gopd id,get id,gopd status,get status
+5 true true ["currency"] set,getOwnPropertyDescriptor,defineProperty,get,has,deleteProperty,ownKeys,getOwnPropertyDescriptor
+TypeError
+[object Map] true
+["note"] 7
+lazy customer
+TypeError
+TypeError
+true true true
+[object Array] [object Invoice]
+{"id":7,"status":"open"} true true 8
+</stdout></command>
   </case>
   <case id="object-assign">
     <description>Object.assign reads and writes in order.</description>
@@ -236,22 +406,88 @@ setter entered
   <description>tests/arraybuffer.js runs and prints what it should.</description>
   <command args="run tests/arraybuffer.js"><stdout>0</stdout></command>
   </case>
+  <case id="sharedarraybuffer">
+  <description>tests/sharedarraybuffer.js runs and prints what it should.</description>
+  <command args="run tests/sharedarraybuffer.js"><stdout>0</stdout></command>
+  </case>
+  <case id="atomics">
+  <description>tests/atomics.js runs and prints what it should: Atomics' operations on shared and unshared integer typed arrays, their refusals, and wait, waitAsync and notify against the CLI's waiter list.</description>
+  <command args="run tests/atomics.js"><stdout>0</stdout></command>
+  </case>
+  <case id="test262-agents">
+    <description>test262's $262.agent (test262/host-262.js, apps/cli/agents.c): an agent runs on a thread of its own, receives the broadcast block and value, parks in Atomics.wait until the main agent's notify wakes it, and reports; a payment ledger's counter both agents add to keeps every addition.</description>
+    <file name="host-262.js" from="test262/host-262.js"/>
+    <file name="agents.js">
+const ledger = new Int32Array(new SharedArrayBuffer(12));
+$262.agent.start(`
+  $262.agent.receiveBroadcast(function (buffer, batch) {
+    const ledger = new Int32Array(buffer);
+    for (let i = 0; i &lt; 1000; ++i) Atomics.add(ledger, 2, 1);
+    Atomics.store(ledger, 1, 1);
+    $262.agent.report("batch " + batch + " " + Atomics.wait(ledger, 0, 0));
+    $262.agent.leaving();
+  });
+`);
+$262.agent.broadcast(ledger.buffer, 7);
+for (let i = 0; i &lt; 1000; ++i) Atomics.add(ledger, 2, 1);
+while (Atomics.load(ledger, 1) !== 1) $262.agent.sleep(1);
+let woken = 0;
+while ((woken = Atomics.notify(ledger, 0, 1)) === 0) $262.agent.sleep(1);
+let report;
+while ((report = $262.agent.getReport()) === null) $262.agent.sleep(1);
+console.log(woken, report, Atomics.load(ledger, 2));
+    </file>
+    <command args="run --script --global $host262=host-262.js#host262 agents.js"><stdout>1 batch 7 ok 2000</stdout></command>
+  </case>
+  <case id="cannot-block">
+    <description>--cannot-block runs the main agent as one that cannot suspend (test262's CanBlockIsFalse): Atomics.wait on shared memory throws a TypeError, even when the element differs; waitAsync and notify still answer.</description>
+    <file name="cannot-block.js">const ledger = new Int32Array(new SharedArrayBuffer(8)); let thrown = ""; try { Atomics.wait(ledger, 0, 1, 0); } catch (error) { thrown = error.constructor.name; } console.log(thrown, Atomics.waitAsync(ledger, 0, 1).value, Atomics.notify(ledger, 0));</file>
+    <command args="run --cannot-block cannot-block.js"><stdout>TypeError not-equal 0</stdout></command>
+    <command args="run cannot-block.js"><stdout> not-equal 0</stdout></command>
+  </case>
+  <case id="native-accessors-without-dispatch">
+    <description>A program that calls no function by value, and so has no dispatcher, still reads a built-in's getter and assigns through its setter.</description>
+    <file name="native-accessors.js">
+export function main() {
+    RegExp.input = "abc";
+    const assigned = (RegExp.input = "xyz");
+    return [Map[Symbol.species] === Map, ArrayBuffer[Symbol.species] === ArrayBuffer,
+        Uint8Array[Symbol.species] === Uint8Array, Promise[Symbol.species] === Promise, assigned, RegExp.input];
+}
+    </file>
+    <command args="run native-accessors.js"><stdout>[true,true,true,true,"xyz","xyz"]</stdout></command>
+  </case>
   <case id="typedarrays">
   <description>tests/typedarrays.js runs and prints what it should.</description>
   <command args="run tests/typedarrays.js"><stdout>0</stdout></command>
+  </case>
+  <case id="typedarray-callbacks">
+  <description>tests/typedarray-callbacks.js runs and prints what it should: %TypedArray%.prototype's callback methods on the visit driver.</description>
+  <command args="run tests/typedarray-callbacks.js"><stdout>0</stdout></command>
+  </case>
+  <case id="iterable-construction">
+  <description>tests/iterable-construction.js runs and prints what it should: Set, Map, WeakSet, WeakMap and typed arrays made from iterables on the iteration driver, and %TypedArray%.from with a mapping function.</description>
+  <command args="run tests/iterable-construction.js"><stdout>0</stdout></command>
   </case>
   <case id="bigint-typedarray-console">
     <description>console.log prints a BigInt64Array's and a BigUint64Array's elements as BigInts, as Node does: each element read makes a BigInt.</description>
     <file name="bigint-console.js">const ledger = new BigInt64Array([-1n, 2n ** 62n]); console.log(ledger, new BigUint64Array(ledger.buffer), { ...ledger });</file>
     <command args="run bigint-console.js"><stdout>BigInt64Array(2) [ -1n, 4611686018427387904n ] BigUint64Array(2) [ 18446744073709551615n, 4611686018427387904n ] { '0': -1n, '1': 4611686018427387904n }</stdout></command>
   </case>
-  <case id="bigint-typedarray-method-refused">
-    <description>A %TypedArray% method that reads elements as Numbers (at, join, includes, indexOf, lastIndexOf, fill, sort, toSorted, with, toString) is refused on a BigInt64Array by name, not answered with Numbers.</description>
-    <file name="bigint-method.js">const balances = new BigInt64Array([5n]); console.log(balances.at(0));</file>
-    <command args="run bigint-method.js">
-      <exit>failure</exit>
-      <contains stream="stderr" line="true">tinyscript: unsupported runtime operation: this method of a BigInt64Array or BigUint64Array</contains>
-    </command>
+  <case id="bigint-typedarray-methods">
+    <description>The %TypedArray% methods read a BigInt64Array's and a BigUint64Array's elements as BigInts, as Node does: at, join and toString, a search for a BigInt (a Number is not found), fill and with by ToBigInt, and sort by signed or unsigned 64 bits.</description>
+    <file name="bigint-methods.js">const balances = new BigInt64Array([5n, -6n, 2n ** 63n - 1n]); const totals = new BigUint64Array([2n ** 64n - 1n, 1n]); console.log(balances.at(-2), `${balances}`, balances.indexOf(-6n), balances.includes(5), balances.toSorted().join(), totals.toSorted().join(), new BigUint64Array(2).fill(-1n).join(), balances.with(0, 1n).join());</file>
+    <command args="run bigint-methods.js"><stdout>-6n 5,-6,9223372036854775807 1 false -6,5,9223372036854775807 1,18446744073709551615 18446744073709551615,18446744073709551615 1,-6,9223372036854775807</stdout></command>
+  </case>
+  <case id="typedarray-receiver-define">
+    <description>An ordinary set onto a typed array receiver (Reflect.set with a receiver) defines its numeric key by the typed array's [[DefineOwnProperty]] (10.4.5.3): false for an index out of range or "-0", the element stored for a valid one, as Node gives it.</description>
+    <file name="receiver-define.js">const ledger = new BigInt64Array(2); console.log(Reflect.set({}, 9, 1n, ledger), Reflect.set({}, "-0", 1n, ledger), Reflect.set({}, 1, 4n, ledger), ledger[1], Reflect.set({}, 9, 1, new Float64Array(1)));</file>
+    <command args="run receiver-define.js"><stdout>false false true 4n false</stdout></command>
+  </case>
+  <case id="typedarray-super-set">
+    <description>A super assignment whose home's prototype is a typed array sets a valid index as an ordinary set on this (10.4.5.5): this gets the property, the typed array keeps its element, and a frozen this throws a TypeError, as Node gives it. Before, the set was refused with UNSUPPORTED.</description>
+    <file name="super-set.js">class Account { credit() { super[0] = 7n; return this[0]; } } const proto = new BigInt64Array(1); Object.setPrototypeOf(Account.prototype, proto); const account = new Account(); const frozen = Object.freeze(new Account()); let refused = ""; try { frozen.credit(); } catch (error) { refused = error.name; } console.log(account.credit(), proto[0], Object.keys(account), refused);</file>
+    <command args="run super-set.js"><stdout>7n 0n [ '0' ] TypeError</stdout></command>
   </case>
   <case id="dataview">
   <description>tests/dataview.js runs and prints what it should.</description>
@@ -269,6 +505,126 @@ setter entered
   <description>tests/finalization-registry.js runs and prints what it should.</description>
   <command args="run tests/finalization-registry.js"><stdout>0</stdout></command>
   </case>
+  <case id="disposable-stack">
+  <description>tests/disposable-stack.js runs and prints what it should: use, adopt, defer, move and dispose, disposal in reverse order, SuppressedError, and the refusals.</description>
+  <command args="run tests/disposable-stack.js"><stdout>0</stdout></command>
+  </case>
+  <case id="shadow-realm">
+  <description>tests/shadow-realm.js runs and prints what it should: a ShadowRealm's completion values, its own globals and built-ins, a Script's vars and functions as the realm's globals and its let and const as the evaluation's own (declared again by the next, read on by a function made in the first), WrappedFunctions with their target's name and length in both directions, a throw from the realm as the caller's TypeError, a SyntaxError for a source that does not compile or declares a name twice, a BigInt literal compiled at run time, and the refusals.</description>
+  <command args="run tests/shadow-realm.js"><stdout>0</stdout></command>
+  </case>
+  <case id="shadow-realm-import-value">
+    <description>ShadowRealm's importValue runs a module of the image's --import-candidates in the realm and fulfills its promise with the export, a function wrapped with its name and length; a name the module does not export, a specifier no candidate has, a module that does not compile and one that throws each reject with a TypeError. Without --import-candidates the image keeps no module text, and the import rejects.</description>
+    <file name="main.js">const pricing = new ShadowRealm();
+const rate = await pricing.importValue("./discounts.js", "rate");
+const discounted = await pricing.importValue("./discounts.js", "discounted");
+console.log(rate, discounted(200), discounted.name, discounted.length);
+for (const [specifier, name] of [["./discounts.js", "percent"], ["./refunds.js", "rate"], ["./broken.js", "rate"], ["./failing.js", "rate"]])
+  await pricing.importValue(specifier, name).then(() =&gt; console.log("fulfilled"), (e) =&gt; console.log(specifier, name, e.constructor === TypeError));
+</file>
+    <file name="discounts.js">const percent = 10;
+export const rate = percent / 100;
+export function discounted(total) { return total - total * rate; }
+</file>
+    <file name="broken.js">export const rate = ;
+</file>
+    <file name="failing.js">throw new RangeError("no rule for this region");
+</file>
+    <command args="run --import-candidates . main.js"><stdout>0.1 180 discounted 1
+./discounts.js percent true
+./refunds.js rate true
+./broken.js rate true
+./failing.js rate true
+</stdout></command>
+    <command args="run main.js"><exit>failure</exit><stderr>tinyscript: uncaught exception: TypeError: importValue: no module of the image has that specifier
+    at main.js:2:28
+</stderr></command>
+  </case>
+  <case id="function-constructor-converts-arguments">
+    <description>The Function constructor converts each argument with ToString before it compiles, a toString of the program's included (replayed on the replay driver): the parameters and the body come from the objects' texts, in order, and a throw from one stops the conversions after it.</description>
+    <file name="main.js">const parameter = { toString() { return "order"; } };
+const body = { toString() { return "return order.total * 2;"; } };
+console.log(new Function(parameter, body)({ total: 21 }));
+let converted = [];
+const first = { toString() { converted.push("first"); return "a"; } };
+const second = { toString() { converted.push("second"); throw new RangeError("no body"); } };
+const third = { toString() { converted.push("third"); return ""; } };
+try { Function(first, second, third); } catch (e) { console.log(e.constructor === RangeError, converted.join()); }
+</file>
+    <command args="run main.js"><stdout>42
+true first,second
+</stdout></command>
+  </case>
+  <case id="function-constructor-names-regexp">
+    <description>A body the Function constructor compiles may name RegExp, construct with it and use a regular expression literal: the realm's RegExp makes the objects, as in the program.</description>
+    <file name="main.js">const constructor = new Function("return RegExp");
+const matches = new Function("sku", "return new RegExp('^sku-[0-9]+$').test(sku)");
+const number = new Function("order", "return /[0-9]+/.exec(order)[0]");
+console.log(constructor() === RegExp, matches("sku-77"), matches("order-1"), number("order-1042"));
+</file>
+    <command args="run main.js"><stdout>true true false 1042
+</stdout></command>
+  </case>
+  <case id="function-constructor-new-target-prototype">
+    <description>Function and GeneratorFunction constructed with a new target of their own (a subclass, Reflect.construct) give the function the new target's prototype, or the constructor's when it is no object; a generator or async function is an instance of its constructor before anything reads its properties.</description>
+    <file name="main.js">class PricingRule extends Function {
+    describe() { return "rule of " + this.length; }
+}
+const discount = new PricingRule("total", "return total * 0.9");
+console.log(discount instanceof PricingRule, discount instanceof Function, discount.describe(), discount(200));
+function Target() {}
+Target.prototype = { kind: "custom" };
+const custom = Reflect.construct(Function, ["return 7"], Target);
+Target.prototype = null;
+const fallback = Reflect.construct(Function, [], Target);
+console.log(Object.getPrototypeOf(custom).kind, custom(), Object.getPrototypeOf(fallback) === Function.prototype);
+const GeneratorFunction = Object.getPrototypeOf(function* () {}).constructor;
+class Steps extends GeneratorFunction {}
+const steps = new Steps("yield 'packed'; yield 'shipped';");
+console.log(steps instanceof Steps, [...steps()].join());
+function* batches() {}
+async function settle() {}
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+console.log(batches instanceof GeneratorFunction, settle instanceof AsyncFunction, batches instanceof AsyncFunction);
+</file>
+    <command args="run main.js"><stdout>true true rule of 1 180
+custom 7 true
+true packed,shipped
+true true false
+</stdout></command>
+  </case>
+  <case id="async-disposable-stack">
+  <description>tests/async-disposable-stack.js runs and prints what it should: disposeAsync awaits each resource the last first, a sync @@dispose's result unawaited, errors as SuppressedError, and the refusals.</description>
+  <command args="run tests/async-disposable-stack.js"><stdout>0</stdout></command>
+  </case>
+  <case id="array-from-async">
+  <description>tests/array-from-async.js runs and prints what it should: Array.fromAsync over an async iterable, a sync iterable and an array-like, each value and mapped value awaited, a failing mapper or rejected value closing the iterator, refusals as rejections, and a constructor as this.</description>
+  <command args="run tests/array-from-async.js"><stdout>0</stdout></command>
+  </case>
+  <case id="array-species-copy">
+  <description>tests/array-species-copy.js runs and prints what it should: slice, splice, concat and flat with a subclass's or another species, a Proxy receiver whose traps run in the specified order, a length getter and converted positions, concat reading an index getter once, Array.of on a non-constructor making an Array, the TypeErrors of a bad constructor, a frozen result and a non-extensible flat result, nesting deeper than any fixed bound, and a long copy in bounded steps.</description>
+  <command args="run tests/array-species-copy.js"><stdout>0</stdout></command>
+  </case>
+  <case id="buffer-species">
+  <description>tests/buffer-species.js runs and prints what it should: subarray and ArrayBuffer slice with a subclass's or another species, the start converted before the constructor is read, the species' arguments, and the TypeErrors of a species answering the same, a short or no buffer, or another content type.</description>
+  <command args="run tests/buffer-species.js"><stdout>0</stdout></command>
+  </case>
+  <case id="iterator-limit">
+  <description>tests/iterator-limit.js runs and prints what it should: take and drop with an object limit converted by its valueOf before next is read, and a throwing conversion or a limit out of range closing the iterator.</description>
+  <command args="run tests/iterator-limit.js"><stdout>0</stdout></command>
+  </case>
+  <case id="array-elements-guest">
+  <description>tests/array-elements-guest.js runs and prints what it should: reverse, toReversed, with, toSpliced, copyWithin, fill, push, unshift, shift, includes, indexOf and lastIndexOf over a Proxy run its get, has, set and deleteProperty traps in the specification's order, an array-like's index getters run, and a push reaches a prototype's index setter.</description>
+  <command args="run tests/array-elements-guest.js"><stdout>0</stdout></command>
+  </case>
+  <case id="array-join-guest">
+  <description>tests/array-join-guest.js runs and prints what it should: join, toString, String, a template and + over elements whose toString is the program's convert each once in order after the separator, an array-like's length getter, separator and index getter run once each in that order, a throw and a Symbol stop the join, toString calls a receiver's own join or Object.prototype.toString, and an array that holds itself joins as "" there.</description>
+  <command args="run tests/array-join-guest.js"><stdout>0</stdout></command>
+  </case>
+  <case id="array-sort-guest">
+  <description>tests/array-sort-guest.js runs and prints what it should: sort and toSorted without a comparator keying objects by their guest toString once each, an index's and a prototype's getter and setter, a comparator's object answer, a Symbol's TypeError, a hole made non-configurable, and a long list in bounded steps.</description>
+  <command args="run tests/array-sort-guest.js"><stdout>0</stdout></command>
+  </case>
   <case id="web">
   <description>JSON.parse(text) lowers to its intrinsic; a patched member is called, and an argument that runs code keeps the generic call.</description>
   <command args="run tests/web.js"><stdout>0</stdout></command>
@@ -280,6 +636,15 @@ setter entered
   <case id="url">
   <description>tests/url.js runs and prints what it should: URL's parser, hosts, getters and setters, and URLSearchParams on its own and as a URL's searchParams.</description>
   <command args="run tests/url.js"><stdout>0</stdout></command>
+  </case>
+  <case id="intl-locale">
+  <description>tests/intl-locale.js runs and prints what it should: Intl.getCanonicalLocales and Intl.Locale, with CLDR's aliases and likely subtags compiled in.</description>
+  <command args="run tests/intl-locale.js"><stdout>0</stdout></command>
+  </case>
+  <case id="families-intl">
+    <description>Intl reached by a computed name builds its family (TA_FAMILY_INTL).</description>
+    <file name="families-intl.js">var space = this["In" + "tl"]; console.log(space.getCanonicalLocales("EN-gb")[0], new space.Locale("sh").maximize().toString());</file>
+    <command args="run --script families-intl.js"><stdout>en-GB sr-Latn-RS</stdout></command>
   </case>
   <case id="console">
   <description>console with any number of arguments: one message each (WHATWG Console, Logger and Formatter).</description>
@@ -339,11 +704,11 @@ warnerrorlog
   <command args="run tests/symbol-boxes.js"><stdout>0</stdout></command>
   </case>
   <case id="reflect-construct">
-  <description>tests/reflect-construct.js runs and prints what it should.</description>
+  <description>tests/reflect-construct.js runs and prints what it should: among the rest, a list that is no array read through its length getter and index getter once each on the caller's frame, a length object converted through its valueOf, and a length getter's throw passed on.</description>
   <command args="run tests/reflect-construct.js"><stdout>0</stdout></command>
   </case>
   <case id="reflect-properties">
-  <description>tests/reflect-properties.js runs and prints what it should.</description>
+  <description>tests/reflect-properties.js runs and prints what it should: among the rest, Reflect.get converting a key object through its toString and passing on its throw, Reflect.apply and apply reading a list that is no array through its length getter once, an array's new length converted twice (ToUint32, then ToNumber) before the definition checks that the length is still writable, by defineProperty, an assignment and Reflect.set alike, and an array iterator over a list with a length getter reading its index before the length.</description>
   <command args="run tests/reflect-properties.js"><stdout>0</stdout></command>
   </case>
   <case id="reflect-set">
@@ -358,6 +723,7 @@ warnerrorlog
   <description>tests/regexp-exec.js runs and prints what it should.</description>
   <command args="run tests/regexp-exec.js"><stdout>0</stdout></command>
   </case>
+  <case id="regexp-legacy"><description>tests/regexp-legacy.js runs and prints what it should: RegExp's legacy static accessors ($1 to $9, input, lastMatch, lastParen, leftContext, rightContext).</description><command args="run tests/regexp-legacy.js"><stdout>0</stdout></command></case>
   <case id="regexp-string">
   <description>tests/regexp-string.js runs and prints what it should.</description>
   <command args="run tests/regexp-string.js"><stdout>0</stdout></command>
@@ -530,6 +896,11 @@ warnerrorlog
   <description>tests/error-constructors.js runs and prints what it should.</description>
   <command args="run tests/error-constructors.js"><stdout>0</stdout></command>
   </case>
+  <case id="error-stack">
+  <description>Error.prototype.stack is an accessor: a string for an error, a string-only setter that ignores the prototype.</description>
+  <command args="run tests/error-stack.js"><stdout>0</stdout></command>
+  <command args="run --target wasm tests/error-stack.js"><stdout>0</stdout></command>
+  </case>
   <case id="aggregate-error">
   <description>tests/aggregate-error.js runs and prints what it should.</description>
   <command args="run tests/aggregate-error.js"><stdout>0</stdout></command>
@@ -545,10 +916,6 @@ warnerrorlog
   <case id="numeric-coercions">
   <description>A false assertion cannot convert the argument or select a layout.</description>
   <command args="run tests/numeric-coercions.js"><stdout>0</stdout></command>
-  </case>
-  <case id="images-iterator-result-tags-wasm">
-  <description>A legacy compiler emitted tag 9 and specialized value/done imports.</description>
-  <command args="run tests/images/iterator-result-tags.wasm"><stdout>0</stdout></command>
   </case>
   <case id="date-parse-own">
     <description>Date parses what toDateString writes, as local midnight, and a bare number as QuickJS-ng and V8 both read it (a month of 2001, 2000, or a year); other numbers are no date (d-date-parse-own). Output recorded from Node.</description>
@@ -567,18 +934,18 @@ warnerrorlog
   </case>
   <case id="console-inspect">
     <description>console.log formats values as util.inspect does in Node (d-console-inspect): quoting, keys, holes, depth, circular references, class instances, functions and classes, getters, errors without a stack, -0 and bigints, one line or one entry a line, numbers in columns. The expected text is Node 22's.</description>
-    <file name="inspect.js"><![CDATA[
+    <file name="inspect.js">
 console.log({ order: { id: 'ORD-1', lines: [{ sku: 'a', qty: 2 }, { sku: 'b', qty: 1 }], customer: { name: 'Ada', address: { city: 'Lyon' } } } });
 console.log([[1, 2, [3, 4, [5, [6]]]], { a: { b: { c: { d: { e: 1 } } } } }]);
-console.log(Array.from({ length: 120 }, (_, i) => i));
-console.log(Array.from({ length: 8 }, (_, i) => -i * 1000));
+console.log(Array.from({ length: 120 }, (_, i) =&gt; i));
+console.log(Array.from({ length: 8 }, (_, i) =&gt; -i * 1000));
 console.log(['a', 'bb', 'ccc', 'dddd', 'eeeee', 'ffffff', 'ggggggg', 'h']);
 console.log([1, 'two', 3, 'four', 5, 'six', 7]);
 console.log([1.5, 22.25, 333, 4444.5, 5, 66, 777, 8, 99, 1000, 11, 12]);
 function charge(amount) { return amount; } charge.currency = 'EUR';
 console.log(charge, [charge], { charge });
 const list = [1, 2, 3]; list.total = 6; console.log(list);
-console.log([console.log, Math.max, charge.bind(null), () => 1, async () => 2, function* gen() {}, class {}, class Base { m() {} }]);
+console.log([console.log, Math.max, charge.bind(null), () =&gt; 1, async () =&gt; 2, function* gen() {}, class {}, class Base { m() {} }]);
 console.log('mixed', 1, -0, 2n, null, undefined, true, Symbol('id'), [1], { x: 'y' });
 console.log(-0); console.log(10n); console.log(Symbol()); console.log(undefined); console.log(null);
 console.log([, , 1, , ], [undefined, null], [[]], [{}], {});
@@ -595,8 +962,8 @@ const e = new TypeError('declined'); if (e.stack) delete e.stack; console.log([e
 const named = new Error('with code'); if (named.stack) delete named.stack; named.code = 'E1'; console.log(named);
 {
 console.log(["it's", 'say "hi"', `both ' and "`, 'all \' " `', 'a\nb', '\x00\x1f\x7f\x9f\\', '\ud800x']);
-console.log(Array.from({length: 30}, (_, i) => i * 3));
-console.log(Array.from({length: 10}, (_, i) => 'item' + i));
+console.log(Array.from({length: 30}, (_, i) =&gt; i * 3));
+console.log(Array.from({length: 10}, (_, i) =&gt; 'item' + i));
 console.log({ a: 1, 'b-c': 2, $ok: 3, _x: 4, [Symbol('s')]: 5, 10: 6, 2: 7 });
 console.log({ a: { b: { c: { d: 1 } } }, arr: [[[[1]]]] });
 console.log([1, , 3, , , 6]);
@@ -613,8 +980,8 @@ console.log([{a: 1, b: 2}, {a: 3, b: 4}]);
 console.log({ k1: 'aaaaaaaaaa', k2: 'bbbbbbbbbb', k3: 'cccccccccc', k4: 'dddddddddd', k5: 'eeeeeeeeee' });
 console.log([-0, 0, 1n, Symbol('q'), undefined, null, NaN, 1e21, true]);
 }
-]]></file>
-    <command args="run --script inspect.js"><stdout><![CDATA[
+</file>
+    <command args="run --script inspect.js"><stdout>
 {
   order: {
     id: 'ORD-1',
@@ -677,15 +1044,15 @@ mixed 1 -0 2n null undefined true Symbol(id) [ 1 ] { x: 'y' }
 Symbol()
 undefined
 null
-[ <2 empty items>, 1, <1 empty item> ] [ undefined, null ] [ [] ] [ {} ] {}
+[ &lt;2 empty items&gt;, 1, &lt;1 empty item&gt; ] [ undefined, null ] [ [] ] [ {} ] {}
 {} [Object: null prototype] { a: 1 }
 [
   Payment { amount: 12, lines: [ 1, 2 ] },
   Payment { amount: 12, lines: [ 1, 2 ] }
 ] { payment: Payment { amount: 12, lines: [ 1, 2 ] } }
 [
-  <ref *1> { name: 'a', b: { name: 'b', a: [Circular *1] } },
-  <ref *2> { name: 'b', a: <ref *1> { name: 'a', b: [Circular *2] } }
+  &lt;ref *1&gt; { name: 'a', b: { name: 'b', a: [Circular *1] } },
+  &lt;ref *2&gt; { name: 'b', a: &lt;ref *1&gt; { name: 'a', b: [Circular *2] } }
 ]
 {
   'key with space': 1,
@@ -753,10 +1120,10 @@ null
 ]
 { '2': 7, '10': 6, a: 1, 'b-c': 2, '$ok': 3, _x: 4, [Symbol(s)]: 5 }
 { a: { b: { c: [Object] } }, arr: [ [ [Array] ] ] }
-[ 1, <1 empty item>, 3, <2 empty items>, 6 ]
-[ <5 empty items> ]
+[ 1, &lt;1 empty item&gt;, 3, &lt;2 empty items&gt;, 6 ]
+[ &lt;5 empty items&gt; ]
 [Object: null prototype] {}
-<ref *1> { x: 1, self: [Circular *1] }
+&lt;ref *1&gt; { x: 1, self: [Circular *1] }
 Order { id: 1 }
 [class Order]
 [class Sub extends Order]
@@ -787,11 +1154,11 @@ zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
   NaN,       1e+21,
   true
 ]
-]]></stdout></command>
+</stdout></command>
   </case>
   <case id="console-inspect-kinds">
     <description>console.log formats the built-in kinds as util.inspect does in Node (d-console-inspect): Map and Set with their size and entries, WeakMap and WeakSet, Date as its ISO text, RegExp, boxed primitives, promises and their state, typed arrays and ArrayBuffer, arguments objects, subclasses and Symbol.toStringTag read as data, depth and the hundred-entry limit. The expected text is Node 22's.</description>
-    <file name="kinds.js"><![CDATA[
+    <file name="kinds.js">
 const order = { id: 7, total: 12.5 };
 console.log(new Map());
 console.log(new Map([["a", 1], ["b", { c: 2 }]]));
@@ -809,9 +1176,9 @@ console.log(new Number(3), new String("ab"), new Boolean(false));
 console.log([new Number(-0), Object(1n), Object(Symbol("s"))]);
 console.log(Promise.resolve(1));
 console.log(Promise.resolve({ a: 1 }));
-console.log(new Promise(() => {}));
-const rejected = Promise.reject(new Error("no")); rejected.catch(() => {});
-console.log(Promise.reject(3).catch(() => {}) && 0);
+console.log(new Promise(() =&gt; {}));
+const rejected = Promise.reject(new Error("no")); rejected.catch(() =&gt; {});
+console.log(Promise.reject(3).catch(() =&gt; {}) &amp;&amp; 0);
 console.log(new Uint8Array(0));
 console.log(new Uint8Array([1, 2, 255]));
 console.log({ bytes: new Uint8Array(3) });
@@ -826,8 +1193,8 @@ console.log(new Tags([1]));
 const pattern = /p/; pattern.extra = 1; console.log(pattern);
 const day = new Date(0); day.label = "epoch"; console.log(day);
 console.log(new WeakMap(), new WeakSet());
-console.log(new Map(Array.from({ length: 30 }, (_, i) => [i, i])));
-console.log(new Set(Array.from({ length: 120 }, (_, i) => i)));
+console.log(new Map(Array.from({ length: 30 }, (_, i) =&gt; [i, i])));
+console.log(new Set(Array.from({ length: 120 }, (_, i) =&gt; i)));
 console.log([[new Map([[1, { deep: { deeper: 1 } }]])]]);
 function* steps() { yield 1; }
 console.log(steps());
@@ -841,15 +1208,15 @@ console.log(new Bytes(2));
 console.log({ when: new Date(8.64e15), d: new Date(-1) });
 console.log([new Boolean(true), new String("it's")]);
 console.log(new Set([new Set([new Set([new Set([1])])])]));
-]]></file>
-    <command args="run --script kinds.js"><stdout><![CDATA[
+</file>
+    <command args="run --script kinds.js"><stdout>
 Map(0) {}
-Map(2) { 'a' => 1, 'b' => { c: 2 } }
+Map(2) { 'a' =&gt; 1, 'b' =&gt; { c: 2 } }
 Set(0) {}
 Set(3) { 1, 'two', { id: 7, total: 12.5 } }
-{ tags: Set(1) { 'x' }, byID: Map(1) { 1 => { id: 7, total: 12.5 } } }
-Map(1) { { id: 7, total: 12.5 } => Set(2) { 1, 2 } }
-<ref *1> Map(1) { 'self' => [Circular *1] }
+{ tags: Set(1) { 'x' }, byID: Map(1) { 1 =&gt; { id: 7, total: 12.5 } } }
+Map(1) { { id: 7, total: 12.5 } =&gt; Set(2) { 1, 2 } }
+&lt;ref *1&gt; Map(1) { 'self' =&gt; [Circular *1] }
 1970-01-01T00:00:00.000Z
 { placed: 2026-12-05T09:30:00.000Z }
 Invalid Date
@@ -859,51 +1226,51 @@ Invalid Date
 [ [Number: -0], [BigInt: 1n], [Symbol: Symbol(s)] ]
 Promise { 1 }
 Promise { { a: 1 } }
-Promise { <pending> }
+Promise { &lt;pending&gt; }
 0
 Uint8Array(0) []
 Uint8Array(3) [ 1, 2, 255 ]
 { bytes: Uint8Array(3) [ 0, 0, 0 ] }
-ArrayBuffer { [Uint8Contents]: <00 00 00 00>, [byteLength]: 4 }
+ArrayBuffer { [Uint8Contents]: &lt;00 00 00 00&gt;, [byteLength]: 4 }
 [Arguments] { '0': 1, '1': 'a' }
 [Arguments] {}
 { items: 2, [Symbol(Symbol.toStringTag)]: 'Cart' }
-Ledger(1) [Map] { 'k' => 1 }
+Ledger(1) [Map] { 'k' =&gt; 1 }
 Tags(1) [Set] { 1 }
 /p/ { extra: 1 }
 1970-01-01T00:00:00.000Z { label: 'epoch' }
-WeakMap { <items unknown> } WeakSet { <items unknown> }
+WeakMap { &lt;items unknown&gt; } WeakSet { &lt;items unknown&gt; }
 Map(30) {
-  0 => 0,
-  1 => 1,
-  2 => 2,
-  3 => 3,
-  4 => 4,
-  5 => 5,
-  6 => 6,
-  7 => 7,
-  8 => 8,
-  9 => 9,
-  10 => 10,
-  11 => 11,
-  12 => 12,
-  13 => 13,
-  14 => 14,
-  15 => 15,
-  16 => 16,
-  17 => 17,
-  18 => 18,
-  19 => 19,
-  20 => 20,
-  21 => 21,
-  22 => 22,
-  23 => 23,
-  24 => 24,
-  25 => 25,
-  26 => 26,
-  27 => 27,
-  28 => 28,
-  29 => 29
+  0 =&gt; 0,
+  1 =&gt; 1,
+  2 =&gt; 2,
+  3 =&gt; 3,
+  4 =&gt; 4,
+  5 =&gt; 5,
+  6 =&gt; 6,
+  7 =&gt; 7,
+  8 =&gt; 8,
+  9 =&gt; 9,
+  10 =&gt; 10,
+  11 =&gt; 11,
+  12 =&gt; 12,
+  13 =&gt; 13,
+  14 =&gt; 14,
+  15 =&gt; 15,
+  16 =&gt; 16,
+  17 =&gt; 17,
+  18 =&gt; 18,
+  19 =&gt; 19,
+  20 =&gt; 20,
+  21 =&gt; 21,
+  22 =&gt; 22,
+  23 =&gt; 23,
+  24 =&gt; 24,
+  25 =&gt; 25,
+  26 =&gt; 26,
+  27 =&gt; 27,
+  28 =&gt; 28,
+  29 =&gt; 29
 }
 Set(120) {
   0,
@@ -1008,22 +1375,22 @@ Set(120) {
   99,
   ... 20 more items
 }
-[ [ Map(1) { 1 => [Object] } ] ]
+[ [ Map(1) { 1 =&gt; [Object] } ] ]
 Object [Generator] {}
 Object [Array Iterator] {}
-Map(2) { 'a' => 1, 'c' => 3 }
+Map(2) { 'a' =&gt; 1, 'c' =&gt; 3 }
 Set(2) { 1, 2 }
-Map(2) { 0 => 'zero', 1 => 'one' }
+Map(2) { 0 =&gt; 'zero', 1 =&gt; 'one' }
 [Object: null prototype] [Bare] {}
 Bytes(2) [Uint8Array] [ 0, 0 ]
 { when: +275760-09-13T00:00:00.000Z, d: 1969-12-31T23:59:59.999Z }
 [ [Boolean: true], [String: "it's"] ]
 Set(1) { Set(1) { Set(1) { [Set] } } }
-]]></stdout></command>
+</stdout></command>
   </case>
   <case id="expando-properties">
     <description>Map, Set, WeakMap, WeakSet, Date, RegExp and typed arrays take own properties: written, read, listed, deleted, enumerated by for-in and printed, a Map's own get shadowing its method, size still a getter only (a TypeError when written), and a copy made by new Map not sharing them. A collection's own properties live in a record beside its table, made by the first write. Before, a write to a Map, a Set, a WeakMap or a WeakSet trapped the engine. The expected text is Node 22's.</description>
-    <file name="expando.js"><![CDATA[
+    <file name="expando.js">
 const cart = new Map([["sku-1", 2]]);
 cart.owner = "ana";
 cart["currency"] = "EUR";
@@ -1040,18 +1407,18 @@ const placed = new Date(0); placed.zone = "UTC"; console.log(placed.zone, placed
 const sku = /^SKU-\d+$/; sku.purpose = "check"; console.log(sku.purpose, sku.test("SKU-12"), sku);
 const bytes = new Uint8Array([1, 2]); bytes.encoding = "raw"; console.log(bytes.encoding, bytes);
 const copy = new Map(cart); console.log(copy.owner, Object.keys(copy));
-cart.get = () => "shadowed"; console.log(cart.get("sku-1"));
+cart.get = () =&gt; "shadowed"; console.log(cart.get("sku-1"));
 for (const key in cart) console.log("for-in", key);
 console.log(Object.entries(tags));
-]]></file>
-    <command args="run --script expando.js"><stdout><![CDATA[
+</file>
+    <command args="run --script expando.js"><stdout>
 ana EUR 1 2 true true
 [ 'owner', 'currency' ] true true [ 'owner' ]
-Map(1) { 'sku-1' => 2, owner: 'ana' }
+Map(1) { 'sku-1' =&gt; 2, owner: 'ana' }
 2 [ 'sku-1', 'sku-2' ] {"owner":"ana"}
 TypeError
 Set(1) { 'new', source: 'import' } true 1
-cache WeakMap { <items unknown>, label: 'cache' }
+cache WeakMap { &lt;items unknown&gt;, label: 'cache' }
 marks
 UTC 1970-01-01T00:00:00.000Z { zone: 'UTC' }
 check true /^SKU-\d+$/ { purpose: 'check' }
@@ -1061,6 +1428,289 @@ shadowed
 for-in owner
 for-in get
 [ [ 'source', 'import' ] ]
-]]></stdout></command>
+</stdout></command>
+  </case>
+  <case id="typed-array-on-chain">
+    <description>A typed array on an object's chain answers every numeric key itself (10.4.5): an index it holds is read through it and written as the receiver's own; an index it does not hold reads as undefined, is not in the object and is never created by a write; a BigInt element reads through it; and an accessor of the same index on its prototype is never reached. Before, a write past its length created the property, and a BigInt element or a missing index read the prototype's accessor. The expected text is Node 22's.</description>
+    <file name="chain.js">"use strict";
+const cents = new Int32Array([1250, 499]);
+const invoice = Object.create(cents);
+invoice[1] = 520; invoice[7] = 1; invoice.note = "late";
+console.log(cents.join(), Object.keys(invoice).join(), invoice[7], 7 in invoice, 1 in invoice);
+const lines = Object.setPrototypeOf([], cents); lines[4] = 3;
+console.log(lines.length, Object.hasOwn(lines, 4));
+const totals = Object.create(new BigInt64Array([9000n])); totals[0] += 1n;
+console.log(totals[0], Object.getPrototypeOf(totals)[0]);
+Object.defineProperty(Int32Array.prototype, 3, { get() { return "prototype"; }, set(v) { throw new Error("unreachable"); }, configurable: true });
+invoice[3] = 2;
+console.log(invoice[3], Object.hasOwn(invoice, 3), Reflect.set(cents, 3, 2, invoice));</file>
+    <command args="run --script chain.js"><stdout>1250,499 1,note undefined false true
+0 false
+9001n 9000n
+undefined false true</stdout></command>
+  </case>
+  <case id="date-subclass-now">
+    <description>A Date subclass, or Reflect.construct of Date with another new target, constructed with no arguments reads the clock and takes the new target's prototype: the prototype waits on the stack under the clock's reply. Before, it was refused. The expected text is Node 22's.</description>
+    <file name="day.js">"use strict";
+class Placed extends Date { label() { return "placed"; } }
+const before = Date.now(), placed = new Placed(), after = Date.now();
+function Stamp() {}
+Stamp.prototype = Object.create(Date.prototype, { kind: { value: "stamp" } });
+const stamp = Reflect.construct(Date, [], Stamp);
+console.log(placed.label(), Object.getPrototypeOf(placed) === Placed.prototype, placed.getTime() &gt;= before &amp;&amp; placed.getTime() &lt;= after,
+  stamp.kind, stamp instanceof Date, new Placed(0).toISOString());</file>
+    <command args="run --script day.js"><stdout>placed true true stamp true 1970-01-01T00:00:00.000Z</stdout></command>
+    <command args="run --target wasm --script day.js"><stdout>placed true true stamp true 1970-01-01T00:00:00.000Z</stdout></command>
+  </case>
+  <case id="global-key-then-builtin">
+    <description>A new key on globalThis leaves the built-ins as they were, and a built-in replaced after it is still seen, by a bare name and through the global object.</description>
+    <file name="global-key.js">globalThis.config ??= { currency: 'EUR' };
+globalThis.config.currency = 'USD';
+const before = Array.isArray([]) &amp;&amp; typeof Object.keys === 'function';
+globalThis.Array = { isArray() { return 'replaced'; } };
+Object = function Order() {};
+export function main() { return [before, Array.isArray([]), Object.name, globalThis.Object.name, config.currency].join(); }</file>
+    <command args="run global-key.js"><stdout>"true,replaced,Order,Order,USD"</stdout></command>
+  </case>
+  <case id="native-inherited-field">
+    <description>A built-in function reads a property it inherits from Function.prototype or Object.prototype again after that prototype is written: a read inside a loop sees the new value, not one it remembered.</description>
+    <file name="pricing.js">// Every built-in function inherits an order's price rule and rounding from the prototypes it reads.
+Function.prototype.priceRule = Math.max;
+Object.prototype.rounding = Math.floor;
+export function main() {
+  const totals = [];
+  const orders = [[12.5, 9], [3, 7.25], [20.4, 4.5]];
+  for (let index = 0; index &lt; orders.length; index++) {
+    totals.push(Number['rounding'](Number.priceRule(...orders[index])));
+    if (index === 1) { Function.prototype.priceRule = Math.min; Object.prototype.rounding = Math.ceil; }
+  }
+  return totals.join();
+}</file>
+    <command args="run pricing.js"><stdout>"12,7,5"</stdout></command>
+  </case>
+  <case id="record-write-intercepted">
+    <description>A write to an ordinary object still meets what can intercept it while the realm has getters: a setter on its prototype runs, an inherited read-only key, a non-extensible and a frozen object throw, and a new key is added.</description>
+    <file name="writes.js">// An order's total goes through its prototype's setter; a refund policy is read-only on the prototype.
+const base = { set total(cents) { this.cents = cents * 100; }, get label() { return 'order'; } };
+Object.defineProperty(base, 'policy', { value: 'final', writable: false });
+export function main() {
+  const seen = [];
+  for (let index = 0; index &lt; 3; index++) {
+    const order = Object.create(base);
+    order['total'] = 12 + index;
+    order.note = 'gift';
+    try { order.policy = 'refundable'; } catch (error) { seen.push(error.constructor.name); }
+    const locked = Object.preventExtensions({ id: index });
+    try { locked.extra = 1; } catch (error) { seen.push(error.constructor.name); }
+    const frozen = Object.freeze({ id: index });
+    try { frozen.id = 9; } catch (error) { seen.push(error.constructor.name); }
+    seen.push([order.cents, Object.hasOwn(order, 'total'), order.note, order.policy, locked.extra, frozen.id].join('/'));
+  }
+  return seen.join();
+}</file>
+    <command args="run writes.js"><stdout>"TypeError,TypeError,TypeError,1200/false/gift/final//0,TypeError,TypeError,TypeError,1300/false/gift/final//1,TypeError,TypeError,TypeError,1400/false/gift/final//2"</stdout></command>
+  </case>
+  <case id="apply-and-bind-run-getters">
+    <description>Function.prototype.apply reads an array-like's length and indices through their getters, in order, and Function.prototype.bind reads its target's length and name through theirs; a getter that throws throws from the call.</description>
+    <file name="main.js">const reads = [];
+const lines = {
+    get length() { reads.push("length"); return 3; },
+    0: "order-7",
+    get 1() { reads.push("1"); return 2; },
+};
+function summarize(order, quantity, note) { return `${this.currency} ${order} x${quantity} ${note}`; }
+console.log(summarize.apply({ currency: "EUR" }, lines), reads.join(","));
+function charge(payment, amount, currency) {}
+Object.defineProperty(charge, "name", { get() { return "chargeCard"; } });
+Object.defineProperty(charge, "length", { get() { return 3; } });
+const bound = charge.bind(null, "payment-1");
+console.log(bound.name, bound.length);
+try {
+    summarize.apply(null, { length: 1, get 0() { throw new Error("order withdrawn"); } });
+} catch (error) {
+    console.log(error.message);
+}
+</file>
+    <command args="run main.js"><stdout>EUR order-7 x2 undefined length,1
+bound chargeCard 2
+order withdrawn
+</stdout></command>
+  </case>
+  <case id="weakref-own-properties">
+    <description>A WeakRef holds own properties as any ordinary object does: written, defined, listed, deleted, and refused once it is not extensible. Its prototype stays WeakRef.prototype. The expected text is Node 26's, in strict mode.</description>
+    <file name="weakref.js">const session = { id: 7 };
+const ref = new WeakRef(session);
+ref.label = "session";
+Object.defineProperty(ref, "kind", { value: "cache", enumerable: false });
+console.log(ref.label, ref.kind, Object.keys(ref).join(), ref.deref() === session, Object.getPrototypeOf(ref) === WeakRef.prototype);
+delete ref.label;
+console.log(Object.getOwnPropertyNames(ref).join(), "label" in ref);
+const sealed = Object.preventExtensions(new WeakRef(session));
+try { sealed.label = "late"; } catch (error) { console.log(error.constructor.name, sealed.label); }
+</file>
+    <command args="run --script weakref.js"><stdout>session cache label true true
+kind false
+TypeError undefined
+</stdout></command>
+  </case>
+  <case id="replace-past-string-limit">
+    <description>A replacement whose result would pass a string's limit (INT32_MAX code units) throws a catchable RangeError before any of it is built: a RegExp's @@replace with one or many matches, and a string pattern's replaceAll. A result within the limit is built as before. The expected text is Node 26's, in strict mode.</description>
+    <file name="merge.js">const line = "order-1042;".repeat(1 &lt;&lt; 16);
+const merge = (f) =&gt; { try { return f().length; } catch (error) { return `${error.constructor.name}: ${error.message}`; } };
+console.log(merge(() =&gt; line.replace(/(.+)/, "$1".repeat(1 &lt;&lt; 13))));
+console.log(merge(() =&gt; line.replace(/;/g, "$`")));
+console.log(merge(() =&gt; line.replaceAll(";", "$'")));
+console.log(merge(() =&gt; line.replace(/(.+)/, "&lt;$1&gt;")), merge(() =&gt; "a;b".replaceAll(";", "[$`|$']")));
+</file>
+    <command args="run --script merge.js"><stdout>RangeError: Invalid string length
+RangeError: Invalid string length
+RangeError: Invalid string length
+720898 7
+</stdout></command>
+  </case>
+  <case id="builtins-meet-proxies">
+    <description>Built-ins given a Proxy, or an object inheriting from one, run its traps or throw a catchable error as Node does: join, pop, spread and conversions of an inheriting object; a Proxy of a Date converted or stringified (TypeError from the brand check); a Proxy of a typed array's tag; callable Proxies in concat and slice; Array.of, Map, Set and JSON.parse given a Proxy, revoked or not.</description>
+    <file name="main.js">const order = Object.create(new Proxy(["sku-1", "sku-2"], {}));
+const placed = new Proxy(new Date(0), {});
+const totals = new Proxy(new Int32Array([5]), {});
+const check = (f) =&gt; { try { return f(); } catch (e) { return e.name; } };
+console.log(Array.prototype.join.call(order, "+"), Array.prototype.pop.call(Object.create(new Proxy({}, {}))), +Object.create(new Proxy({}, {})), `${order}`, [...order].length);
+console.log(check(() =&gt; String(placed)), check(() =&gt; +placed), check(() =&gt; JSON.stringify(placed)), Object.prototype.toString.call(totals));
+console.log(JSON.stringify([0].concat(new Proxy(function () {}, {}))), Array.prototype.slice.call(new Proxy(function (a, b) {}, {}), 1).length);
+console.log(Array.of(new Proxy({}, {})).length, check(() =&gt; new Map(new Proxy({}, {}))), check(() =&gt; new Set(order).size), check(() =&gt; JSON.parse(new Proxy({}, {}))));
+const revoked = Proxy.revocable({}, {}); revoked.revoke();
+console.log(check(() =&gt; new Set(revoked.proxy)), check(() =&gt; JSON.parse(revoked.proxy)), check(() =&gt; String(Object.create(new Proxy(function () {}, {})))));
+</file>
+    <command args="run main.js"><stdout>sku-1+sku-2 undefined NaN sku-1,sku-2 2
+TypeError TypeError TypeError [object Object]
+[0,null] 1
+1 TypeError 2 SyntaxError
+TypeError TypeError TypeError
+</stdout></command>
+  </case>
+  <case id="typed-array-tag-follows-prototype">
+    <description>A typed array's Object.prototype.toString tag is %TypedArray%.prototype's @@toStringTag getter's: an object whose prototype is set to another has the builtin tag Object, as Node gives it.</description>
+    <file name="main.js">const prices = new Int32Array([120, 80]);
+const tag = (value) =&gt; Object.prototype.toString.call(value);
+console.log(tag(prices), tag(new Float64Array(1)), tag(Object.create(prices)));
+Object.setPrototypeOf(prices, { currency: "EUR" });
+console.log(tag(prices), prices.currency);
+Object.setPrototypeOf(prices, Uint8Array.prototype);
+console.log(tag(prices));
+</file>
+    <command args="run main.js"><stdout>[object Int32Array] [object Float64Array] [object Object]
+[object Object] EUR
+[object Int32Array]
+</stdout></command>
+  </case>
+  <case id="json-stringify-function-tojson">
+    <description>JSON.stringify reads toJSON from a function and from a callable Proxy, at the top and as a member, before it skips an unserializable function (SerializeJSONProperty), as Node does.</description>
+    <file name="main.js">const receipt = Object.assign(function receipt() {}, { toJSON() { return "receipt-7"; } });
+const lazy = new Proxy(function () {}, { get: (target, key) =&gt; (key === "toJSON" ? () =&gt; ({ total: 12 }) : target[key]) });
+console.log(JSON.stringify(receipt), JSON.stringify({ receipt, lazy }), JSON.stringify([lazy, function () {}]));
+</file>
+    <command args="run main.js"><stdout>"receipt-7" {"receipt":"receipt-7","lazy":{"total":12}} [{"total":12},null]
+</stdout></command>
+  </case>
+  <case id="url-converts-in-natives">
+    <description>A URL given to a built-in that converts its arguments (parseInt, Math.round, isNaN, Date, JSON.parse, BigInt, atob, encodeURIComponent, btoa) converts by URL.prototype.toString as Node does, where it was refused as an object converted by its own toString.</description>
+    <file name="main.js">const checkout = new URL("https://shop.example/orders?id=7#total");
+const t = (f) =&gt; { try { return String(f()); } catch (e) { return "ERR:" + e.name; } };
+console.log(t(() =&gt; parseInt(checkout)), t(() =&gt; Math.round(checkout)), t(() =&gt; isNaN(checkout)), t(() =&gt; new Date(checkout).getTime()));
+console.log(t(() =&gt; JSON.parse(checkout)), t(() =&gt; BigInt(checkout)), t(() =&gt; BigInt.asIntN(8, checkout)), t(() =&gt; atob(checkout)));
+console.log(encodeURIComponent(checkout), btoa(checkout));
+</file>
+    <command args="run main.js"><stdout>NaN NaN true NaN
+ERR:SyntaxError ERR:SyntaxError ERR:SyntaxError ERR:InvalidCharacterError
+https%3A%2F%2Fshop.example%2Forders%3Fid%3D7%23total aHR0cHM6Ly9zaG9wLmV4YW1wbGUvb3JkZXJzP2lkPTcjdG90YWw=
+</stdout></command>
+  </case>
+  <case id="new-proxy-revoked-by-prototype-read">
+    <description>new on a Proxy whose get trap revokes it while its target reads the prototype constructs the target, as Node does: the replay reads the trap's answer from its journal instead of asking the revoked proxy again. When the trap revokes it and answers no object, constructing a built-in with it as the new target throws GetFunctionRealm's TypeError, as Node does.</description>
+    <file name="main.js">function Order(id) { this.id = id; }
+function Receipt(id) { return { receipt: id }; }
+const revocable = (target) =&gt; {
+    let revoke;
+    const made = Proxy.revocable(target, { get(t, key) { revoke(); return Reflect.get(t, key); } });
+    revoke = made.revoke;
+    return made.proxy;
+};
+const order = new (revocable(Order))(3);
+console.log(JSON.stringify(order), order instanceof Order, JSON.stringify(new (revocable(Receipt))(4)));
+const unanswered = () =&gt; {
+    const made = Proxy.revocable(function () {}, { get(t, key) { if (key === "prototype") { made.revoke(); return undefined; } return Reflect.get(t, key); } });
+    return made.proxy;
+};
+const thrown = (C, args = []) =&gt; { try { Reflect.construct(C, args, unanswered()); return "none"; } catch (e) { return e.name; } };
+console.log([Boolean, TypeError, Date, RegExp, Array, Int8Array, Map, ArrayBuffer, Object, Promise].map((C) =&gt; thrown(C, C === Promise ? [() =&gt; {}] : [])).join(" "));
+</file>
+    <command args="run main.js"><stdout>{"id":3} true {"receipt":4}
+TypeError TypeError TypeError TypeError TypeError TypeError TypeError TypeError TypeError TypeError
+</stdout></command>
+  </case>
+  <case id="reflect-construct-through-a-value">
+    <description>Reflect.construct reached through Function.prototype.call or apply, with a new target that is a Proxy whose prototype a get trap or a Proxy handler reads, runs the constructor and answers what it returns, as Node does; before, it answered the receiver it had made and never ran the constructor.</description>
+    <file name="main.js">function Order(id) { this.id = id; }
+function Invoice(id) { return { invoice: id }; }
+const forward = (target, args, newTarget) =&gt; Reflect.construct.apply(Reflect, [target, args, newTarget]);
+const meta = new Proxy(Invoice, new Proxy({}, { get: (_, key) =&gt; (key === "construct" ? forward : undefined) }));
+const traced = new Proxy(Order, { get: (target, key) =&gt; target[key] });
+console.log(JSON.stringify(new meta(9)), JSON.stringify(Reflect.construct.call(null, Order, [4], traced)), JSON.stringify(Reflect.construct.apply(null, [Invoice, [5], traced])));
+</file>
+    <command args="run main.js"><stdout>{"invoice":9} {"id":4} {"invoice":5}
+</stdout></command>
+  </case>
+  <case id="for-in-proxy-prototype-describes-once">
+    <description>for-in over an object whose chain holds a Proxy calls the proxy's getOwnPropertyDescriptor once per key, as Node does, not once to list the keys and again at each visit.</description>
+    <file name="main.js">const log = [];
+const catalog = new Proxy({ sku: "A-1", price: 12 }, {
+    ownKeys(target) { log.push("ownKeys"); return Reflect.ownKeys(target); },
+    getOwnPropertyDescriptor(target, key) { log.push("describe " + key); return Reflect.getOwnPropertyDescriptor(target, key); },
+});
+const item = Object.create(Object.create(catalog));
+const keys = [];
+for (const key in item) keys.push(key);
+console.log(keys.join(","), log.join(","));
+</file>
+    <command args="run main.js"><stdout>sku,price ownKeys,describe sku,describe price
+</stdout></command>
+  </case>
+  <case id="collection-methods-replaced">
+    <description>A call of a Map's or Set's method on a collection the compiler knows (new Map().has(k), a local Set's add) runs the method its prototype or the collection itself holds once one is replaced, as Node does: a replaced Map.prototype.has, set and clear, an own get, a replaced Set.prototype.add and delete, and a method replaced by no function, which throws a TypeError.</description>
+    <file name="main.js">function checkout() {
+    const out = [];
+    let calls = 0;
+    const has = Map.prototype.has;
+    Map.prototype.has = function (sku) { calls++; return has.call(this, sku); };
+    out.push(new Map([["A-1", 2]]).has("A-1"), new Map().has("A-1"), calls);
+    Map.prototype.has = has;
+    const prices = new Map([["A-1", 12]]);
+    prices.get = (sku) =&gt; "own " + sku;
+    out.push(prices.get("A-1"), new Map([["A-1", 12]]).get("A-1"));
+    const add = Set.prototype.add;
+    Set.prototype.add = function (sku) { calls++; return add.call(this, sku + "!"); };
+    const cart = new Set();
+    cart.add("B-2");
+    out.push(cart.has("B-2!"), cart.size, calls);
+    Set.prototype.add = add;
+    const set = Map.prototype.set;
+    Map.prototype.set = function (sku, quantity) { return set.call(this, sku, quantity + 1); };
+    out.push(new Map().set("C-3", 1).get("C-3"));
+    Map.prototype.set = set;
+    let cleared = 0;
+    Map.prototype.clear = function () { cleared++; return "ignored"; };
+    const totals = new Map([["A-1", 2]]);
+    totals.clear();
+    out.push(cleared, totals.size);
+    Set.prototype.delete = () =&gt; false;
+    out.push(new Set(["A-1"]).delete("A-1"));
+    Map.prototype.get = 7;
+    try { new Map().get("A-1"); out.push("called"); } catch (error) { out.push(error instanceof TypeError); }
+    return out.join(",");
+}
+console.log(checkout());
+</file>
+    <command args="run main.js"><stdout>true,false,2,own A-1,12,true,1,3,2,1,1,false,true
+</stdout></command>
   </case>
 </cases>

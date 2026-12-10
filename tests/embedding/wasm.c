@@ -1,0 +1,143 @@
+/* WebAssembly images prepare and are validated; they run only in a WebAssembly host. */
+#include "support.h"
+
+/* The runtime sizes its function table from the image: 600 defined functions, each returning its
+ * index, and a main that calls and sums them all, prepare. */
+static void wasm_unsigned(ta_buffer *out, uint32_t value)
+{
+    do {
+        uint8_t byte = (uint8_t)(value & 0x7f);
+        value >>= 7;
+        out->data[out->length++] = (uint8_t)(byte | (value ? 0x80 : 0));
+    } while (value);
+}
+
+static void wasm_section(ta_buffer *out, uint8_t kind, const ta_buffer *body)
+{
+    out->data[out->length++] = kind;
+    wasm_unsigned(out, (uint32_t)body->length);
+    memcpy(out->data + out->length, body->data, body->length);
+    out->length += body->length;
+}
+
+static int many_functions(regions memory)
+{
+    enum { DEFINED = 600 };
+    static uint8_t image[32768], scratch[16384];
+    static const uint8_t header[] = {0,97,115,109,1,0,0,0, 0,17,14,'t','i','n','y','s','c','r','i','p','t','.','a','b','i',1,0,
+                                     1,5,1,96,0,1,124};
+    ta_buffer out = {image, sizeof image, 0}, body = {scratch, sizeof scratch, 0};
+    memcpy(image, header, sizeof header);
+    out.length = sizeof header;
+    wasm_unsigned(&body, DEFINED + 1);
+    for (uint32_t i = 0; i <= DEFINED; ++i) wasm_unsigned(&body, 0);
+    wasm_section(&out, 3, &body);
+    static const uint8_t exports[] = {1,4,'m','a','i','n',0};
+    body.length = 0;
+    memcpy(scratch, exports, sizeof exports);
+    body.length = sizeof exports;
+    wasm_unsigned(&body, DEFINED);
+    wasm_section(&out, 7, &body);
+    body.length = 0;
+    wasm_unsigned(&body, DEFINED + 1);
+    for (uint32_t i = 0; i < DEFINED; ++i) {
+        double value = i;
+        body.data[body.length++] = 11; /* Body size: no locals, f64.const, end. */
+        body.data[body.length++] = 0;
+        body.data[body.length++] = 0x44;
+        memcpy(body.data + body.length, &value, sizeof value);
+        body.length += sizeof value;
+        body.data[body.length++] = 0x0b;
+    }
+    uint8_t main_code[4096];
+    ta_buffer code = {main_code, sizeof main_code, 0};
+    code.data[code.length++] = 0;
+    for (uint32_t i = 0; i < DEFINED; ++i) {
+        code.data[code.length++] = 0x10;
+        wasm_unsigned(&code, i);
+        if (i) code.data[code.length++] = 0xa0; /* f64.add */
+    }
+    code.data[code.length++] = 0x0b;
+    wasm_unsigned(&body, (uint32_t)code.length);
+    memcpy(body.data + body.length, main_code, code.length);
+    body.length += code.length;
+    wasm_section(&out, 10, &body);
+    ta_tinyscript_program_request prepare = {.image = {image, out.length}, .workspace = {memory.module, MODULE_BYTES, 0}};
+    ta_tinyscript_prepare_result module;
+    return check(ta_tinyscript_program_open(&prepare, &module.module, &module.diagnostic) == TA_TINYSCRIPT_OK,
+                 "an image of more than 256 functions prepares");
+}
+
+/* 'step' increments a mutable i32 by an immutable i32; writes to the immutable global or to one
+ * that does not exist are refused. */
+static int wasm_globals(regions memory)
+{
+    uint8_t bytes[] = {
+        0,97,115,109,1,0,0,0,
+        0,17,14,'t','i','n','y','s','c','r','i','p','t','.','a','b','i',1,0,
+        1,5,1,96,0,1,124,3,2,1,0,
+        6,11,2,127,0,65,3,11,127,1,65,40,11,
+        7,8,1,4,'s','t','e','p',0,0,
+        10,14,1,12,0,35,0,35,1,106,36,1,35,1,183,11
+    };
+    ta_tinyscript_program_request prepare = {.image = {bytes, sizeof bytes}, .workspace = {memory.module, MODULE_BYTES, 0}};
+    ta_tinyscript_prepare_result module;
+    if (!check(ta_tinyscript_program_open(&prepare, &module.module, &module.diagnostic) == TA_TINYSCRIPT_OK, "WASM globals prepare")) return 0;
+    bytes[sizeof bytes - 5] = 0; /* global.set immutable */
+    if (!check(ta_tinyscript_program_open(&prepare, &module.module, &module.diagnostic) != TA_TINYSCRIPT_OK, "immutable global write rejected")) return 0;
+    bytes[sizeof bytes - 5] = 2;
+    return check(ta_tinyscript_program_open(&prepare, &module.module, &module.diagnostic) != TA_TINYSCRIPT_OK, "unknown global index rejected");
+}
+
+/* An image section of Tinyscript's that this runtime does not know is refused with its name, since
+ * the image may need what it says; a custom section of another tool's is skipped. */
+static int image_sections(regions memory)
+{
+    uint8_t bytes[] = {
+        0,97,115,109,1,0,0,0,
+        0,17,14,'t','i','n','y','s','c','r','i','p','t','.','a','b','i',1,0,
+        0,19,17,'t','i','n','y','s','c','r','i','p','t','.','f','u','t','u','r','e',1,
+        1,5,1,96,0,1,124,3,2,1,0,
+        7,8,1,4,'m','a','i','n',0,0,
+        10,13,1,11,0,68,0,0,0,0,0,0,69,64,11
+    };
+    ta_tinyscript_program_request prepare = {.image = {bytes, sizeof bytes}, .workspace = {memory.module, MODULE_BYTES, 0}};
+    ta_tinyscript_prepare_result module;
+    if (!check(ta_tinyscript_program_open(&prepare, &module.module, &module.diagnostic) == TA_TINYSCRIPT_INVALID && module.diagnostic.message &&
+               strcmp(module.diagnostic.message, "unknown image section tinyscript.future") == 0,
+               "an unknown tinyscript section is refused with its name")) return 0;
+    memcpy(bytes + 30, "othertools", 10); /* Another tool's section: othertools.future. */
+    return check(ta_tinyscript_program_open(&prepare, &module.module, &module.diagnostic) == TA_TINYSCRIPT_OK,
+                 "a custom section of another tool is skipped");
+}
+
+/* (param i64) (result i64): an i64 argument is an I64 value of all eight bytes. */
+static int exact_wasm_words(regions memory)
+{
+    static const uint8_t module[] = {
+        0,97,115,109,1,0,0,0, 1,6,1,96,1,126,1,126, 3,3,2,0,0,
+        7,8,1,4,'m','a','i','n',0,1,
+        10,28,2,4,0,32,0,11,
+        21,1,1,126,32,0,16,0,33,1,2,126,66,42,32,1,191,189,12,0,11,11
+    };
+    ta_tinyscript_program_request prepare = {.image = {module, sizeof module}, .workspace = {memory.module, MODULE_BYTES, 0}};
+    ta_tinyscript_prepare_result image;
+    if (!check(ta_tinyscript_program_open(&prepare, &image.module, &image.diagnostic) == TA_TINYSCRIPT_OK, "prepare two i64 functions")) return 0;
+    call_start request = { 
+        .name = ta_text("main"), .argument_count = 1, .workspace = {memory.frames, RUN_BYTES, 0}
+    };
+    ta_tinyscript_session *state;
+    double zero = 0;
+    request.arguments = &zero;
+    if (!check(open_call(image.module, &request, &state) == TA_TINYSCRIPT_INVALID && state == NULL,
+               "an i64 lane refuses a number value")) return 0;
+    request.arguments = NULL;
+    uint8_t payload[] = {1,0,0,0,0,0,0xf0,0x7f};
+    ta_tinyscript_value argument = {.kind = TA_TINYSCRIPT_I64_VALUE, .bytes = {payload, 7}};
+    request.values = &argument;
+    if (!check(open_call(image.module, &request, &state) == TA_TINYSCRIPT_INVALID,
+               "reject truncated i64 argument")) return 0;
+    return 1;
+}
+
+#include "embedding/wasm.inc"

@@ -18,6 +18,10 @@ typedef struct {
     uint8_t declaration;/* 1 + the kind its enclosing declaration declares, for its declarators. */
     bool for_head;      /* Under a for-in/of head's binding. */
     bool pattern;       /* Inside a destructuring pattern. */
+    uint32_t catch_parameter; /* The catch scope whose parameter holds the node, a closure there
+                               * too, or TA_RESOLVE_NONE: it sees the parameter, not the block's
+                               * declarations, which share the scope (14.15.3). */
+    uint16_t symbol;    /* The node's own: its children's parent (ta_view). */
 } ta_resolve_frame;
 
 typedef enum { TA_WALK_DECLARE, TA_WALK_RESOLVE } ta_walk_phase;
@@ -41,6 +45,11 @@ typedef struct {
     ta_type_declaration *types;        /* The declare walk's, for the resolve walk's shapes. */
     uint32_t type_count, shape_capacity;
     bool module; /* Module code, where await is reserved (16.2.1.1); a script's await is an identifier. */
+    /* The bindings by scope and name (ta_name_bucket), so that a lookup reads only the bindings of
+     * its name: each bucket's first binding, then each one's chain[] to the next, the latest first
+     * as in a scope's list. Above the frames, given back with them. */
+    uint32_t *buckets, *chain;
+    uint32_t bucket_mask;
 } ta_resolve_walk;
 
 static tinyparse_tree_cursor *ta_walk_cursor(ta_resolve_walk *walk)
@@ -59,13 +68,10 @@ static ta_node_view ta_view(ta_resolve_walk *walk)
 {
     const ta_syntax *syntax = walk->request->syntax;
     tinyparse_tree_cursor *cursor = ta_walk_cursor(walk);
-    ta_node_view view = {.symbol = ta_symbol(syntax, cursor), .field = ta_field(syntax, cursor),
-        .parent = TA_GRAMMAR_NO_SYMBOL, .start = tinyparse_tree_cursor_start_byte(cursor),
-        .end = tinyparse_tree_cursor_end_byte(cursor)};
-    tinyparse_tree_cursor_storage parent = walk->storage;
-    if (tinyparse_tree_cursor_goto_parent((tinyparse_tree_cursor *)&parent))
-        view.parent = ta_symbol(syntax, (tinyparse_tree_cursor *)&parent);
-    return view;
+    /* The parent's symbol is its frame's, entered before it (ta_enter_context). */
+    return (ta_node_view){.symbol = ta_symbol(syntax, cursor), .field = ta_field(syntax, cursor),
+        .parent = walk->depth ? (ta_grammar_symbol)walk->frames[walk->depth - 1].symbol : TA_GRAMMAR_NO_SYMBOL,
+        .start = tinyparse_tree_cursor_start_byte(cursor), .end = tinyparse_tree_cursor_end_byte(cursor)};
 }
 
 static bool ta_function_symbol(ta_grammar_symbol symbol)
@@ -83,11 +89,15 @@ static bool ta_class_symbol(ta_grammar_symbol symbol)
 /* TypeScript's types and erased declarations hold no reference the program runs. */
 static bool ta_erased_symbol(ta_grammar_symbol symbol)
 {
-    return symbol == TA_GRAMMAR_type_annotation || symbol == TA_GRAMMAR_return_type_annotation ||
-           symbol == TA_GRAMMAR_type_alias_declaration || symbol == TA_GRAMMAR_interface_declaration ||
-           symbol == TA_GRAMMAR_type_arguments || symbol == TA_GRAMMAR_type_parameters ||
-           symbol == TA_GRAMMAR_ambient_declaration || symbol == TA_GRAMMAR_function_signature ||
-           symbol == TA_GRAMMAR_type_arguments_instantiation || symbol == TA_GRAMMAR_assertion_suffix;
+    switch (symbol) {
+    case TA_GRAMMAR_type_annotation: case TA_GRAMMAR_return_type_annotation: case TA_GRAMMAR_type_alias_declaration:
+    case TA_GRAMMAR_interface_declaration: case TA_GRAMMAR_type_arguments: case TA_GRAMMAR_type_parameters:
+    case TA_GRAMMAR_ambient_declaration: case TA_GRAMMAR_function_signature:
+    case TA_GRAMMAR_type_arguments_instantiation: case TA_GRAMMAR_assertion_suffix:
+        return true;
+    default:
+        return false;
+    }
 }
 
 /* A field initializer or a static block runs as a function of its own (the token compiler's
@@ -125,12 +135,20 @@ static ta_bytes ta_node_text(const ta_resolve_walk *walk, const ta_node_view *vi
     return (ta_bytes){walk->text.data + view->start, view->end - view->start};
 }
 
+/* Whether the scope is a ShadowRealm evaluation's own, inside the top level's (ta_open): a top-level
+ * function declared there is the top level's, as a var is. */
+static bool ta_evaluation_scope(const ta_resolved_scope *scope)
+{
+    return scope->kind == TA_SCOPE_BLOCK && scope->symbol == TA_GRAMMAR_program;
+}
+
 /* The scope a var or a function's own declaration belongs to: the nearest function's or the module's. */
 static uint32_t ta_variable_scope(const ta_resolve_walk *walk, uint32_t scope)
 {
     const ta_resolved_scope *scopes = walk->out->scopes;
+    bool instance = walk->request->compilation->wrapped.module_instance;
     while (scopes[scope].kind != TA_SCOPE_FUNCTION && scopes[scope].kind != TA_SCOPE_MODULE &&
-           scopes[scope].parent != TA_RESOLVE_NONE)
+           !(instance && ta_evaluation_scope(&scopes[scope])) && scopes[scope].parent != TA_RESOLVE_NONE)
         scope = scopes[scope].parent;
     return scope;
 }
@@ -168,6 +186,8 @@ static uint8_t ta_declares(ta_resolve_walk *walk, const ta_node_view *view, uint
         return 1 + TA_BIND_PARAMETER;
     if (view->field == TA_GRAMMAR_FIELD_name && view->parent == TA_GRAMMAR_function_declaration) {
         *scope = walk->out->scopes[walk->scope].parent;
+        if (ta_evaluation_scope(&walk->out->scopes[*scope]) && !walk->request->compilation->wrapped.module_instance)
+            *scope = walk->out->scopes[*scope].parent;
         return 1 + TA_BIND_FUNCTION;
     }
     if (view->field == TA_GRAMMAR_FIELD_name &&
@@ -178,8 +198,10 @@ static uint8_t ta_declares(ta_resolve_walk *walk, const ta_node_view *view, uint
     if (view->field == TA_GRAMMAR_FIELD_name &&
         (view->parent == TA_GRAMMAR_function_expression || view->parent == TA_GRAMMAR_class_expression))
         return 1 + TA_BIND_SELF;
-    /* A default import: an identifier of the clause (JavaScript) or of import_default_name (TypeScript). */
-    if (view->parent == TA_GRAMMAR_import_clause || view->parent == TA_GRAMMAR_import_default_name) return 1 + TA_BIND_IMPORT;
+    /* A default import: an identifier of the clause (JavaScript) or of import_default_name (TypeScript);
+     * an import source's binding, the statement's own identifier. */
+    if (view->parent == TA_GRAMMAR_import_clause || view->parent == TA_GRAMMAR_import_default_name ||
+        view->parent == TA_GRAMMAR_import_statement) return 1 + TA_BIND_IMPORT;
     /* A TypeScript enum's name, as tsc's emit binds it: a var in a function's body or at the top
      * level, a let in a block (lower-tree-enum.c); a const enum's binds nothing. */
     if (view->field == TA_GRAMMAR_FIELD_name && view->parent == TA_GRAMMAR_enum_declaration) {
@@ -311,7 +333,14 @@ static ta_inferred ta_inferred_name(const ta_resolve_walk *walk, ta_grammar_symb
     }
     if (key != TA_GRAMMAR_NO_FIELD ? !ta_goto_field(syntax, cursor, key) : !tinyparse_tree_cursor_goto_first_child(cursor))
         return (ta_inferred){0};
-    return ta_key_name(walk, cursor, key == TA_GRAMMAR_FIELD_key || key == TA_GRAMMAR_FIELD_property);
+    ta_inferred name = ta_key_name(walk, cursor, key == TA_GRAMMAR_FIELD_key || key == TA_GRAMMAR_FIELD_property);
+    /* __proto__: value sets the prototype and names nothing (13.2.5.5: no NamedEvaluation for it). */
+    if (key == TA_GRAMMAR_FIELD_key && name.found && !name.computed) {
+        ta_bytes text = {walk->text.data + name.start, tinyparse_tree_cursor_end_byte(cursor) - name.start};
+        if (text.length >= 2 && (text.data[0] == '"' || text.data[0] == '\'')) text = (ta_bytes){text.data + 1, text.length - 2};
+        if (ta_equal(text, ta_text("__proto__"))) return (ta_inferred){0};
+    }
+    return name;
 }
 
 static uint32_t ta_field_end(const ta_resolve_walk *walk, ta_grammar_field field)
@@ -360,11 +389,14 @@ static bool ta_declare_element(ta_resolve_walk *walk, const ta_node_view *view)
  * stops (a node that is not a shape, a computed key, a spread) keep their ordinals. */
 enum { TA_SHAPE_STEPS = 1024 };
 
-/* The node a key names: from the root down through the child that holds its start. */
+/* The node a key names, found from the node storage holds on entry (a node near it, such as the
+ * walk's): up to an ancestor that starts before the key's start (or the root), whose subtree holds
+ * every node that starts there, then down through the child that holds its start. */
 static bool ta_node_at(const ta_syntax *syntax, ta_node_key key, tinyparse_tree_cursor_storage *storage)
 {
-    tinyparse_tree_cursor_init(storage, syntax->tree);
     tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)storage;
+    while ((tinyparse_tree_cursor_start_byte(cursor) >= key.start || tinyparse_tree_cursor_end_byte(cursor) <= key.start) &&
+           tinyparse_tree_cursor_goto_parent(cursor)) {}
     for (;;) {
         if (tinyparse_tree_cursor_start_byte(cursor) == key.start && ta_symbol(syntax, cursor) == key.symbol) return true;
         if (!tinyparse_tree_cursor_goto_first_child(cursor)) return false;
@@ -424,12 +456,24 @@ static bool ta_shape_key(const ta_resolve_walk *walk, tinyparse_tree_cursor *key
     return true;
 }
 
-/* One question to a shape: the ordinal of a name, and the node of its value's shape. */
+/* A narrowing of a union by a discriminant field: `x.kind === "a"` or `case "a":` of `switch (x.kind)`
+ * (field kind, literal "a" with its quotes); an empty field for none. */
+typedef struct {
+    ta_bytes field, literal;
+} ta_discriminant;
+
+/* The deepest union a shape's listing looks into (a union in a union's member is one deeper). */
+enum { TA_UNION_DEPTH = 2 };
+
+/* One question to a shape: the ordinal of a name, and the node of its value's shape; a union's
+ * members are asked with the narrowing, at depth below TA_UNION_DEPTH. */
 typedef struct {
     ta_bytes wanted;
     ta_bytes names[TA_LITERAL_FIELDS];
     uint32_t count, ordinal;
     ta_node_key value;
+    ta_discriminant narrowed;
+    uint32_t depth;
 } ta_field_search;
 
 static void ta_shape_field_found(ta_field_search *search, ta_bytes name, ta_node_key value)
@@ -604,6 +648,66 @@ static bool ta_object_fields(const ta_resolve_walk *walk, ta_field_search *searc
     return true;
 }
 
+static void ta_shape_search(const ta_resolve_walk *walk, ta_node_key node, ta_field_search *search);
+
+/* Whether a string's text, quotes and all, says what another's does: the same characters between
+ * its quotes, whichever quotes. */
+static bool ta_same_string(ta_bytes one, ta_bytes other)
+{
+    return one.length >= 2 && other.length >= 2 &&
+        ta_equal((ta_bytes){one.data + 1, one.length - 2}, (ta_bytes){other.data + 1, other.length - 2});
+}
+
+/* Whether a union's member is the one a narrowing names: its discriminant field's type is the
+ * narrowing's string literal. */
+static bool ta_union_member_narrowed(const ta_resolve_walk *walk, ta_node_key member, const ta_field_search *search)
+{
+    ta_field_search discriminant = {.wanted = search->narrowed.field, .ordinal = TA_RESOLVE_NONE, .depth = search->depth + 1};
+    ta_shape_search(walk, member, &discriminant);
+    tinyparse_tree_cursor_storage value = walk->storage;
+    return discriminant.ordinal != TA_RESOLVE_NONE && discriminant.value.symbol != TA_GRAMMAR_NO_SYMBOL &&
+        ta_node_at(walk->request->syntax, discriminant.value, &value) &&
+        ta_same_string(ta_cursor_text(walk, (tinyparse_tree_cursor *)&value), search->narrowed.literal);
+}
+
+/* A union's answer, which ends the listing: the member the narrowing names; without one, or when
+ * no member is named, the ordinal every member gives alike. Fields listed before the union would
+ * shift its members' ordinals: then none. */
+static bool ta_union_fields(const ta_shape_listing *listing, const tinyparse_tree_cursor *union_type)
+{
+    const ta_resolve_walk *walk = listing->walk;
+    ta_field_search *search = listing->search;
+    const ta_syntax *syntax = walk->request->syntax;
+    if (search->count != 0 || search->depth + 1 >= TA_UNION_DEPTH) return false;
+    tinyparse_tree_cursor_storage storage = *(const tinyparse_tree_cursor_storage *)union_type;
+    tinyparse_tree_cursor *member = (tinyparse_tree_cursor *)&storage;
+    if (!tinyparse_tree_cursor_goto_first_child(member)) return false;
+    uint32_t ordinal = TA_RESOLVE_NONE, members = 0;
+    ta_node_key value = {0};
+    bool alike = true;
+    do {
+        if (ta_symbol(syntax, member) != TA_GRAMMAR_intersection_type) continue;
+        ta_node_key key = ta_key_of(syntax, member);
+        ta_field_search asked = {.wanted = search->wanted, .ordinal = TA_RESOLVE_NONE, .narrowed = search->narrowed,
+            .depth = search->depth + 1};
+        ta_shape_search(walk, key, &asked);
+        if (search->narrowed.field.length != 0 && asked.ordinal != TA_RESOLVE_NONE && ta_union_member_narrowed(walk, key, search)) {
+            search->ordinal = asked.ordinal;
+            search->value = asked.value;
+            return false;
+        }
+        if (members++ == 0) {
+            ordinal = asked.ordinal;
+            value = asked.value;
+        } else if (asked.ordinal != ordinal) alike = false;
+    } while (tinyparse_tree_cursor_goto_next_sibling(member));
+    if (alike && ordinal != TA_RESOLVE_NONE) {
+        search->ordinal = ordinal;
+        search->value = value;
+    }
+    return false;
+}
+
 /* Lists one node of a shape's source: its fields, or the nodes it stands for pushed on the stack.
  * False where the listing stops. */
 static bool ta_shape_node(const ta_shape_listing *listing, tinyparse_tree_cursor *cursor)
@@ -613,7 +717,12 @@ static bool ta_shape_node(const ta_shape_listing *listing, tinyparse_tree_cursor
     ta_shape_stack *stack = listing->stack;
     const ta_syntax *syntax = walk->request->syntax;
     switch (ta_symbol(syntax, cursor)) {
-        case TA_GRAMMAR_type: case TA_GRAMMAR_conditional_or_type: case TA_GRAMMAR_union_type:
+        case TA_GRAMMAR_union_type: {
+            tinyparse_tree_cursor_storage members = *(tinyparse_tree_cursor_storage *)cursor;
+            if (!ta_only_child(syntax, (tinyparse_tree_cursor *)&members)) return ta_union_fields(listing, cursor);
+            return ta_shape_push(stack, (tinyparse_tree_cursor *)&members);
+        }
+        case TA_GRAMMAR_type: case TA_GRAMMAR_conditional_or_type:
         case TA_GRAMMAR_primary_type: case TA_GRAMMAR_primary_type_head:
             return ta_only_child(syntax, cursor) && ta_shape_push(stack, cursor);
         case TA_GRAMMAR_parenthesized_type:
@@ -651,7 +760,7 @@ static bool ta_shape_node(const ta_shape_listing *listing, tinyparse_tree_cursor
 /* Asks a shape's source node for a name. */
 static void ta_shape_search(const ta_resolve_walk *walk, ta_node_key node, ta_field_search *search)
 {
-    ta_shape_stack stack = {.depth = 1};
+    ta_shape_stack stack = {.nodes = {walk->storage}, .depth = 1};
     const ta_shape_listing listing = {walk, search, &stack};
     if (!ta_node_at(walk->request->syntax, node, &stack.nodes[0])) return;
     for (uint32_t budget = TA_SHAPE_STEPS; stack.depth != 0 && budget != 0; --budget) {
@@ -734,8 +843,9 @@ static uint32_t ta_realm_shape(ta_resolve_walk *walk, ta_bytes name)
 /* A shape's answer for a name: its ordinal (TA_RESOLVE_NONE when no shape on the chain lists it)
  * and the one-based shape of its value. A host layout gives the ordinal; the type behind it, the
  * value's shape. */
-static ta_resolved_member ta_shape_member(ta_resolve_walk *walk, uint32_t shape, ta_bytes name)
+static ta_resolved_member ta_shape_member(ta_resolve_walk *walk, uint32_t shape, const ta_field_search *question)
 {
+    ta_bytes name = question->wanted;
     ta_resolved_member member = {.ordinal = TA_RESOLVE_NONE};
     for (uint32_t steps = 0; shape != 0 && steps < TA_LITERAL_FIELDS; ++steps) {
         const ta_resolved_shape entry = walk->out->shapes[shape - 1];
@@ -747,7 +857,7 @@ static ta_resolved_member ta_shape_member(ta_resolve_walk *walk, uint32_t shape,
                     member.ordinal = index;
             continue;
         }
-        ta_field_search search = {.wanted = name, .ordinal = TA_RESOLVE_NONE};
+        ta_field_search search = {.wanted = name, .ordinal = TA_RESOLVE_NONE, .narrowed = question->narrowed};
         ta_shape_search(walk, (ta_node_key){entry.start, entry.symbol}, &search);
         if (search.ordinal == TA_RESOLVE_NONE) continue;
         if (member.ordinal == TA_RESOLVE_NONE) member.ordinal = search.ordinal;
@@ -757,14 +867,115 @@ static ta_resolved_member ta_shape_member(ta_resolve_walk *walk, uint32_t shape,
     return member;
 }
 
+/* Moves into parentheses, to the expression they hold; false when one holds none. */
+static bool ta_unparenthesize(const ta_syntax *syntax, tinyparse_tree_cursor *cursor)
+{
+    while (ta_symbol(syntax, cursor) == TA_GRAMMAR_parenthesized_expression) {
+        if (!tinyparse_tree_cursor_goto_first_child(cursor)) return false;
+        while (ta_trivia(ta_symbol(syntax, cursor)) || ta_symbol(syntax, cursor) == TA_GRAMMAR_TOKEN_LEFT_PARENTHESIS)
+            if (!tinyparse_tree_cursor_goto_next_sibling(cursor)) return false;
+    }
+    return true;
+}
+
+/* The field of name an expression reads, `name.field` (in parentheses or not); empty for none. */
+static ta_bytes ta_named_field(const ta_resolve_walk *walk, const tinyparse_tree_cursor *expression, ta_bytes name)
+{
+    const ta_syntax *syntax = walk->request->syntax;
+    tinyparse_tree_cursor_storage storage = *(const tinyparse_tree_cursor_storage *)expression;
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&storage;
+    ta_bytes field = {0};
+    if (!ta_unparenthesize(syntax, cursor)) return field;
+    tinyparse_tree_cursor_storage head = storage;
+    if (ta_symbol(syntax, cursor) != TA_GRAMMAR_member_or_call || !ta_goto_field(syntax, (tinyparse_tree_cursor *)&head, TA_GRAMMAR_FIELD_head) ||
+        ta_symbol(syntax, (tinyparse_tree_cursor *)&head) != TA_GRAMMAR_identifier ||
+        !ta_resolve_same_name(ta_cursor_text(walk, (tinyparse_tree_cursor *)&head), name)) return field;
+    tinyparse_tree_cursor *tail = (tinyparse_tree_cursor *)&head;
+    while (tinyparse_tree_cursor_goto_next_sibling(tail)) {
+        if (ta_trivia(ta_symbol(syntax, tail))) continue;
+        tinyparse_tree_cursor_storage property = head, first = head;
+        if (field.length != 0 || ta_symbol(syntax, tail) != TA_GRAMMAR_call_tail ||
+            !ta_goto_field(syntax, (tinyparse_tree_cursor *)&property, TA_GRAMMAR_FIELD_property) ||
+            ta_symbol(syntax, (tinyparse_tree_cursor *)&property) != TA_GRAMMAR_identifier_name ||
+            walk->text.data[ta_leading_start(syntax, (tinyparse_tree_cursor *)&first)] != '.') return (ta_bytes){0};
+        field = ta_cursor_text(walk, (tinyparse_tree_cursor *)&property);
+    }
+    return field;
+}
+
+/* The narrowing a test makes of name: `name.field === "literal"` (or ==, either side); an empty
+ * field for none. */
+static ta_discriminant ta_narrowing_test(const ta_resolve_walk *walk, const tinyparse_tree_cursor *condition, ta_bytes name)
+{
+    const ta_syntax *syntax = walk->request->syntax;
+    tinyparse_tree_cursor_storage storage = *(const tinyparse_tree_cursor_storage *)condition;
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&storage;
+    ta_discriminant narrowed = {0};
+    if (!ta_unparenthesize(syntax, cursor)) return narrowed;
+    tinyparse_tree_cursor_storage left = storage, right = storage, comparison = storage;
+    if (ta_symbol(syntax, cursor) != TA_GRAMMAR_equality_expression ||
+        !ta_goto_field(syntax, (tinyparse_tree_cursor *)&left, TA_GRAMMAR_FIELD_left) ||
+        !ta_goto_field(syntax, (tinyparse_tree_cursor *)&right, TA_GRAMMAR_FIELD_right) ||
+        !ta_goto_field(syntax, (tinyparse_tree_cursor *)&comparison, TA_GRAMMAR_FIELD_operator)) return narrowed;
+    ta_bytes text = ta_cursor_text(walk, (tinyparse_tree_cursor *)&comparison);
+    if (!ta_equal(text, ta_text("===")) && !ta_equal(text, ta_text("=="))) return narrowed;
+    tinyparse_tree_cursor *member = (tinyparse_tree_cursor *)&left, *literal = (tinyparse_tree_cursor *)&right;
+    if (ta_symbol(syntax, member) == TA_GRAMMAR_string) {
+        member = (tinyparse_tree_cursor *)&right;
+        literal = (tinyparse_tree_cursor *)&left;
+    }
+    if (ta_symbol(syntax, literal) != TA_GRAMMAR_string) return narrowed;
+    narrowed.field = ta_named_field(walk, member, name);
+    if (narrowed.field.length != 0) narrowed.literal = ta_cursor_text(walk, literal);
+    return narrowed;
+}
+
+/* The innermost narrowing of name around the walk's node: the consequence of an if whose test
+ * narrows it, or a case "literal": of a switch on name.field. Only a prediction: the read checks
+ * the slot it is given. */
+static ta_discriminant ta_narrowing(const ta_resolve_walk *walk, ta_bytes name)
+{
+    const ta_syntax *syntax = walk->request->syntax;
+    tinyparse_tree_cursor_storage storage = walk->storage;
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&storage;
+    ta_discriminant narrowed = {0};
+    for (;;) {
+        /* A cursor moved to its parent knows no field: the consequence is told by its start. */
+        uint32_t start = tinyparse_tree_cursor_start_byte(cursor);
+        bool is_case = ta_symbol(syntax, cursor) == TA_GRAMMAR_switch_case;
+        tinyparse_tree_cursor_storage at = storage;
+        if (!tinyparse_tree_cursor_goto_parent(cursor)) return narrowed;
+        tinyparse_tree_cursor_storage consequence = storage;
+        if (ta_symbol(syntax, cursor) == TA_GRAMMAR_if_statement &&
+            ta_goto_field(syntax, (tinyparse_tree_cursor *)&consequence, TA_GRAMMAR_FIELD_consequence) &&
+            tinyparse_tree_cursor_start_byte((tinyparse_tree_cursor *)&consequence) == start) {
+            tinyparse_tree_cursor_storage condition = storage;
+            if (ta_goto_field(syntax, (tinyparse_tree_cursor *)&condition, TA_GRAMMAR_FIELD_condition) &&
+                (narrowed = ta_narrowing_test(walk, (tinyparse_tree_cursor *)&condition, name)).field.length != 0) return narrowed;
+        }
+        tinyparse_tree_cursor_storage value = storage;
+        if (is_case && ta_goto_field(syntax, (tinyparse_tree_cursor *)&at, TA_GRAMMAR_FIELD_value) &&
+            ta_symbol(syntax, (tinyparse_tree_cursor *)&at) == TA_GRAMMAR_string &&
+            tinyparse_tree_cursor_goto_parent((tinyparse_tree_cursor *)&value) &&
+            ta_symbol(syntax, (tinyparse_tree_cursor *)&value) == TA_GRAMMAR_switch_statement &&
+            ta_goto_field(syntax, (tinyparse_tree_cursor *)&value, TA_GRAMMAR_FIELD_value) &&
+            (narrowed.field = ta_named_field(walk, (tinyparse_tree_cursor *)&value, name)).length != 0) {
+            narrowed.literal = ta_cursor_text(walk, (tinyparse_tree_cursor *)&at);
+            return narrowed;
+        }
+    }
+}
+
 /* The members of a chain whose head is the name just referred to: each `.name` step whose receiver
- * has a shape that lists the name, up to the first that does not or the first call or index. */
+ * has a shape that lists the name, up to the first that does not or the first call or index. The
+ * head's own step is asked with the narrowing around it. */
 static void ta_note_members(ta_resolve_walk *walk, const ta_node_view *view, uint32_t binding)
 {
     const ta_syntax *syntax = walk->request->syntax;
     if (view->parent != TA_GRAMMAR_member_or_call || view->field != TA_GRAMMAR_FIELD_head) return;
     ta_resolved_source *out = walk->out;
     uint32_t shape = binding != TA_RESOLVE_NONE ? out->bindings[binding].shape : ta_realm_shape(walk, ta_node_text(walk, view));
+    ta_discriminant narrowed = shape != 0 ? ta_narrowing(walk, ta_node_text(walk, view)) : (ta_discriminant){0};
     tinyparse_tree_cursor_storage storage = walk->storage;
     tinyparse_tree_cursor *tail = (tinyparse_tree_cursor *)&storage;
     while (shape != 0 && tinyparse_tree_cursor_goto_next_sibling(tail)) {
@@ -776,7 +987,9 @@ static void ta_note_members(ta_resolve_walk *walk, const ta_node_view *view, uin
         tinyparse_tree_cursor_storage first = storage;
         uint32_t dot = ta_leading_start(syntax, (tinyparse_tree_cursor *)&first);
         if (walk->text.data[dot] != '.') return; /* An optional step. */
-        ta_resolved_member member = ta_shape_member(walk, shape, ta_cursor_text(walk, (tinyparse_tree_cursor *)&property));
+        ta_field_search question = {.wanted = ta_cursor_text(walk, (tinyparse_tree_cursor *)&property), .narrowed = narrowed};
+        narrowed = (ta_discriminant){0};
+        ta_resolved_member member = ta_shape_member(walk, shape, &question);
         if (member.ordinal == TA_RESOLVE_NONE) return;
         member.start = tinyparse_tree_cursor_start_byte((tinyparse_tree_cursor *)&property);
         out->members[out->member_count++] = member;
@@ -785,6 +998,24 @@ static void ta_note_members(ta_resolve_walk *walk, const ta_node_view *view, uin
 }
 
 typedef struct { uint8_t kind; uint32_t scope; } ta_declared;
+
+/* The bucket of a name in a scope: a hash of the name's code points, escapes decoded as
+ * ta_resolve_same_name decodes them, so names it finds the same share it. A name that does not
+ * decode hashes its bytes: it is the same only as names equal to it byte for byte. */
+static uint32_t ta_name_bucket(const ta_resolve_walk *walk, ta_bytes name, uint32_t scope)
+{
+    uint32_t hash = 2166136261u ^ scope;
+    for (size_t at = 0; at < name.length;) {
+        uint32_t point;
+        if (!ta_identifier_point(name, &at, &point)) {
+            hash = 2166136261u ^ scope;
+            for (size_t byte = 0; byte < name.length; ++byte) hash = (hash ^ name.data[byte]) * 16777619u;
+            break;
+        }
+        hash = (hash ^ point) * 16777619u;
+    }
+    return (hash ^ (hash >> 15)) & walk->bucket_mask;
+}
 
 static void ta_add_binding(ta_resolve_walk *walk, const ta_node_view *view, ta_declared declared)
 {
@@ -802,6 +1033,9 @@ static void ta_add_binding(ta_resolve_walk *walk, const ta_node_view *view, ta_d
         .pattern = view->parent == TA_GRAMMAR_pattern_property || frame->pattern, .enumeration = enumeration};
     if (!out->bindings[index].pattern) out->bindings[index].shape = ta_binding_shape(walk, view);
     out->scopes[scope].first_binding = index;
+    uint32_t bucket = ta_name_bucket(walk, out->bindings[index].name, scope);
+    walk->chain[index] = walk->buckets[bucket];
+    walk->buckets[bucket] = index;
 }
 
 /* The frame of a node just entered, from its parent's: the binding context it is under. */
@@ -820,6 +1054,9 @@ static void ta_enter_context(ta_resolve_walk *walk, const ta_node_view *view)
         ta_initializer_node(view)) {
         *frame = (ta_resolve_frame){.scope = TA_RESOLVE_NONE, .function = TA_RESOLVE_NONE};
     }
+    frame->catch_parameter = parent ? parent->catch_parameter : TA_RESOLVE_NONE;
+    frame->symbol = (uint16_t)symbol;
+    if (view->parent == TA_GRAMMAR_catch_clause && view->field == TA_GRAMMAR_FIELD_parameter) frame->catch_parameter = parent->scope;
     if (symbol == TA_GRAMMAR_variable_declaration || symbol == TA_GRAMMAR_variable_declaration_noterm)
         frame->declaration = 1 + TA_BIND_VAR;
     else if (symbol == TA_GRAMMAR_lexical_declaration || symbol == TA_GRAMMAR_lexical_declaration_noterm)
@@ -854,11 +1091,29 @@ static void ta_enter_context(ta_resolve_walk *walk, const ta_node_view *view)
     if (view->parent == TA_GRAMMAR_for_in_of && view->field != TA_GRAMMAR_FIELD_left) frame->for_head = false;
 }
 
+/* A scope of kind the node opens, the walk's from here: the declare walk adds it, the resolve walk
+ * steps past it in the same order. */
+static void ta_open_scope(ta_resolve_walk *walk, const ta_node_view *view, uint32_t kind)
+{
+    ta_resolved_source *out = walk->out;
+    uint32_t index;
+    if (walk->phase == TA_WALK_DECLARE) {
+        index = out->scope_count++;
+        out->scopes[index] = (ta_resolved_scope){.start = view->start, .end = view->end, .symbol = (uint16_t)view->symbol,
+            .kind = (uint8_t)kind, .parent = walk->scope, .function = walk->function, .first_binding = TA_RESOLVE_NONE};
+    } else index = walk->scopes_seen++;
+    walk->frames[walk->depth].scope = index;
+    walk->scope = index;
+}
+
 static bool ta_open(ta_resolve_walk *walk, const ta_node_view *view)
 {
     ta_resolved_source *out = walk->out;
     ta_resolve_frame *frame = &walk->frames[walk->depth];
     ta_opening opening = ta_opens(view);
+    /* An empty block, its braces alone, binds nothing: no scope, which lowering reads as none. */
+    if (view->symbol == TA_GRAMMAR_statement_block && tinyparse_tree_cursor_child_count(ta_walk_cursor(walk)) == 2)
+        opening.scope_kind = TA_RESOLVE_NONE;
     if (opening.function) {
         uint32_t index;
         if (walk->phase == TA_WALK_DECLARE) {
@@ -878,17 +1133,13 @@ static bool ta_open(ta_resolve_walk *walk, const ta_node_view *view)
         frame->function = index;
         walk->function = index;
     }
-    if (opening.scope_kind != TA_RESOLVE_NONE) {
-        uint32_t index;
-        if (walk->phase == TA_WALK_DECLARE) {
-            index = out->scope_count++;
-            out->scopes[index] = (ta_resolved_scope){.start = view->start, .end = view->end, .symbol = (uint16_t)view->symbol,
-                .kind = (uint8_t)opening.scope_kind, .parent = walk->scope, .function = walk->function,
-                .first_binding = TA_RESOLVE_NONE};
-        } else index = walk->scopes_seen++;
-        frame->scope = index;
-        walk->scope = index;
-    }
+    if (opening.scope_kind != TA_RESOLVE_NONE) ta_open_scope(walk, view, opening.scope_kind);
+    /* ShadowRealm's evaluate: the Script's let, const and class bind in a scope of the evaluation's
+     * own inside the top level's (GetShadowRealmContext's lexEnv), its vars and functions at the top
+     * level (ta_evaluation_scope). A module importValue loads binds all of its names there. */
+    const ta_wrapped_function *wrapped = &walk->request->compilation->wrapped;
+    if (opening.scope_kind == TA_SCOPE_MODULE && (wrapped->evaluation || wrapped->module_instance))
+        ta_open_scope(walk, view, TA_SCOPE_BLOCK);
     if (walk->phase == TA_WALK_DECLARE && ta_class_symbol(view->symbol)) {
         ta_inferred name = ta_inferred_name(walk, view->symbol);
         out->classes[out->class_count++] = (ta_resolved_class){.start = view->start, .end = view->end,
@@ -903,9 +1154,60 @@ static bool ta_open(ta_resolve_walk *walk, const ta_node_view *view)
     return true;
 }
 
+/* What a type namespace holds: layout, and declarations of types only. */
+static bool ta_type_namespace_leaf(ta_grammar_symbol symbol)
+{
+    switch (symbol) {
+    case TA_GRAMMAR_Space: case TA_GRAMMAR_line_comment: case TA_GRAMMAR_block_comment:
+    case TA_GRAMMAR_TOKEN_LEFT_BRACE: case TA_GRAMMAR_TOKEN_RIGHT_BRACE: case TA_GRAMMAR_TOKEN_SEMICOLON:
+    case TA_GRAMMAR_semi: case TA_GRAMMAR_empty_statement: case TA_GRAMMAR_kw_namespace: case TA_GRAMMAR_kw_module:
+    case TA_GRAMMAR_module_name: case TA_GRAMMAR_kw_export: case TA_GRAMMAR_type_alias_declaration:
+    case TA_GRAMMAR_interface_declaration:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool ta_type_namespace(const ta_syntax *syntax, const tinyparse_tree_cursor_storage *node)
+{
+    tinyparse_tree_cursor_storage storage = *node;
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&storage;
+    ta_grammar_symbol symbol = ta_symbol(syntax, cursor);
+    if (symbol != TA_GRAMMAR_internal_module && symbol != TA_GRAMMAR_module_declaration) return false;
+    /* The namespace, its body, nested namespaces and export statements are entered; every other node
+     * must declare a type. */
+    for (uint32_t depth = 0;;) {
+        symbol = ta_symbol(syntax, cursor);
+        bool opens = symbol == TA_GRAMMAR_internal_module || symbol == TA_GRAMMAR_module_declaration ||
+            symbol == TA_GRAMMAR_statement_block || symbol == TA_GRAMMAR_export_statement;
+        if (!opens && !ta_type_namespace_leaf(symbol)) return false;
+        if (opens && tinyparse_tree_cursor_goto_first_child(cursor)) {
+            ++depth;
+            continue;
+        }
+        while (depth != 0 && !tinyparse_tree_cursor_goto_next_sibling(cursor)) {
+            tinyparse_tree_cursor_goto_parent(cursor);
+            --depth;
+        }
+        if (depth == 0) return true;
+    }
+}
+
+/* A node the program does not run: an erased symbol's, or a type namespace. */
+static bool ta_erased_node(const ta_syntax *syntax, const tinyparse_tree_cursor_storage *node)
+{
+    ta_grammar_symbol symbol = ta_symbol(syntax, (const tinyparse_tree_cursor *)node);
+    return ta_erased_symbol(symbol) ||
+        ((symbol == TA_GRAMMAR_internal_module || symbol == TA_GRAMMAR_module_declaration) && ta_type_namespace(syntax, node));
+}
+
 bool ta_resolve_same_name(ta_bytes left, ta_bytes right)
 {
     if (ta_equal(left, right)) return true;
+    /* Two names whose first bytes differ, neither an escape, differ in their first code point. */
+    if (left.length != 0 && right.length != 0 && left.data[0] != right.data[0] && left.data[0] != '\\' && right.data[0] != '\\')
+        return false;
     bool escaped = false;
     for (size_t at = 0; at < left.length && !escaped; ++at) escaped = left.data[at] == '\\';
     for (size_t at = 0; at < right.length && !escaped; ++at) escaped = right.data[at] == '\\';
@@ -933,9 +1235,12 @@ static uint32_t ta_lookup(const ta_resolve_walk *walk, ta_bytes name, uint32_t a
         bool in_parameters = entry->kind == TA_SCOPE_FUNCTION && entry->function != TA_RESOLVE_NONE &&
             out->functions[entry->function].scope == scope && out->functions[entry->function].parameters != 0 &&
             at >= out->functions[entry->function].parameters && at < out->functions[entry->function].parameters_end;
-        for (uint32_t b = entry->first_binding; b != TA_RESOLVE_NONE; b = out->bindings[b].next)
-            if (ta_resolve_same_name(out->bindings[b].name, name) &&
-                (!in_parameters || out->bindings[b].kind == TA_BIND_PARAMETER || out->bindings[b].kind == TA_BIND_SELF)) return b;
+        bool in_catch = entry->kind == TA_SCOPE_CATCH && walk->frames[walk->depth].catch_parameter == scope;
+        if (entry->first_binding == TA_RESOLVE_NONE) continue;
+        for (uint32_t b = walk->buckets[ta_name_bucket(walk, name, scope)]; b != TA_RESOLVE_NONE; b = walk->chain[b])
+            if (out->bindings[b].scope == scope && ta_resolve_same_name(out->bindings[b].name, name) &&
+                (!in_parameters || out->bindings[b].kind == TA_BIND_PARAMETER || out->bindings[b].kind == TA_BIND_SELF) &&
+                (!in_catch || out->bindings[b].kind == TA_BIND_CATCH)) return b;
     }
     return TA_RESOLVE_NONE;
 }
@@ -1024,12 +1329,66 @@ static void ta_visit_undefined(ta_resolve_walk *walk, const ta_node_view *view)
     if (out->scopes[out->bindings[binding].scope].function != walk->function) out->bindings[binding].captured = true;
 }
 
+/* A tagged template in eval / new Function (linked.c) caches its template object in the per-call
+ * $tinyscript$templates array declared in main(), capturing it into any nested function. */
+static void ta_visit_template_site(ta_resolve_walk *walk, const ta_node_view *view)
+{
+    ta_resolved_source *out = walk->out;
+    uint32_t binding = ta_lookup(walk, ta_text("$tinyscript$templates"), view->start);
+    if (binding == TA_RESOLVE_NONE) return;
+    out->references[out->reference_count++] = (ta_resolved_reference){.start = view->start, .binding = binding, .function = walk->function};
+    if (out->scopes[out->bindings[binding].scope].function != walk->function) out->bindings[binding].captured = true;
+}
+
+/* import() in a direct eval's code calls the importer its caller passed, $tinyscript$import, which the
+ * code's wrapper declares among the caller's names (linked.c), capturing it into any nested function. */
+static void ta_visit_eval_import(ta_resolve_walk *walk, const ta_node_view *view)
+{
+    if (!walk->request->compilation->wrapped.direct) return;
+    ta_resolved_source *out = walk->out;
+    uint32_t binding = ta_lookup(walk, ta_text("$tinyscript$import"), view->start);
+    if (binding == TA_RESOLVE_NONE) return;
+    out->references[out->reference_count++] = (ta_resolved_reference){.start = view->start, .binding = binding, .function = walk->function};
+    if (out->scopes[out->bindings[binding].scope].function != walk->function) out->bindings[binding].captured = true;
+}
+
+static bool ta_await_as_call(const ta_syntax *syntax, tinyparse_tree_cursor_storage node)
+{
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&node;
+    return ta_goto_field(syntax, cursor, TA_GRAMMAR_FIELD_argument) &&
+        ta_symbol(syntax, cursor) == TA_GRAMMAR_parenthesized_expression;
+}
+
+static void ta_visit_await_call(ta_resolve_walk *walk, const ta_node_view *view)
+{
+    const ta_syntax *syntax = walk->request->syntax;
+    tinyparse_tree_cursor_storage parent = walk->storage;
+    if (!tinyparse_tree_cursor_goto_parent((tinyparse_tree_cursor *)&parent) || !ta_await_as_call(syntax, parent)) return;
+    ta_resolved_source *out = walk->out;
+    uint32_t binding = ta_lookup(walk, ta_text("await"), view->start);
+    out->references[out->reference_count++] = (ta_resolved_reference){.start = view->start, .binding = binding, .function = walk->function};
+    if (binding != TA_RESOLVE_NONE && out->scopes[out->bindings[binding].scope].function != walk->function)
+        out->bindings[binding].captured = true;
+}
+
+/* The name of the function CreateDynamicFunction makes (20.2.1.1.1): its source text says
+ * "function anonymous(", but the function is parsed as an anonymous FunctionExpression and only then
+ * named, so the name binds nothing in its body and refers to nothing (linked.c's head). It is the one
+ * function expression's name before the wrapper's parameters. */
+static bool ta_dynamic_function_name(const ta_resolve_walk *walk, const ta_node_view *view)
+{
+    const ta_wrapped_function *wrapped = &walk->request->compilation->wrapped;
+    return wrapped->sloppy_this && walk->request->source == 0 && view->field == TA_GRAMMAR_FIELD_name &&
+        view->parent == TA_GRAMMAR_function_expression && view->start < wrapped->parameters_open;
+}
+
 static void ta_visit_identifier(ta_resolve_walk *walk, const ta_node_view *view)
 {
     if (view->symbol == TA_GRAMMAR_private_property_identifier) {
         ta_visit_private(walk, view);
         return;
     }
+    if (ta_dynamic_function_name(walk, view)) return;
     ta_resolved_source *out = walk->out;
     uint32_t scope;
     uint8_t declared = TA_CONTEXT_NONE;
@@ -1116,29 +1475,32 @@ static bool ta_async_function(const ta_syntax *syntax, tinyparse_tree_cursor_sto
 }
 
 /* Whether code at the cursor reserves await: an async function's parameters and body, or a class
- * static block's statements (15.7.1), arrows inherit both; any other function ends the search. An
- * arrow's body inside a static block does not: ConciseBody is ~Await, and the static block's early
- * error does not cross function boundaries (15.7.1, ContainsAwait); its parameters still do. */
+ * static block's statements (15.7.1). A non-async arrow's parameters inherit it, its body does not:
+ * ConciseBody is [~Await] (15.3), and the static block's early error does not cross function
+ * boundaries (15.7.1, ContainsAwait); any other function ends the search. A class field's
+ * initializer is evaluated as a method of its own (15.7.10): await is no keyword there. */
 static bool ta_await_reserved_here(const ta_resolve_walk *walk)
 {
     const ta_syntax *syntax = walk->request->syntax;
     tinyparse_tree_cursor_storage storage = walk->storage;
     tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&storage;
-    bool arrow_body = false;
     /* A function declaration's own name is bound around it: it is checked from outside the function. */
     bool declared_name = ta_field(syntax, cursor) == TA_GRAMMAR_FIELD_name;
-    for (ta_grammar_symbol from = ta_symbol(syntax, cursor); tinyparse_tree_cursor_goto_parent(cursor);) {
+    for (ta_grammar_symbol from = ta_symbol(syntax, cursor);;) {
+        ta_grammar_field below = ta_field(syntax, cursor);
+        if (!tinyparse_tree_cursor_goto_parent(cursor)) break;
         ta_grammar_symbol symbol = ta_symbol(syntax, cursor);
-        arrow_body = arrow_body || (symbol == TA_GRAMMAR_arrow_function && from == TA_GRAMMAR_arrow_body);
+        if (symbol == TA_GRAMMAR_field_definition && below == TA_GRAMMAR_FIELD_value) return false;
+        bool through_body = symbol == TA_GRAMMAR_arrow_function && from == TA_GRAMMAR_arrow_body;
         from = symbol;
         if (declared_name && symbol == TA_GRAMMAR_function_declaration) { declared_name = false; continue; }
         declared_name = false;
-        if (symbol == TA_GRAMMAR_class_static_block) return !arrow_body;
+        if (symbol == TA_GRAMMAR_class_static_block) return true;
         bool function = symbol == TA_GRAMMAR_function_declaration || symbol == TA_GRAMMAR_function_expression ||
             symbol == TA_GRAMMAR_method_definition || symbol == TA_GRAMMAR_arrow_function;
         if (!function) continue;
         if (ta_async_function(syntax, storage)) return true;
-        if (symbol != TA_GRAMMAR_arrow_function) return false;
+        if (symbol != TA_GRAMMAR_arrow_function || through_body) return false;
     }
     return false;
 }
@@ -1213,10 +1575,62 @@ static bool ta_super_property(ta_resolve_walk *walk, const ta_node_view *view)
         if (symbol == TA_GRAMMAR_field_definition && from == TA_GRAMMAR_FIELD_value) return false;
         if (symbol == TA_GRAMMAR_function_declaration || symbol == TA_GRAMMAR_function_expression) break;
     }
-    /* A direct eval's code in a method has the method's super, which it is not given yet: refused. */
-    bool direct = walk->request->compilation->wrapped.method; /* Outside a method super is the early error. */
-    ta_fail(walk->request->compilation, direct ? TA_TINYSCRIPT_UNSUPPORTED : TA_TINYSCRIPT_INVALID, (ta_tinyscript_diagnostic){
-        direct ? "super in a direct eval's code" : "'super' keyword unexpected here", walk->request->source, view->start, {0}});
+    /* A direct eval's own code has its caller's super, when the caller passed one (lower-tree-function.c). */
+    const ta_wrapped_function *wrapped = &walk->request->compilation->wrapped;
+    if (wrapped->direct && tinyparse_tree_cursor_start_byte(cursor) == wrapped->function_start) return false;
+    ta_fail(walk->request->compilation, TA_TINYSCRIPT_INVALID, (ta_tinyscript_diagnostic){
+        "'super' keyword unexpected here", walk->request->source, view->start, {0}});
+    return true;
+}
+
+/* An await expression belongs to the nearest function, an arrow included, which must be async, or
+ * to the module's top level; a class static block's statements are never async (15.7.1). A method's
+ * computed key belongs to the code around the method. A field's initializer is left to its lowering. */
+static bool ta_misplaced_await(ta_resolve_walk *walk, const ta_node_view *view)
+{
+    const ta_syntax *syntax = walk->request->syntax;
+    tinyparse_tree_cursor_storage storage = walk->storage;
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&storage;
+    for (ta_grammar_symbol from = view->symbol;;) {
+        ta_grammar_field field = ta_field(syntax, cursor);
+        if (!tinyparse_tree_cursor_goto_parent(cursor)) break;
+        ta_grammar_symbol symbol = ta_symbol(syntax, cursor), below = from;
+        from = symbol;
+        /* A field's initializer is no await context (15.7.1: an early error); its computed key is its class's. */
+        if (symbol == TA_GRAMMAR_field_definition && field == TA_GRAMMAR_FIELD_value) {
+            ta_fail(walk->request->compilation, TA_TINYSCRIPT_INVALID, (ta_tinyscript_diagnostic){
+                "await in a class field's initializer", walk->request->source, view->start, {0}});
+            return true;
+        }
+        if (symbol == TA_GRAMMAR_field_definition) continue;
+        if (symbol == TA_GRAMMAR_method_definition && below == TA_GRAMMAR_method_head) continue;
+        bool function = symbol == TA_GRAMMAR_function_declaration || symbol == TA_GRAMMAR_function_expression ||
+            symbol == TA_GRAMMAR_method_definition || symbol == TA_GRAMMAR_arrow_function;
+        if (symbol != TA_GRAMMAR_class_static_block && !function) continue;
+        if (function && ta_async_function(syntax, storage)) return false;
+        if (function && ta_await_as_call(syntax, walk->storage)) return false;
+        ta_fail(walk->request->compilation, TA_TINYSCRIPT_INVALID, (ta_tinyscript_diagnostic){
+            "await outside an async function", walk->request->source, view->start, {0}});
+        return true;
+    }
+    return false;
+}
+
+/* A private name is no binding pattern's key and no for-in or for-of target: the grammar has
+ * neither (14.3.3, 14.7.5), though this parser reads both. */
+static bool ta_misplaced_private(ta_resolve_walk *walk, const ta_node_view *view)
+{
+    if (walk->phase != TA_WALK_DECLARE || view->symbol != TA_GRAMMAR_private_property_identifier) return false;
+    bool misplaced = view->parent == TA_GRAMMAR_for_in_of && view->field == TA_GRAMMAR_FIELD_left;
+    if (view->parent == TA_GRAMMAR_property_key) {
+        tinyparse_tree_cursor_storage storage = walk->storage;
+        tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&storage;
+        misplaced = tinyparse_tree_cursor_goto_parent(cursor) && tinyparse_tree_cursor_goto_parent(cursor) &&
+            ta_symbol(walk->request->syntax, cursor) == TA_GRAMMAR_pattern_property;
+    }
+    if (!misplaced) return false;
+    ta_fail(walk->request->compilation, TA_TINYSCRIPT_INVALID, (ta_tinyscript_diagnostic){
+        "a private name as a destructuring key or a for-in or for-of target", walk->request->source, view->start, {0}});
     return true;
 }
 
@@ -1248,7 +1662,74 @@ static bool ta_parameter_suspension(ta_resolve_walk *walk, const ta_node_view *v
             symbol == TA_GRAMMAR_method_definition || symbol == TA_GRAMMAR_arrow_function ||
             symbol == TA_GRAMMAR_class_static_block || symbol == TA_GRAMMAR_field_definition) break;
     }
+    return await && ta_misplaced_await(walk, view);
+}
+
+/* for await (14.7.5): only of a for-of head, and only in an async function's body, an async arrow's,
+ * or a module's top level (ForInOfStatement's [+Await] parameter); in a Script, eval code, a function
+ * that is not async or a class static block, an early error. A misplaced await expression's check
+ * decides inside functions. */
+static bool ta_misplaced_for_await(ta_resolve_walk *walk, const ta_node_view *view)
+{
+    if (walk->phase != TA_WALK_DECLARE || view->symbol != TA_GRAMMAR_kw_await || view->parent != TA_GRAMMAR_for_statement) return false;
+    tinyparse_tree_cursor_storage head = walk->storage;
+    while (tinyparse_tree_cursor_goto_next_sibling((tinyparse_tree_cursor *)&head) &&
+           ta_symbol(walk->request->syntax, (tinyparse_tree_cursor *)&head) != TA_GRAMMAR_for_in_of &&
+           ta_symbol(walk->request->syntax, (tinyparse_tree_cursor *)&head) != TA_GRAMMAR_for_classic) {}
+    tinyparse_tree_cursor_storage operator = head;
+    bool of = ta_symbol(walk->request->syntax, (tinyparse_tree_cursor *)&head) == TA_GRAMMAR_for_in_of &&
+        ta_goto_field(walk->request->syntax, (tinyparse_tree_cursor *)&operator, TA_GRAMMAR_FIELD_operator) &&
+        ta_symbol(walk->request->syntax, (tinyparse_tree_cursor *)&operator) == TA_GRAMMAR_kw_of;
+    if (!of) {
+        ta_fail(walk->request->compilation, TA_TINYSCRIPT_INVALID, (ta_tinyscript_diagnostic){
+            "for await takes only an of head", walk->request->source, view->start, {0}});
+        return true;
+    }
+    if (ta_misplaced_await(walk, view)) return true;
+    if (walk->module) return false;
+    tinyparse_tree_cursor_storage storage = walk->storage;
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&storage;
+    while (tinyparse_tree_cursor_goto_parent(cursor)) {
+        ta_grammar_symbol symbol = ta_symbol(walk->request->syntax, cursor);
+        if (symbol == TA_GRAMMAR_function_declaration || symbol == TA_GRAMMAR_function_expression ||
+            symbol == TA_GRAMMAR_method_definition || symbol == TA_GRAMMAR_arrow_function) return false;
+    }
+    ta_fail(walk->request->compilation, TA_TINYSCRIPT_INVALID, (ta_tinyscript_diagnostic){
+        "for await outside an async function", walk->request->source, view->start, {0}});
+    return true;
+}
+
+/* An expression statement that begins with { (14.5: ExpressionStatement's lookahead excludes it). The
+ * grammar tries a block first and reads { a(){} } as an object literal when the block fails. */
+static bool ta_brace_statement(ta_resolve_walk *walk, const ta_node_view *view)
+{
+    if (walk->phase != TA_WALK_DECLARE || view->symbol != TA_GRAMMAR_expression_statement) return false;
+    const ta_syntax *syntax = walk->request->syntax;
+    tinyparse_tree_cursor_storage storage = walk->storage;
+    tinyparse_tree_cursor *cursor = (tinyparse_tree_cursor *)&storage;
+    for (bool more = tinyparse_tree_cursor_goto_first_child(cursor); more;) {
+        ta_grammar_symbol symbol = ta_symbol(syntax, cursor);
+        if (ta_trivia(symbol)) more = tinyparse_tree_cursor_goto_next_sibling(cursor);
+        else if (symbol == TA_GRAMMAR_TOKEN_LEFT_BRACE) {
+            ta_fail(walk->request->compilation, TA_TINYSCRIPT_INVALID, (ta_tinyscript_diagnostic){
+                "an expression statement cannot begin with {", walk->request->source, view->start, {0}});
+            return true;
+        } else more = tinyparse_tree_cursor_goto_first_child(cursor);
+    }
     return false;
+}
+
+/* A let, const or using declaration, a class or a function where a statement stands alone: the body
+ * of a loop, a label or a with, an if's consequence or an else's alternative. */
+static bool ta_lone_declaration(const ta_node_view *view)
+{
+    ta_grammar_symbol symbol = view->symbol, parent = view->parent;
+    if (symbol != TA_GRAMMAR_lexical_declaration && symbol != TA_GRAMMAR_class_declaration &&
+        symbol != TA_GRAMMAR_abstract_class_declaration && symbol != TA_GRAMMAR_function_declaration) return false;
+    if (parent == TA_GRAMMAR_for_statement || parent == TA_GRAMMAR_while_statement || parent == TA_GRAMMAR_do_statement ||
+        parent == TA_GRAMMAR_labeled_statement || parent == TA_GRAMMAR_with_statement) return view->field == TA_GRAMMAR_FIELD_body;
+    if (parent == TA_GRAMMAR_if_statement) return view->field == TA_GRAMMAR_FIELD_consequence;
+    return parent == TA_GRAMMAR_else_clause && view->field == TA_GRAMMAR_FIELD_alternative;
 }
 
 static bool ta_enter(ta_resolve_walk *walk)
@@ -1256,8 +1737,11 @@ static bool ta_enter(ta_resolve_walk *walk)
     ta_node_view view = ta_view(walk);
     if (ta_module_await(walk, &view)) return false;
     if (ta_parameter_suspension(walk, &view)) return false;
+    if (ta_misplaced_for_await(walk, &view)) return false;
+    if (ta_misplaced_private(walk, &view)) return false;
     if (ta_super_property(walk, &view)) return false;
     if (ta_rest_comma(walk, &view)) return false;
+    if (ta_brace_statement(walk, &view)) return false;
     ta_enter_context(walk, &view);
     if (!ta_open(walk, &view)) return false;
     if (ta_identifier_node(view.symbol)) {
@@ -1265,9 +1749,16 @@ static bool ta_enter(ta_resolve_walk *walk)
         if (walk->request->compilation->status != TA_TINYSCRIPT_OK) return false;
     }
     else if (view.symbol == TA_GRAMMAR_kw_undefined && walk->phase != TA_WALK_DECLARE) ta_visit_undefined(walk, &view);
+    else if (view.symbol == TA_GRAMMAR_kw_await && view.parent == TA_GRAMMAR_prefixed_unary_expression && walk->phase != TA_WALK_DECLARE)
+        ta_visit_await_call(walk, &view);
+    else if (view.symbol == TA_GRAMMAR_template_string && view.field == TA_GRAMMAR_FIELD_template && walk->phase != TA_WALK_DECLARE)
+        ta_visit_template_site(walk, &view);
+    else if (view.symbol == TA_GRAMMAR_import_expression && walk->phase != TA_WALK_DECLARE)
+        ta_visit_eval_import(walk, &view);
     else if (walk->phase == TA_WALK_DECLARE &&
              (view.symbol == TA_GRAMMAR_type_alias_declaration || view.symbol == TA_GRAMMAR_interface_declaration))
         ta_declare_type(walk, &view);
+    if (walk->phase == TA_WALK_DECLARE && walk->out->lone == 0 && ta_lone_declaration(&view)) walk->out->lone = view.start + 1;
     return true;
 }
 
@@ -1280,7 +1771,11 @@ static void ta_leave(ta_resolve_walk *walk)
 
 static bool ta_descend(const ta_resolve_walk *walk)
 {
-    return !ta_erased_symbol(ta_symbol(walk->request->syntax, (const tinyparse_tree_cursor *)&walk->storage));
+    /* The node's symbol is its frame's, which entering it wrote (ta_enter_context). */
+    ta_grammar_symbol symbol = (ta_grammar_symbol)walk->frames[walk->depth].symbol;
+    if (symbol == TA_GRAMMAR_internal_module || symbol == TA_GRAMMAR_module_declaration)
+        return !ta_type_namespace(walk->request->syntax, &walk->storage);
+    return !ta_erased_symbol(symbol);
 }
 
 /* One walk in document order: ta_enter on the way down, ta_leave on the way up. */
@@ -1311,10 +1806,10 @@ static bool ta_walk(ta_resolve_walk *walk)
 }
 
 /* The counts the tables need: identifier-like nodes (a binding, a reference and a call each at
- * most), nodes that may open something, and the tree's depth. */
-typedef struct { uint32_t names, owners, types, depth; } ta_resolve_counts;
+ * most), the scopes, functions, classes and class elements the nodes may open, and the tree's depth. */
+typedef struct { uint32_t names, scopes, functions, classes, elements, types, depth; } ta_resolve_counts;
 
-static ta_resolve_counts ta_count(const ta_syntax *syntax)
+static ta_resolve_counts ta_count(const ta_syntax *syntax, ta_resolved_source *out)
 {
     ta_resolve_counts counts = {0};
     tinyparse_tree_cursor_storage storage;
@@ -1323,17 +1818,36 @@ static ta_resolve_counts ta_count(const ta_syntax *syntax)
     uint32_t depth = 0;
     for (;;) {
         ta_grammar_symbol symbol = ta_symbol(syntax, cursor);
-        if (ta_identifier_node(symbol)) ++counts.names;
+        if (symbol < TA_GRAMMAR_SYMBOL_COUNT) out->symbols[symbol / 64] |= (uint64_t)1 << (symbol % 64);
+        else out->missing = true; /* No case lowers it: the coverage check refuses it. */
+        if (tinyparse_tree_cursor_flags(cursor) & TINYPARSE_NODE_MISSING) out->missing = true;
+        /* A node, or an erased one's bytes, each of which holds at most one leaf. */
+        bool erased = ta_erased_node(syntax, &storage);
+        out->leaf_bound += erased ?
+            1 + tinyparse_tree_cursor_end_byte(cursor) - tinyparse_tree_cursor_start_byte(cursor) : 1;
+        if (ta_identifier_node(symbol) || symbol == TA_GRAMMAR_template_string || symbol == TA_GRAMMAR_kw_await ||
+            symbol == TA_GRAMMAR_import_expression) ++counts.names;
         else if (symbol == TA_GRAMMAR_type_alias_declaration || symbol == TA_GRAMMAR_interface_declaration) ++counts.types;
-        else if (ta_function_symbol(symbol) || ta_class_symbol(symbol) || symbol == TA_GRAMMAR_program ||
-                 symbol == TA_GRAMMAR_statement_block || symbol == TA_GRAMMAR_for_statement ||
-                 symbol == TA_GRAMMAR_switch_body || symbol == TA_GRAMMAR_catch_clause ||
-                 symbol == TA_GRAMMAR_class_static_block || symbol == TA_GRAMMAR_field_definition)
-            counts.owners += 2; /* A field definition's value opens a function besides its element. */
+        else {
+            /* What ta_opens and ta_open add for the node, at most: a field definition's value opens a
+             * function and its scope besides the element, the program a ShadowRealm evaluation's
+             * scope besides its own; an empty block opens none (ta_open). */
+            bool function = ta_function_symbol(symbol) || symbol == TA_GRAMMAR_class_static_block ||
+                symbol == TA_GRAMMAR_field_definition;
+            bool element = symbol == TA_GRAMMAR_method_definition || symbol == TA_GRAMMAR_field_definition ||
+                symbol == TA_GRAMMAR_class_static_block;
+            counts.functions += function;
+            counts.classes += ta_class_symbol(symbol);
+            counts.elements += element;
+            bool empty = symbol == TA_GRAMMAR_statement_block && tinyparse_tree_cursor_child_count(cursor) == 2;
+            counts.scopes += symbol == TA_GRAMMAR_program ? 2u : function || ta_class_symbol(symbol) ||
+                (symbol == TA_GRAMMAR_statement_block && !empty) || symbol == TA_GRAMMAR_for_statement ||
+                symbol == TA_GRAMMAR_switch_body || symbol == TA_GRAMMAR_catch_clause;
+        }
         if (symbol == TA_GRAMMAR_class_declaration || symbol == TA_GRAMMAR_abstract_class_declaration)
             ++counts.names; /* Its name's inner binding. */
         if (depth + 1 > counts.depth) counts.depth = depth + 1;
-        if (!ta_erased_symbol(symbol) && tinyparse_tree_cursor_goto_first_child(cursor)) { ++depth; continue; }
+        if (!erased && tinyparse_tree_cursor_goto_first_child(cursor)) { ++depth; continue; }
         while (!tinyparse_tree_cursor_goto_next_sibling(cursor)) {
             if (!tinyparse_tree_cursor_goto_parent(cursor)) return counts;
             --depth;
@@ -1346,20 +1860,45 @@ static void *ta_table(ta_compilation *compilation, uint32_t count, size_t size)
     return ta_allocate(&compilation->arena, (size_t)count * size + 1, 8);
 }
 
+bool ta_source_module(const ta_compilation *compilation, uint32_t source)
+{
+    bool module = true;
+    for (uint32_t i = 0; i < compilation->request->script_count; ++i)
+        if (compilation->request->scripts[i].source == source) module = compilation->wrapped.module_instance;
+    /* Code compiled at run time (eval, Function: its source 0) is a Script's, though it is read as a module. */
+    if (source == 0 && (compilation->wrapped.eval || compilation->wrapped.body_close != 0)) module = false;
+    return module;
+}
+
+/* A function's parameter, var and function declaration of one name are one variable (ECMA-262
+ * 10.2.11 FunctionDeclarationInstantiation), whichever binding a reference found: when a closure
+ * captures one of them, each is captured, so the lowering gives them one cell. */
+static void ta_share_captures(ta_resolved_source *out)
+{
+    for (uint32_t binding = 0; binding < out->binding_count; ++binding) {
+        const ta_resolved_binding *entry = &out->bindings[binding];
+        bool var_scoped = entry->kind == TA_BIND_PARAMETER || entry->kind == TA_BIND_VAR || entry->kind == TA_BIND_FUNCTION;
+        if (!entry->captured || !var_scoped || out->scopes[entry->scope].kind != TA_SCOPE_FUNCTION) continue;
+        for (uint32_t other = out->scopes[entry->scope].first_binding; other != TA_RESOLVE_NONE; other = out->bindings[other].next) {
+            uint8_t kind = out->bindings[other].kind;
+            if ((kind == TA_BIND_PARAMETER || kind == TA_BIND_VAR || kind == TA_BIND_FUNCTION) &&
+                ta_resolve_same_name(out->bindings[other].name, entry->name)) out->bindings[other].captured = true;
+        }
+    }
+}
+
 bool ta_resolve(const ta_resolve_request *request, ta_resolved_source *out)
 {
     ta_compilation *compilation = request->compilation;
-    ta_resolve_counts counts = ta_count(request->syntax);
     *out = (ta_resolved_source){.source = request->source};
+    ta_resolve_counts counts = ta_count(request->syntax, out);
     ta_resolve_walk walk = {.request = request, .out = out, .text = compilation->sources[request->source].text,
         .frame_capacity = counts.depth + 1};
-    walk.module = true;
-    for (uint32_t i = 0; i < compilation->request->script_count; ++i)
-        if (compilation->request->scripts[i].source == request->source) walk.module = false;
-    out->scopes = ta_table(compilation, counts.owners, sizeof *out->scopes);
-    out->functions = ta_table(compilation, counts.owners, sizeof *out->functions);
-    out->classes = ta_table(compilation, counts.owners, sizeof *out->classes);
-    out->elements = ta_table(compilation, counts.owners, sizeof *out->elements);
+    walk.module = ta_source_module(compilation, request->source);
+    out->scopes = ta_table(compilation, counts.scopes, sizeof *out->scopes);
+    out->functions = ta_table(compilation, counts.functions, sizeof *out->functions);
+    out->classes = ta_table(compilation, counts.classes, sizeof *out->classes);
+    out->elements = ta_table(compilation, counts.elements, sizeof *out->elements);
     out->bindings = ta_table(compilation, counts.names, sizeof *out->bindings);
     out->references = ta_table(compilation, counts.names, sizeof *out->references);
     out->calls = ta_table(compilation, counts.names, sizeof *out->calls);
@@ -1368,10 +1907,18 @@ bool ta_resolve(const ta_resolve_request *request, ta_resolved_source *out)
     out->shapes = ta_table(compilation, walk.shape_capacity, sizeof *out->shapes);
     out->members = ta_table(compilation, counts.names, sizeof *out->members);
     walk.types = ta_table(compilation, counts.types, sizeof *walk.types);
-    /* The frames last, above the tables, so they are given back when the walks end. */
+    /* The frames and the name index last, above the tables, so they are given back when the walks end. */
     size_t frame_bytes = (size_t)walk.frame_capacity * sizeof *walk.frames + 1;
     walk.frames = ta_table(compilation, walk.frame_capacity, sizeof *walk.frames);
-    if (!walk.frames || !out->scopes || !out->functions || !out->classes || !out->elements || !out->bindings ||
+    /* Twice as many buckets as names, at least 16, a power of two. */
+    uint32_t buckets = 16;
+    while (buckets < counts.names && buckets < (UINT32_C(1) << 30)) buckets *= 2;
+    walk.bucket_mask = buckets * 2 - 1;
+    size_t index_bytes = ((size_t)buckets * 2 + counts.names) * sizeof(uint32_t) + 1;
+    walk.buckets = ta_table(compilation, buckets * 2 + counts.names, sizeof(uint32_t));
+    walk.chain = walk.buckets ? walk.buckets + (size_t)buckets * 2 : NULL;
+    if (walk.buckets) for (uint32_t i = 0; i < buckets * 2; ++i) walk.buckets[i] = TA_RESOLVE_NONE;
+    if (!walk.frames || !walk.buckets || !out->scopes || !out->functions || !out->classes || !out->elements || !out->bindings ||
         !out->references || !out->calls || !out->shapes || !out->members || !walk.types) {
         ta_fail(compilation, TA_TINYSCRIPT_LIMIT, (ta_tinyscript_diagnostic){"resolve tables exceed workspace", request->source, 0, {0}});
         return false;
@@ -1380,6 +1927,8 @@ bool ta_resolve(const ta_resolve_request *request, ta_resolved_source *out)
     bool good = ta_walk(&walk);
     walk.phase = TA_WALK_RESOLVE;
     good = good && ta_walk(&walk);
+    if (good) ta_share_captures(out);
+    ta_arena_trim(&compilation->arena, (const uint8_t *)walk.buckets + index_bytes, index_bytes);
     ta_arena_trim(&compilation->arena, (const uint8_t *)walk.frames + frame_bytes, frame_bytes);
     return good;
 }
@@ -1389,17 +1938,34 @@ uint32_t ta_resolve_find(ta_resolve_table table, uint32_t start)
     const uint8_t *bytes = table.entries;
     size_t size = table.size;
     uint32_t count = table.count, low = 0, high = count;
+    /* Each entry starts with its uint32_t start, read in place. */
     while (low < high) {
         uint32_t mid = low + (high - low) / 2;
-        uint32_t at;
-        ta_copy(&at, bytes + (size_t)mid * size, sizeof at);
-        if (at < start) low = mid + 1;
+        if (*(const uint32_t *)(const void *)(bytes + (size_t)mid * size) < start) low = mid + 1;
         else high = mid;
     }
     if (low == count) return TA_RESOLVE_NONE;
-    uint32_t at;
-    ta_copy(&at, bytes + (size_t)low * size, sizeof at);
-    return at == start ? low : TA_RESOLVE_NONE;
+    return *(const uint32_t *)(const void *)(bytes + (size_t)low * size) == start ? low : TA_RESOLVE_NONE;
+}
+
+uint32_t ta_resolve_function_of(const ta_resolved_source *resolved, uint32_t start, uint32_t end)
+{
+    uint32_t exact = ta_resolve_find((ta_resolve_table){resolved->functions, resolved->function_count, sizeof *resolved->functions}, start);
+    if (exact != TA_RESOLVE_NONE) return exact;
+    uint32_t low = 0, high = resolved->function_count;
+    while (low < high) {
+        uint32_t mid = low + (high - low) / 2;
+        if (resolved->functions[mid].start <= start) low = mid + 1;
+        else high = mid;
+    }
+    /* Back from the last entry at or before start: a function before it ends before it; one around
+     * it ends after it, and the search stops there. */
+    for (uint32_t at = low; at > 0; --at) {
+        const ta_resolved_function *function = &resolved->functions[at - 1];
+        if (function->end == end) return at - 1;
+        if (function->end > end) break;
+    }
+    return TA_RESOLVE_NONE;
 }
 
 /* Whether a binding is lexical where it is declared: let, const, class and a catch parameter, and
@@ -1422,6 +1988,17 @@ static bool ta_resolve_lexical(const ta_resolved_source *resolved, const ta_reso
 static uint32_t ta_resolve_duplicate(const ta_resolved_source *resolved, uint32_t scope)
 {
     if (resolved->scopes[scope].kind == TA_SCOPE_CLASS) return TA_RESOLVE_NONE;
+    /* An evaluation's let, const or class and a top-level function of one name (16.1.1: the Script's
+     * lexically and var-declared names); a var's is ta_resolve_var_conflict's. */
+    if (ta_evaluation_scope(&resolved->scopes[scope])) {
+        const ta_resolved_scope *top = &resolved->scopes[resolved->scopes[scope].parent];
+        for (uint32_t one = resolved->scopes[scope].first_binding; one != TA_RESOLVE_NONE; one = resolved->bindings[one].next)
+            for (uint32_t two = top->first_binding; two != TA_RESOLVE_NONE; two = resolved->bindings[two].next)
+                if (resolved->bindings[two].kind == TA_BIND_FUNCTION &&
+                    ta_resolve_same_name(resolved->bindings[one].name, resolved->bindings[two].name))
+                    return resolved->bindings[one].start > resolved->bindings[two].start ?
+                        resolved->bindings[one].start : resolved->bindings[two].start;
+    }
     for (uint32_t one = resolved->scopes[scope].first_binding; one != TA_RESOLVE_NONE; one = resolved->bindings[one].next) {
         const ta_resolved_binding *first = &resolved->bindings[one];
         if (!ta_resolve_lexical(resolved, first)) continue;
@@ -1489,4 +2066,75 @@ uint32_t ta_resolve_redeclared(const ta_resolved_source *resolved, const char **
         if (start != TA_RESOLVE_NONE) return *message = "a var redeclares a lexical name of an enclosing block", start;
     }
     return TA_RESOLVE_NONE;
+}
+
+uint32_t ta_resolve_function_before(const ta_resolved_source *resolved, uint32_t offset)
+{
+    uint32_t low = 0, high = resolved->function_count;
+    while (low < high) {
+        uint32_t middle = low + (high - low) / 2;
+        if (resolved->functions[middle].start <= offset) low = middle + 1;
+        else high = middle;
+    }
+    return low == 0 ? TA_RESOLVE_NONE : low - 1;
+}
+
+/* The declaration whose name binding is: the last function to start before the name, a declaration
+ * whose parameters come after it. */
+static uint32_t ta_resolve_declaration_of(const ta_resolved_source *resolved, const ta_resolved_binding *binding)
+{
+    uint32_t function = ta_resolve_function_before(resolved, binding->start);
+    if (function == TA_RESOLVE_NONE) return TA_RESOLVE_NONE;
+    const ta_resolved_function *entry = &resolved->functions[function];
+    return entry->form == TA_FORM_DECLARATION && binding->start < entry->parameters ? function : TA_RESOLVE_NONE;
+}
+
+void ta_resolve_lift(ta_resolved_source *resolved)
+{
+    /* A reference to a binding of an enclosing function (or of a block of the module) reaches out
+     * of every function from its own up to that binding's. */
+    for (uint32_t at = 0; at < resolved->reference_count; ++at) {
+        const ta_resolved_reference *reference = &resolved->references[at];
+        if (reference->binding == TA_RESOLVE_NONE) continue;
+        const ta_resolved_scope *scope = &resolved->scopes[resolved->bindings[reference->binding].scope];
+        if (scope->kind == TA_SCOPE_MODULE) continue;
+        for (uint32_t function = reference->function; function != scope->function && function != TA_RESOLVE_NONE;
+             function = resolved->functions[function].parent)
+            resolved->functions[function].reaches_out = true;
+    }
+    /* A lifted body is lowered as a module's function, whose closures and classes the inventory
+     * gives to another owner: only a function with none inside is lifted. */
+    for (uint32_t at = 0; at < resolved->function_count; ++at)
+        if (resolved->functions[at].parent != TA_RESOLVE_NONE) resolved->functions[resolved->functions[at].parent].nests = true;
+    for (uint32_t at = 0; at < resolved->class_count; ++at)
+        for (uint32_t function = ta_resolve_function_before(resolved, resolved->classes[at].start);
+             function != TA_RESOLVE_NONE; function = resolved->functions[function].parent)
+            if (resolved->functions[function].end >= resolved->classes[at].end) resolved->functions[function].nests = true;
+    for (uint32_t index = 0; index < resolved->binding_count; ++index) {
+        ta_resolved_binding *binding = &resolved->bindings[index];
+        const ta_resolved_scope *scope = &resolved->scopes[binding->scope];
+        uint32_t function = TA_RESOLVE_NONE;
+        if (binding->kind == TA_BIND_FUNCTION && !binding->assigned && scope->kind == TA_SCOPE_FUNCTION) {
+            bool alone = true;
+            for (uint32_t other = scope->first_binding; other != TA_RESOLVE_NONE && alone; other = resolved->bindings[other].next)
+                alone = other == index || !ta_resolve_same_name(resolved->bindings[other].name, binding->name);
+            if (alone) function = ta_resolve_declaration_of(resolved, binding);
+        } else if ((binding->kind == TA_BIND_CONST || (binding->kind == TA_BIND_LET && !binding->assigned)) &&
+                   !binding->pattern && !binding->for_head && scope->kind != TA_SCOPE_CLASS) {
+            /* const f = (...) => ... or function (...) { ... }, or a let never written: the first
+             * function after the name, an arrow or an anonymous function expression named by it;
+             * binding.c checks that it is the declarator's value (an arrow naming no this or
+             * arguments). */
+            uint32_t before = ta_resolve_function_before(resolved, binding->start);
+            function = before == TA_RESOLVE_NONE ? 0 : before + 1;
+            const ta_resolved_function *value = function < resolved->function_count ? &resolved->functions[function] : NULL;
+            if (value == NULL || (value->form != TA_FORM_ARROW && value->form != TA_FORM_FUNCTION) || !value->has_inferred_name ||
+                value->computed_name || value->inferred_name != binding->start) function = TA_RESOLVE_NONE;
+        }
+        if (function == TA_RESOLVE_NONE) continue;
+        const ta_resolved_function *entry = &resolved->functions[function];
+        /* An eval in the scope's function, or in a function inside it, may write the name. */
+        bool eval = scope->function != TA_RESOLVE_NONE && resolved->functions[scope->function].sees_eval;
+        if (!entry->reaches_out && !entry->nests && !eval) binding->lifted = entry->start + 1;
+    }
 }

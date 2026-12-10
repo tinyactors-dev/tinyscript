@@ -4,30 +4,85 @@
 // ordinary global property, as a host's var would be, which a test may replace (the
 // host-owned global --global binds is read-only, so it holds the same object under another
 // name). A module test gets none: the only ones that name $262 use
-// AbstractModuleSource, a stage-3 feature it skips. createRealm is not provided (the
-// cross-realm tests skip as planned:p4-realms), and IsHTMLDDA is out of scope.
-import { evaluateScript } from "tinyscript:compiler";
+// AbstractModuleSource, a stage-3 feature it skips. createRealm makes a guest realm in the
+// same session (p4-realms), whose global gets a $262 of its own; IsHTMLDDA is out of scope.
+// agent is the multi-agent API of SharedArrayBuffer's and Atomics' tests, over the CLI's host
+// requests (agent.*, apps/cli/agents.c): start runs a Script on a thread of its own, whose $262 is
+// agent262's; broadcast hands each agent a SharedArrayBuffer and a value, and returns once each
+// took them.
+import { evaluateScript, createRealm } from "tinyscript:compiler";
+import { request, requestAsync } from "tinyscript:host";
 
-export function host262() {
+// What every agent's $262.agent has: sleep and monotonicNow.
+function clock(agent) {
+  agent.sleep = function (milliseconds) {
+    request("agent.sleep", [Number(milliseconds)]);
+  };
+  agent.monotonicNow = function () {
+    return request("agent.monotonicNow", []);
+  };
+  return agent;
+}
+
+// The $262 of a realm: evalScript runs source as a Script in it (ScriptEvaluation), global is
+// its global object.
+function host(realm) {
   // Read now, before a test can replace it.
   var transfer = ArrayBuffer.prototype.transfer;
-  var host = {
-    // DetachArrayBuffer (ECMA-262 25.1.3.5): transfer detaches its receiver.
+  var detached = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "detached").get;
+  var made = {
+    // DetachArrayBuffer (ECMA-262 25.1.3.5): transfer detaches its receiver. Detaching a
+    // detached buffer does nothing, where transfer would throw.
     detachArrayBuffer: function (buffer) {
+      if (detached.call(buffer)) return null;
       transfer.call(buffer);
       return null;
     },
-    // Runs source as a Script in this realm (ScriptEvaluation). Its result is undefined, not
-    // the Script's completion value, which only the cross-realm tests read.
-    evalScript: function (source) {
-      return evaluateScript(source);
-    },
-    // A host without a collection it can be asked for throws, as INTERPRETING.md says.
+    evalScript: realm.evalScript,
+    // A collection of the session's heap, by the CLI while the request is parked (gc.collect).
     gc: function () {
-      throw new TypeError("$262.gc: this host cannot be asked to collect");
+      request("gc.collect", []);
     },
-    global: globalThis,
+    global: realm.global,
+    createRealm: function () {
+      return host(createRealm());
+    },
+    agent: clock({
+      start: function (source) {
+        request("agent.start", [String(source)]);
+      },
+      broadcast: function (buffer, value) {
+        request("agent.broadcast", [buffer, value === undefined ? 0 : value]);
+      },
+      getReport: function () {
+        return request("agent.getReport", []);
+      },
+    }),
   };
-  globalThis.$262 = host;
-  return host;
+  realm.global.$262 = made;
+  return made;
+}
+
+export function host262() {
+  return host({ global: globalThis, evalScript: function (source) { return evaluateScript(source); } });
+}
+
+// An agent's $262: receiveBroadcast's callback runs in a later job, once the main agent
+// broadcasts; report queues a string for the main agent's getReport.
+export function agent262() {
+  var made = host262();
+  made.agent = clock({
+    receiveBroadcast: function (callback) {
+      requestAsync("agent.receiveBroadcast", []).then(function (message) {
+        callback(message[0], message[1]);
+      });
+    },
+    report: function (value) {
+      request("agent.report", [String(value)]);
+    },
+    leaving: function () {
+      request("agent.leaving", []);
+    },
+  });
+  return made;
 }

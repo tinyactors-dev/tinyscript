@@ -1,7 +1,10 @@
 # AGENTS.md: tinyscript
 
-Tinyscript compiles strict JavaScript and erasable TypeScript to
-WebAssembly and runs it on its own freestanding C interpreter. The
+Tinyscript compiles strict JavaScript and erasable TypeScript through one
+typed, optimized IR (`ta_ir`) into two backends: **register bytecode**
+(`src/emit-bc.c` → `ta_run_bc`, the primary zero-JIT freestanding C11
+interpreter) and **standard WebAssembly** (`src/emit.c`, for external WASM
+hosts and inspection). See `docs/compiler.md` and `docs/ir.md`. The
 repository root's `AGENTS.md` applies too; this file adds the project's
 rules and how its plan is executed.
 
@@ -11,13 +14,13 @@ rules and how its plan is executed.
   repository does (d-merge-main; the `tinyscript` branch keeps its
   history up to 2026-12-05 and takes no more commits). Land on `main`
   with `mise run land`, small and often: the maintainer follows
-  progress in this README's Plan table.
+  progress in `PLAN.md`'s Plan table.
 - **The plan is the specification's `<plan>`** in `spec/tinyscript.xml`:
   goals, decisions, gates, corpus, and packets. `mise run plan` prints
   where it stands, `mise run plan next` the packets that can start,
   `mise run plan show <packet>` one packet's brief. A packet is done when
   its checks pass; mark it `status="done" landed="<commit>"` in a commit
-  after the one that landed it, and update the README's table in the same
+  after the one that landed it, and update `PLAN.md`'s table in the same
   commit (`validate.xq` refuses a table that differs from the plan).
 - **The coordinator decides, and documents** (the maintainer,
   2026-12-04: "You make the decisions, just document them"). A packet
@@ -33,6 +36,10 @@ rules and how its plan is executed.
   maintainer's principles in their own words, the precedents, and how an
   escalation is decided and recorded. The coordinator loads it for every
   question an agent escalates; an agent reads it before proposing options.
+- **Public API changes and ADRs use the `api-design` skill**
+  (`tinyscript/.agents/skills/api-design`): the evidence-first, adversarial
+  seven-step process for designing public capabilities, boundaries, error
+  states, and concise ADRs.
 
 ## Executing the plan
 
@@ -56,8 +63,11 @@ these are the rules an agent follows (d-private-workspaces).
   it, against its base; refuses editor and merge leftovers and build
   outputs, and files outside `tinyscript/` that are not named; applies
   the workspace's specification updates to origin's specification and
-  regenerates the README's Plan table; runs `make test`, the transcripts,
-  `spec.valid` and the W3C suite on a clean export of the resulting tree,
+  regenerates `PLAN.md`'s Plan table; runs the build's `test-gates` (the
+  lint, the specification, the grammars' totality, the test programs),
+  `spec.valid`, the counted suites (the CLI cases, the embedding tests, the
+  W3C suite, the transcripts, ...) and, with `--san`, the test programs and
+  every CLI case under ASan and UBSan on a clean export of the resulting tree,
   printing one line per check; commits it on top of origin with the
   session's attribution lines appended, and pushes. When origin has
   moved, it applies the change again with three-way merges and checks
@@ -72,20 +82,19 @@ these are the rules an agent follows (d-private-workspaces).
 - **The specification changes only through `mise run spec:update
   <file.xq>`**, an XQuery Update applied with sxml to the workspace's
   `spec/tinyscript.xml`, validated against the schema and by
-  `validate.xq`, the README's table regenerated, and the file kept in
+  `validate.xq`, `PLAN.md`'s table regenerated, and the file kept in
   the workspace's `.spec-updates/`. Land applies those files, in order,
   to origin's specification, so two packets' updates never conflict as
   text; it refuses a specification edited any other way. In element
   content a literal brace is written doubled (`{{`); `mise run spec:update
   --help` shows an insert and a replace.
 - **The coordinator owns** `spec/tinyscript.xml`'s plan,
-  `spec/tinyscript.xsd`, `spec/validate.xq`, `README.md`, `Makefile` and
-  `mise/`. An agent whose code needs a change of the specification to
-  validate (a module's `needs`, an API or intrinsic entry, a feature's
+  `spec/tinyscript.xsd`, `spec/validate.xq`, `PLAN.md`, `README.md` and `mise/` (the
+  build is `mise/lib/tinyscript/build.rb`). An agent whose code needs a
+  change of the specification to validate (a module's `needs`, an API or intrinsic entry, a feature's
   text, the README's commands) makes it with `spec:update` in the same
   landing and lists it in its report. A new decision, id block, gate or
-  packet, and any change to `validate.xq`, the schema, the `Makefile` or
-  `mise/`, is asked of the coordinator first, exactly (old → new).
+  packet, and any change to `validate.xq`, the schema or `mise/`, is asked of the coordinator first, exactly (old → new).
 - **XML is handled only with sxml** (the maintainer, 2026-12-04): read it
   with XPath or XQuery, change it with XQuery Update or XSLT, validate it
   with `sxml validate`. Never Python, sed, awk or text tools on an XML
@@ -116,9 +125,17 @@ these are the rules an agent follows (d-private-workspaces).
 ## Building
 
 - `mise run build | test | spec | scxml-test | bench | callgrind`, each
-  with `--build DIR`. The tasks run the Makefile with the root's pinned
-  clang 22 and llvm-ar (`Toolchain::Target.host`), never `cc` from PATH.
+  with `--build DIR`; `mise run build [goal...]` makes or runs any goal
+  of the build (`Build::GOALS`). The build is Ruby,
+  `mise/lib/tinyscript/build.rb`, on the root's `Toolchain`: the pinned
+  clang 22 and llvm-ar (`Toolchain::Target.host`), never `cc` from PATH,
+  and zig for the WebAssembly runtimes. A file is made again when an
+  input is newer or its command changed; `CFLAGS` replaces `-O2 -g`, and
   `SXML` names the sxml binary.
+- `mise run test` runs the lint, the specification's checks and
+  `spec/grammar-totality.xq`, builds everything, and runs the CLI cases,
+  the embedding, intl-host, regexp, IR and ESTree test programs, both
+  sides of the host protocol's vectors and the AOT server.
 - The library is freestanding C11 under `-Wall -Wextra -Werror
   -Wconversion -Wshadow -Wpedantic`.
 - Generated files (`build/*.inc`, the parsers) come from the
@@ -134,7 +151,7 @@ these are the rules an agent follows (d-private-workspaces).
   to the file of its area, with an id and a description; no test is
   written in shell. A check the schema cannot express extends the schema
   with a new kind of expectation, general enough for other cases.
-- `mise run cases` runs them all in parallel (`make test` does too),
+- `mise run cases` runs them all in parallel (`mise run test` does too),
   `--case ID` one, `--file F` one file; each failure is reported by id,
   with what was expected and what came. A case that fails on main is
   kept, marked `fails="..."` with the failure it shows; the runner
@@ -143,6 +160,21 @@ these are the rules an agent follows (d-private-workspaces).
   as text, like source, keeping their CDATA sections, and the runner's
   schema validation is their check (sxml is for processing XML, and
   `spec/tinyscript.xml` keeps `spec:update`).
+
+## Embedding tests
+
+- **A test of the C API is a `static int name(regions memory)` in a group
+  file of `tests/embedding/`** (`heap.c`, `compiler.c`, ...), listed in the
+  group's XML of the same name (`heap.xml`), in the order it runs.
+  `generate.xsl` makes the group's table from the XML; a test the XML does
+  not list is an unused function, which the build refuses. A test that
+  takes strings lists them as `<argument>`s under a name of its own
+  (`embedding.xsd`). `suite.xml` orders the groups; a new group is a C
+  file, its XML, and a line there.
+- Helpers more than one group calls live in `support.c` and `support.h`;
+  the rest stay static in their group.
+- `./build/DIR/embedding-test heap compiler` runs only those groups; with
+  no names it runs every group, as land does.
 
 ## C rules
 

@@ -1,5 +1,7 @@
-/* Native drivers (d-native-builtins, docs/native-drivers.md): a built-in that needs guest code runs
- * as a C state machine whose record is a frame's locals. A step returns to the interpreter with a
+/* The VM scheduler's drivers (docs/native-drivers.md): the promise job loop, promise resolution,
+ * async functions, await, async generators and the replay of a restartable native run as C state
+ * machines whose record is a frame's locals (every other built-in that runs guest code is bytecode,
+ * under builtins/). A step returns to the interpreter with a
  * request (a call, the take of a promise job, a guest body's frame), and the interpreter resumes the
  * driver with the request's result or exception at a later step of its run loop, never from C
  * (d-native-reentry): a driver never resumes synchronously.
@@ -23,13 +25,14 @@ static const ta_instruction ta_driver_code[TA_DRIVER_CODE] = {
 };
 /* The catch-all (its tag UINT32_MAX, TA_NO_TARGET) over the outstanding request. */
 static const ta_handler ta_driver_handler = {.opening = 0, .tag = UINT32_MAX, .target = TA_DRIVER_THREW, .base = 0};
-static const ta_prepared_function ta_driver_function = {
+const ta_prepared_function ta_driver_function = {
     .type = &ta_driver_type,
     .handlers = (ta_handler *)(uintptr_t)&ta_driver_handler,
     .handler_count = 1,
     .instructions = (ta_instruction *)(uintptr_t)ta_driver_code,
     .count = TA_DRIVER_CODE,
     .local_count = TA_DRIVER_SLOTS,
+    .root_count = TA_DRIVER_SLOTS,
     .frame_width = TA_DRIVER_SLOTS,
 };
 
@@ -38,9 +41,10 @@ typedef bool (*ta_driver_steps)(ta_tinyscript_executor *state, ta_frame *driver,
 static const ta_driver_steps ta_driver_kinds[TA_DRIVER_KINDS] = {
     [TA_DRIVER_JOBS] = ta_promise_jobs,
     [TA_DRIVER_RESOLVE] = ta_promise_resolve_steps,
-    [TA_DRIVER_COPY] = ta_copy_steps,
-    [TA_DRIVER_VISIT] = ta_visit_steps,
     [TA_DRIVER_ASYNC] = ta_promise_async_steps,
+    [TA_DRIVER_AWAIT] = ta_promise_await_steps,
+    [TA_DRIVER_ASYNC_GENERATOR] = ta_promise_async_generator_steps,
+    [TA_DRIVER_REPLAY] = ta_replay_steps,
 };
 
 bool ta_driver_start(ta_tinyscript_executor *state, const ta_driver_start_spec *spec)
@@ -89,6 +93,16 @@ bool ta_driver_call(ta_tinyscript_executor *state, ta_frame *driver, const ta_dr
     return ta_push(state, call->count) && ta_call_native(state, (ta_native_frame){.width = call->count, .counted = true});
 }
 
+bool ta_driver_construct(ta_tinyscript_executor *state, ta_frame *driver, const ta_driver_call_spec *call)
+{
+    ta_driver_await(driver, call->step);
+    if (!ta_push_slot(state, call->receiver) || !ta_push_slot(state, call->callee) || !ta_push_slot(state, call->callee)) return false;
+    for (uint32_t i = 0; i < call->count; ++i)
+        if (!ta_push_slot(state, call->arguments[i])) return false;
+    return ta_push(state, call->count) &&
+        ta_call_native(state, (ta_native_frame){.width = call->count, .counted = true, .construct = true, .has_receiver = true});
+}
+
 bool ta_driver_return(ta_tinyscript_executor *state, ta_frame *driver, ta_binary64 value)
 {
     state->hot.value_count = driver->value_base;
@@ -109,6 +123,11 @@ bool ta_driver_resume(ta_tinyscript_executor *state, const ta_instruction *op)
 {
     ta_frame *driver = ta_frame_top(state);
     unsigned at = (unsigned)(op - ta_driver_code);
+    /* No step holds a pointer into the heap yet, and a result is on the value stack: a step that
+     * builds a large result collects as a guest loop's intrinsics do. A throw may be only in the
+     * executor's thrown value, which is no root, so it does not. */
+    if (__builtin_expect(at != TA_DRIVER_THREW && state->hot.managed.capacity - state->hot.managed.used < state->collect_below, 0))
+        ta_collect_under_pressure(state);
     ta_driver_input input = {.how = at == TA_DRIVER_RETURNED ? TA_DRIVER_INPUT_RETURNED : at == TA_DRIVER_THREW ?
         TA_DRIVER_INPUT_THREW : TA_DRIVER_INPUT_STARTED, .value = ta_pack_value(TA_VOID, 0)};
     if (at != TA_DRIVER_CONTINUE && state->hot.value_count > driver->value_base)

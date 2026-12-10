@@ -10,7 +10,7 @@ export function main() {
       d.toDateString() !== "Sat Feb 29 2020" || d.toTimeString() !== "12:30:15 GMT+0000" ||
       d.toUTCString() !== "Sat, 29 Feb 2020 12:30:15 GMT" || d.toGMTString() !== d.toUTCString() ||
       d.toISOString() !== "2020-02-29T12:30:15.250Z" || d.toJSON() !== d.toISOString() ||
-      d.toLocaleString() !== d.toString()) return 3;
+      d.toLocaleString() !== "2/29/2020, 12:30:15 PM") return 3;
   if (d + 1 !== "Sat Feb 29 2020 12:30:15 GMT+00001" || d - 250 !== 1582979415000) return 4;
   if (Date.prototype.toGMTString !== Date.prototype.toUTCString || Date.length !== 7 || Date.UTC.length !== 7 ||
       Date.prototype.setHours.length !== 4 || Object.getPrototypeOf(d) !== Date.prototype ||
@@ -82,5 +82,23 @@ export function main() {
     if (!Number.isNaN(Date.parse(text))) return 21;
   if (Date.parse("Sat Feb 29 2020 13:30:15 GMT+0100") !== 1582979415000 || Date.parse("2020T12:30Z") !== Date.UTC(2020, 0, 1, 12, 30))
     return 22;
+  // Arguments whose conversion is guest code: each converted once, in order, the same object as often
+  // as it is passed, a throw stopping the rest (d-native-coercion-replay).
+  const seen = [];
+  let next = 0;
+  const counter = { valueOf() { seen.push("c" + next); return ++next; } };
+  const later = new Date(2020, 0, 1);
+  if (later.setHours(counter, counter, counter) !== Date.UTC(2020, 0, 1, 1, 2, 3) || String(seen) !== "c0,c1,c2") return 23;
+  const hinted = { [Symbol.toPrimitive](hint) { seen.push(hint); return hint === "number" ? 7 : "2021-03-04T00:00Z"; } };
+  if (new Date(hinted).getTime() !== Date.UTC(2021, 2, 4) || Date.UTC(2020, hinted) !== Date.UTC(2020, 7) ||
+      String(seen) !== "c0,c1,c2,default,number") return 24;
+  const thrower = { valueOf() { seen.push("throw"); throw new RangeError("stop"); } };
+  try { later.setMinutes(counter, thrower, counter); return 25; } catch (e) {
+    if (!(e instanceof RangeError) || String(seen) !== "c0,c1,c2,default,number,c3,throw" || later.getMinutes() !== 2) return 26;
+  }
+  const nested = { valueOf() { return new Date({ valueOf() { return 5; } }).getTime() + 1; } };
+  const getter = Object.defineProperty({}, "valueOf", { get() { seen.push("get"); return () => 9; } });
+  if (new Date(2020, nested, getter).getTime() !== Date.UTC(2020, 6, 9) || seen[seen.length - 1] !== "get") return 27;
+  if (later.setTime({ valueOf() { return 0; } }) || later.getTime() !== 0) return 28;
   return 0;
 }

@@ -2,7 +2,7 @@
  * and their instructions. */
 #include "builtin.h"
 
-static bool ta_can_be_held_weakly(ta_tinyscript_executor *state, const ta_key *key)
+bool ta_can_be_held_weakly(ta_tinyscript_executor *state, const ta_key *key)
 {
     if (ta_object_type(key->type)) return true;
     ta_symbol symbol;
@@ -16,7 +16,7 @@ bool ta_table_consume(ta_tinyscript_executor *state, ta_ordered_table *table, ta
     if (ta_tag_kind(element.bits) == TA_ACCESSOR) return ta_unsupported(state, "a collection built from an index getter");
     if (table->mapped) {
         uint8_t kind = ta_tag_kind(element.bits);
-        if (!ta_object_type(kind)) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+        if (!ta_object_type(kind)) return ta_language_error(state, TA_ERROR_TYPEERROR, "Iterator value is not an entry object");
         double ref = ta_unpack_scalar(element);
         if (kind == TA_ARRAY) {
             const ta_array *entry = ta_array_at(state, ref);
@@ -83,7 +83,7 @@ static size_t ta_inherited_array_indices(const ta_tinyscript_executor *state, ta
     const ta_array *array = scan.array;
     uint32_t first = scan.first;
     size_t count = 0;
-    ta_binary64 parent = array->prototype.bits ? array->prototype : ta_pack_value(TA_ARRAY, ta_well_known_id(state, TA_WELL_KNOWN_ARRAY_PROTOTYPE));
+    ta_binary64 parent = array->prototype.bits ? array->prototype : ta_pack_value(TA_ARRAY, ta_implicit_array_prototype(state));
     for (; ta_tag_kind(parent.bits) != TA_NULL; parent = ta_parent_ref(state, parent)) {
         uint32_t ref = (uint32_t)parent.bits;
         if (!ref) continue; /* Virtual intrinsic prototypes have no indexed properties. */
@@ -95,14 +95,14 @@ static size_t ta_inherited_array_indices(const ta_tinyscript_executor *state, ta
             if (record->field_count == TA_RECORD_SHAPED) continue;
             if (record->field_count != TA_RECORD_TABLE) {
                 for (uint32_t i = 0; i < record->field_count; ++i) {
-                    const ta_key *key = &record->fields[i].key;
+                    const ta_key *key = &ta_record_pairs(record)[i].key;
                     if (!ta_array_index_in_span(key, first, array->length)) continue;
                     if (indices) indices[count] = (uint32_t)key->value;
                     ++count;
                 }
                 continue;
             }
-            table = &record->properties;
+            table = record->table;
         }
         for (uint32_t i = 0; i < table->used; ++i) {
             ta_key key = table->dense ? ta_index_key(i) : table->entries[i].key;
@@ -173,6 +173,21 @@ static bool ta_array_into_table(ta_tinyscript_executor *state, ta_ordered_table 
     return ok;
 }
 
+bool ta_guest_collection(ta_tinyscript_executor *state, uint8_t kind)
+{
+    uint32_t native = kind == TA_MAP ? TA_NATIVE_GLOBAL_MAP : kind == TA_SET ? TA_NATIVE_GLOBAL_SET :
+        kind == TA_WEAK_MAP ? TA_NATIVE_GLOBAL_WEAKMAP : kind == TA_WEAK_SET ? TA_NATIVE_GLOBAL_WEAKSET : TA_NATIVE_GLOBAL_WEAKREF;
+    ta_binary64 prototype; /* The realm's own %Map.prototype% and its kin: a data property of its native's record. */
+    if (!ta_constructor_prototype(state, ta_pack_value(TA_NATIVE, native), &prototype)) return false;
+    if (ta_tag_kind(prototype.bits) != TA_RECORD) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    if (!ta_new_record(state, ta_record_at(state, ta_unpack_scalar(prototype)), NULL)) return false;
+    uint32_t record = (uint32_t)ta_pop(state);
+    uint32_t *properties = ta_side_properties(state, ta_pack_value(kind, ta_unpack_scalar(*ta_peek(state, 0))));
+    if (!properties) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    *properties = record;
+    return true;
+}
+
 bool ta_construct_table(ta_tinyscript_executor *state, uint32_t intrinsic)
 {
     ta_ordered_table *set = ta_allocate(ta_heap_arena(state), sizeof *set, _Alignof(ta_ordered_table));
@@ -200,7 +215,32 @@ bool ta_construct_table(ta_tinyscript_executor *state, uint32_t intrinsic)
             if (!ta_set_add(set, &key, ta_heap_arena(state))) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
         }
     }
-    return ta_store_object(state, (ta_object){.kind = TA_OBJECT_TABLE, .value.table = set});
+    uint8_t kind = weak ? (map ? TA_WEAK_MAP : TA_WEAK_SET) : map ? TA_MAP : TA_SET;
+    return ta_store_object(state, (ta_object){.kind = TA_OBJECT_TABLE, .value.table = set}) && ta_realm_collection(state, kind);
+}
+
+bool ta_collection_iterates(ta_tinyscript_executor *state, const ta_native_invocation *construction)
+{
+    uint32_t id = (uint32_t)construction->method.bits;
+    ta_binary64 source = construction->args.count ? construction->args.values[0] : ta_pack_value(TA_VOID, 0);
+    uint8_t kind = ta_tag_kind(source.bits);
+    if (kind == TA_VOID || kind == TA_NULL) return false;
+    bool map = id == TA_NATIVE_GLOBAL_MAP || id == TA_NATIVE_GLOBAL_WEAKMAP;
+    bool weak = id == TA_NATIVE_GLOBAL_WEAKMAP || id == TA_NATIVE_GLOBAL_WEAKSET;
+    /* A weak collection has no table-building path (ta_construct_collection): it always iterates. */
+    bool native = (kind == TA_ARRAY && !weak) || (id == TA_NATIVE_GLOBAL_MAP && kind == TA_MAP) || (id == TA_NATIVE_GLOBAL_SET && kind == TA_SET) ||
+        (id == TA_NATIVE_GLOBAL_SET && kind == TA_STRING);
+    if (!native) return true;
+    /* The adder the collection's prototype gives: another than the intrinsic one is called per value. */
+    ta_binary64 prototype;
+    if (!ta_constructor_prototype(state, construction->receiver, &prototype)) return false;
+    if (!ta_object_type(ta_tag_kind(prototype.bits)) && !ta_constructor_prototype(state, construction->method, &prototype)) return false;
+    ta_key key = map ? ta_fixed_key(TA_FIELD_SET) : ta_native_key(TA_NATIVE_SET_ADD);
+    uint64_t adder = ta_tag_prefix(TA_VOID);
+    ta_chain_lookup(state, (ta_key_query){prototype, &key}, &adder);
+    uint32_t intrinsic = id == TA_NATIVE_GLOBAL_MAP ? TA_NATIVE_MAP_SET : id == TA_NATIVE_GLOBAL_SET ? TA_NATIVE_SET_ADD :
+        id == TA_NATIVE_GLOBAL_WEAKMAP ? TA_NATIVE_WEAK_MAP_SET : TA_NATIVE_WEAK_SET_ADD;
+    return adder != ta_pack_value(TA_NATIVE, intrinsic).bits;
 }
 
 bool ta_identity_valid(const ta_tinyscript_executor *state, uint8_t kind, double scalar)
@@ -219,10 +259,11 @@ bool ta_identity_valid(const ta_tinyscript_executor *state, uint8_t kind, double
     }
 }
 
-bool ta_set_instruction(ta_tinyscript_executor *state, uint32_t intrinsic)
+bool ta_set_instruction(ta_tinyscript_executor *state, uint32_t intrinsic, bool compiled)
 {
     if (intrinsic == TA_INTRINSIC_SET_NEW || intrinsic == TA_INTRINSIC_SET_FROM_SET || intrinsic == TA_INTRINSIC_SET_FROM_STRING)
         return ta_construct_table(state, intrinsic);
+    uint32_t called = intrinsic, depth = ta_hot_view(state)->value_count;
     ta_key key;
     if (intrinsic >= TA_INTRINSIC_SET_ADD_VALUE && intrinsic <= TA_INTRINSIC_SET_DELETE_VALUE) {
         ta_binary64 value = ta_pop_slot(state);
@@ -237,6 +278,10 @@ bool ta_set_instruction(ta_tinyscript_executor *state, uint32_t intrinsic)
     double receiver = ta_pop(state);
     ta_ordered_table *set = ta_table_at(state, receiver, TA_SET);
     if (set == NULL) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    if (compiled && __builtin_expect(!ta_collection_plain(state, set, TA_SET), 0)) {
+        ta_hot(state)->value_count = depth; /* The operands, popped but not overwritten. */
+        return ta_collection_call(state, called);
+    }
     switch (intrinsic) {
         case TA_INTRINSIC_SET_ADD:
             if (!ta_set_add(set, &key, ta_heap_arena(state))) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
@@ -251,10 +296,11 @@ bool ta_set_instruction(ta_tinyscript_executor *state, uint32_t intrinsic)
     }
 }
 
-bool ta_map_instruction(ta_tinyscript_executor *state, uint32_t intrinsic)
+bool ta_map_instruction(ta_tinyscript_executor *state, uint32_t intrinsic, bool compiled)
 {
     if (intrinsic == TA_INTRINSIC_MAP_NEW || intrinsic == TA_INTRINSIC_MAP_FROM_MAP)
         return ta_construct_table(state, intrinsic);
+    uint32_t depth = ta_hot_view(state)->value_count;
     ta_map_pair pair = {0};
     if (intrinsic == TA_INTRINSIC_MAP_SET) pair.value = ta_pop_slot(state).bits;
     if (intrinsic >= TA_INTRINSIC_MAP_SET && intrinsic <= TA_INTRINSIC_MAP_DELETE) {
@@ -265,6 +311,10 @@ bool ta_map_instruction(ta_tinyscript_executor *state, uint32_t intrinsic)
     double handle = ta_pop(state);
     ta_ordered_table *map = ta_table_at(state, handle, TA_MAP);
     if (map == NULL) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    if (compiled && __builtin_expect(!ta_collection_plain(state, map, TA_MAP), 0)) {
+        ta_hot(state)->value_count = depth; /* The operands, popped but not overwritten. */
+        return ta_collection_call(state, intrinsic);
+    }
     switch (intrinsic) {
         case TA_INTRINSIC_MAP_SIZE: return ta_push(state, map->size);
         case TA_INTRINSIC_MAP_CLEAR: ta_set_clear(map); return true;
@@ -298,11 +348,11 @@ bool ta_weak_ref_instruction(ta_tinyscript_executor *state, uint32_t intrinsic)
     } else {
         const ta_object *ref = ta_object_at(state, ta_pop(state), TA_OBJECT_WEAK_REF);
         if (!ref) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
-        target.bits = ref->value.weak_target;
+        target.bits = ref->value.weak_ref.target;
     }
     ta_keep_alive(state, target);
-    return make ? ta_store_object(state, (ta_object){.kind = TA_OBJECT_WEAK_REF, .value.weak_target = target.bits}) :
-        ta_push_slot(state, target);
+    return make ? ta_store_object(state, (ta_object){.kind = TA_OBJECT_WEAK_REF, .value.weak_ref.target = target.bits}) &&
+        ta_realm_collection(state, TA_WEAK_REF) : ta_push_slot(state, target);
 }
 
 bool ta_weak_instruction(ta_tinyscript_executor *state, uint32_t intrinsic)
@@ -361,10 +411,10 @@ bool ta_invoke_collection_method(ta_tinyscript_executor *state, const ta_method_
     if ((arity && !ta_push_slot(state, first)) || (arity == 2 && !ta_push_slot(state, second))) return false;
     uint32_t op = ta_native_method_at(id)->intrinsic;
     bool ok;
-    if (owner == TA_MAP) ok = ta_map_instruction(state, op);
+    if (owner == TA_MAP) ok = ta_map_instruction(state, op, false);
     else if (owner == TA_SET) {
         if (arity) op = TA_INTRINSIC_SET_ADD_VALUE + (op - TA_INTRINSIC_SET_ADD);
-        ok = ta_set_instruction(state, op);
+        ok = ta_set_instruction(state, op, false);
     } else if (owner == TA_WEAK_REF) ok = ta_weak_ref_instruction(state, op);
     else ok = ta_weak_instruction(state, op);
     uint8_t result = ta_native_method_at(id)->result;
@@ -373,21 +423,128 @@ bool ta_invoke_collection_method(ta_tinyscript_executor *state, const ta_method_
     return ta_push_slot(state, ta_pack_value(result, result == TA_VOID ? 0 : ta_pop(state)));
 }
 
-/* Map.prototype.getOrInsert (key, value): the stored value of key, -0 read as +0, or value, inserted. */
-bool ta_map_get_or_insert(ta_tinyscript_executor *state, ta_binary64 receiver, ta_native_arguments args)
+/* Map.prototype.getOrInsert and WeakMap.prototype.getOrInsert (key, value): the stored value of key,
+ * -0 read as +0, or value, inserted; a WeakMap's key must be one it can hold weakly. */
+bool ta_map_get_or_insert(ta_tinyscript_executor *state, const ta_method_call *call)
 {
-    receiver = ta_collection_value(state, receiver);
-    if (ta_tag_kind(receiver.bits) != TA_MAP)
+    uint8_t kind = call->id == TA_NATIVE_WEAK_MAP_GET_OR_INSERT ? TA_WEAK_MAP : TA_MAP;
+    ta_binary64 receiver = ta_collection_value(state, call->receiver);
+    if (ta_tag_kind(receiver.bits) != kind)
         return ta_language_error(state, TA_ERROR_TYPEERROR, "Incompatible collection method receiver");
-    ta_binary64 key = args.count ? args.values[0] : ta_pack_value(TA_VOID, 0);
-    ta_map_pair pair = {.key = {.type = ta_tag_kind(key.bits), .value = ta_unpack_scalar(key)},
-                        .value = args.count > 1 ? args.values[1].bits : ta_tag_prefix(TA_VOID)};
-    ta_ordered_table *map = ta_table_at(state, ta_unpack_scalar(receiver), TA_MAP);
+    ta_map_pair pair = {.key = {.type = ta_tag_kind(call->argument.bits), .value = ta_unpack_scalar(call->argument)},
+                        .value = call->second.bits};
+    if (kind == TA_WEAK_MAP && !ta_can_be_held_weakly(state, &pair.key))
+        return ta_language_error(state, TA_ERROR_TYPEERROR, "Invalid weak collection key");
+    ta_ordered_table *map = ta_table_at(state, ta_unpack_scalar(receiver), kind);
     if (!map || !ta_make_key(state, &pair.key)) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
     uint64_t stored;
     if (ta_map_get(map, &pair.key, &stored)) return ta_push_slot(state, (ta_binary64){.bits = stored});
     if (!ta_map_put(map, &pair, ta_heap_arena(state))) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
     return ta_push_slot(state, (ta_binary64){.bits = pair.value});
+}
+
+/* The set-like's member read in C (GetSetRecord's Get), with the stack left as it was. */
+typedef struct { ta_binary64 set_like; const char *name; } ta_set_record_member;
+
+static bool ta_set_record_read(ta_tinyscript_executor *state, const ta_set_record_member *member, ta_binary64 *value)
+{
+    if (!ta_push_slot(state, member->set_like) || !ta_ascii_value(state, ta_text(member->name)) ||
+        !ta_property_access(state, TA_INTRINSIC_PROPERTY_READ))
+        return false;
+    *value = ta_pop_slot(state);
+    return true;
+}
+
+/* A Set's element at index (dense: the number index), or a key of type 0 for a deleted entry. */
+ta_key ta_set_element(const ta_tinyscript_executor *state, const ta_ordered_table *set, uint32_t index)
+{
+    if (!set->dense) return set->entries[index].key;
+    ta_key key = {.type = TA_NUMBER, .value = index};
+    ta_make_key(state, &key); /* A number is always a key. */
+    return key;
+}
+
+uint32_t ta_set_span(const ta_ordered_table *set)
+{
+    return set->dense ? set->size : set->used;
+}
+
+typedef struct { const ta_ordered_table *walked, *excluded; ta_ordered_table *result; bool present; } ta_set_filter;
+
+/* Adds to the result each element of walked that is (present) or is not in excluded, in order. */
+static bool ta_set_filter_into(ta_tinyscript_executor *state, const ta_set_filter *filter)
+{
+    for (uint32_t i = 0, span = ta_set_span(filter->walked); i < span; ++i) {
+        ta_key key = ta_set_element(state, filter->walked, i);
+        if (key.type != 0 && ta_set_has(filter->excluded, &key) == filter->present &&
+            !ta_set_add(filter->result, &key, ta_heap_arena(state))) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+    }
+    return true;
+}
+
+/* Whether some element of walked is (present) or is not in excluded; the filter's result unused. */
+static bool ta_set_any(const ta_tinyscript_executor *state, const ta_set_filter *filter)
+{
+    for (uint32_t i = 0, span = ta_set_span(filter->walked); i < span; ++i) {
+        ta_key key = ta_set_element(state, filter->walked, i);
+        if (key.type != 0 && ta_set_has(filter->excluded, &key) == filter->present) return true;
+    }
+    return false;
+}
+
+bool ta_set_operation(ta_tinyscript_executor *state, const ta_method_call *call, bool *done)
+{
+    *done = false;
+    ta_binary64 receiver = ta_collection_value(state, call->receiver), other = call->argument;
+    /* A plain Set: a subclass's instance or one with own properties reads them as the guest body does. */
+    if (ta_tag_kind(receiver.bits) != TA_SET || ta_tag_kind(other.bits) != TA_SET || ta_has_guest_accessors(state)) return true;
+    const ta_ordered_table *self = ta_table_at(state, ta_unpack_scalar(receiver), TA_SET);
+    const ta_ordered_table *argument = ta_table_at(state, ta_unpack_scalar(other), TA_SET);
+    if (!self || !argument) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    if (argument->properties) return true;
+    ta_binary64 size, has, keys;
+    if (!ta_set_record_read(state, &(ta_set_record_member){other, "size"}, &size) ||
+        !ta_set_record_read(state, &(ta_set_record_member){other, "has"}, &has) ||
+        !ta_set_record_read(state, &(ta_set_record_member){other, "keys"}, &keys)) return false;
+    /* Calling the intrinsic has and keys reads other's [[SetData]], unobservably. */
+    if (ta_tag_kind(size.bits) != TA_NUMBER || size.number != argument->size ||
+        has.bits != ta_pack_value(TA_NATIVE, TA_NATIVE_SET_HAS).bits || keys.bits != ta_pack_value(TA_NATIVE, TA_NATIVE_PROTO_SET_VALUES).bits)
+        return true;
+    *done = true;
+    bool smaller = self->size <= argument->size;
+    switch (call->id) {
+        case TA_NATIVE_PROTO_SET_ISSUBSETOF:
+            return ta_push_slot(state, ta_pack_value(TA_BOOLEAN, smaller && !ta_set_any(state, &(ta_set_filter){self, argument, NULL, false})));
+        case TA_NATIVE_PROTO_SET_ISSUPERSETOF:
+            return ta_push_slot(state, ta_pack_value(TA_BOOLEAN,
+                self->size >= argument->size && !ta_set_any(state, &(ta_set_filter){argument, self, NULL, false})));
+        case TA_NATIVE_PROTO_SET_ISDISJOINTFROM:
+            return ta_push_slot(state, ta_pack_value(TA_BOOLEAN,
+                !ta_set_any(state, &(ta_set_filter){smaller ? self : argument, smaller ? argument : self, NULL, true})));
+        default: break;
+    }
+    if (!ta_construct_table(state, TA_INTRINSIC_SET_NEW)) return false;
+    double handle = ta_pop(state);
+    ta_ordered_table *result = ta_table_at(state, handle, TA_SET);
+    if (!result) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    bool ok = true;
+    switch (call->id) {
+        case TA_NATIVE_PROTO_SET_UNION: /* This set's elements, then other's it lacks, in other's order. */
+            ok = ta_set_copy(result, self, ta_heap_arena(state)) || ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+            ok = ok && ta_set_filter_into(state, &(ta_set_filter){argument, self, result, false});
+            break;
+        case TA_NATIVE_PROTO_SET_INTERSECTION: /* In the order of the set walked: this one when it is not larger. */
+            ok = ta_set_filter_into(state, &(ta_set_filter){smaller ? self : argument, smaller ? argument : self, result, true});
+            break;
+        case TA_NATIVE_PROTO_SET_DIFFERENCE:
+            ok = ta_set_filter_into(state, &(ta_set_filter){self, argument, result, false});
+            break;
+        default: /* TA_NATIVE_PROTO_SET_SYMMETRICDIFFERENCE: this set's elements other lacks, then other's this lacks. */
+            ok = ta_set_filter_into(state, &(ta_set_filter){self, argument, result, false}) &&
+                ta_set_filter_into(state, &(ta_set_filter){argument, self, result, false});
+            break;
+    }
+    return ok && ta_push_slot(state, ta_pack_value(TA_SET, handle));
 }
 
 /* The size getters of Map.prototype and Set.prototype: a receiver of the getter's own kind only. */
@@ -428,15 +585,16 @@ bool ta_finalization_construct(ta_tinyscript_executor *state, const ta_registry_
     if (!call->args.count || !ta_callable(call->args.values[0]))
         return ta_language_error(state, TA_ERROR_TYPEERROR, "FinalizationRegistry: the cleanup callback must be callable");
     ta_binary64 prototype;
-    if (!ta_constructor_prototype(state, call->receiver, &prototype)) return false;
-    if (ta_tag_kind(prototype.bits) != TA_RECORD) { /* Another realm's prototype is never asked for here. */
-        ta_binary64 own = ta_pack_value(TA_NATIVE, TA_NATIVE_GLOBAL_FINALIZATIONREGISTRY);
-        if (!ta_constructor_prototype(state, own, &prototype)) return false;
-    }
-    if (!ta_construct_table(state, TA_INTRINSIC_WEAK_MAP_NEW)) return false;
+    if (!ta_prototype_from_constructor(state, &(ta_prototype_source){call->receiver, TA_NATIVE_GLOBAL_FINALIZATIONREGISTRY}, &prototype))
+        return false;
+    if (!ta_push_slot(state, prototype) || !ta_construct_table(state, TA_INTRINSIC_WEAK_MAP_NEW)) return false;
     ta_binary64 tokens = ta_pack_value(TA_WEAK_MAP, ta_pop(state));
-    if (!ta_new_boxed_record(state, ta_record_at(state, ta_unpack_scalar(prototype)), tokens)) return false;
+    /* Any object is a prototype (GetPrototypeFromConstructor), an array or a function too. */
+    if (!ta_new_boxed_record(state, NULL, tokens)) return false;
     double handle = ta_pop(state);
+    prototype = ta_pop_slot(state);
+    ta_new_record_at(state, handle)->prototype = prototype;
+    ta_mark_prototype(state, prototype);
     ta_handle_slot(state, (uint32_t)handle)->value.ordinary.brand = TA_BRAND_FINALIZATION;
     return ta_push_slot(state, ta_pack_value(TA_RECORD, handle));
 }
@@ -484,27 +642,170 @@ bool ta_finalization_prototype(ta_tinyscript_executor *state)
     return ta_push(state, handle);
 }
 
-/* A Map's, a Set's, a WeakMap's or a WeakSet's own properties live in a record beside its table,
- * made by the first write of one, whose prototype is the collection's. *receiver becomes that
- * record when there is one (or make made it), as a function's properties record replaces the
- * function (ta_function_properties); without one, and with make false, it stays. */
+/* A Map's, a Set's, a WeakMap's, a WeakSet's or a WeakRef's own properties live in a record beside
+ * it, made by the first write of one, whose prototype is the object's and which is as extensible
+ * as the object was. *receiver becomes that record when there is one (or make made it), as a
+ * function's properties record replaces the function (ta_function_properties); without one, and
+ * with make false, it stays. */
 bool ta_collection_properties(ta_tinyscript_executor *state, ta_binary64 *receiver, bool make)
 {
-    uint8_t kind = ta_tag_kind(receiver->bits);
-    double ref = ta_unpack_scalar(*receiver);
-    ta_ordered_table *table = ta_table_at(state, ref, kind);
-    if (!table) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
-    if (!table->properties) {
+    const uint32_t *properties = ta_side_properties(state, *receiver);
+    if (!properties) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    if (!*properties) {
         if (!make) return true;
         ta_binary64 parent;
         if (!ta_parent_of(state, *receiver, &parent)) return false;
+        const ta_object *object = ta_object_at(state, ta_unpack_scalar(*receiver),
+            ta_tag_kind(receiver->bits) == TA_WEAK_REF ? TA_OBJECT_WEAK_REF : TA_OBJECT_TABLE);
+        bool nonextensible = object && object->nonextensible;
         const ta_record *prototype = ta_tag_kind(parent.bits) == TA_RECORD ? ta_record_at(state, ta_unpack_scalar(parent)) : NULL;
         if (!ta_new_record(state, prototype, NULL)) return false;
         uint32_t record = (uint32_t)ta_pop(state);
-        table = ta_table_at(state, ref, kind); /* The record's allocation may have moved the table. */
-        if (!table) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
-        table->properties = record;
+        ta_new_record_at(state, record)->nonextensible = nonextensible;
+        uint32_t *slot = ta_side_properties(state, *receiver); /* The record's allocation may have moved the table. */
+        if (!slot) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+        *slot = record;
+        properties = slot;
     }
-    *receiver = ta_pack_value(TA_RECORD, table->properties);
+    *receiver = ta_pack_value(TA_RECORD, *properties);
     return true;
+}
+
+/* The leaves of builtins/collections.ts's Set methods, privileged intrinsics over a Set's table (a
+ * value of kind TA_SET, coll_set_value's). */
+static ta_ordered_table *ta_coll_table(ta_tinyscript_executor *state, ta_binary64 set)
+{
+    ta_ordered_table *table = ta_tag_kind(set.bits) == TA_SET ? ta_table_at(state, ta_unpack_scalar(set), TA_SET) : NULL;
+    if (!table) ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    return table;
+}
+
+/* A value as a Set key, -0 as +0 (CanonicalizeKeyedCollectionKey). */
+static bool ta_coll_key(ta_tinyscript_executor *state, ta_binary64 value, ta_key *key)
+{
+    if (ta_tag_kind(value.bits) == TA_NUMBER && value.number == 0) value = ta_pack_value(TA_NUMBER, 0);
+    *key = (ta_key){.type = ta_tag_kind(value.bits), .value = ta_unpack_scalar(value)};
+    return ta_make_key(state, key) || ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+}
+
+bool ta_collection_intrinsic(ta_tinyscript_executor *state, uint32_t intrinsic)
+{
+    switch (intrinsic) {
+    case TA_INTRINSIC_COLL_SET_VALUE: { /* coll_set_value(o): RequireInternalSlot(O, [[SetData]]). */
+        ta_binary64 set = ta_collection_value(state, ta_pop_slot(state));
+        if (ta_tag_kind(set.bits) != TA_SET) return ta_language_error(state, TA_ERROR_TYPEERROR, "Incompatible collection method receiver");
+        return ta_push_slot(state, set);
+    }
+    case TA_INTRINSIC_COLL_SET_SIZE: { /* coll_set_size(set): its live elements. */
+        const ta_ordered_table *table = ta_coll_table(state, ta_pop_slot(state));
+        return table && ta_push_slot(state, (ta_binary64){.number = table->size});
+    }
+    case TA_INTRINSIC_COLL_SET_NEXT: { /* coll_set_next(set, index): the first live element's index at or past it, or -1. */
+        uint32_t index = (uint32_t)ta_pop_slot(state).number;
+        const ta_ordered_table *table = ta_coll_table(state, ta_pop_slot(state));
+        if (!table) return false;
+        for (uint32_t span = ta_set_span(table); index < span; ++index)
+            if (ta_set_element(state, table, index).type != 0) return ta_push_slot(state, (ta_binary64){.number = index});
+        return ta_push_slot(state, (ta_binary64){.number = -1});
+    }
+    case TA_INTRINSIC_COLL_SET_ELEMENT: { /* coll_set_element(set, index): the live element at index. */
+        uint32_t index = (uint32_t)ta_pop_slot(state).number;
+        const ta_ordered_table *table = ta_coll_table(state, ta_pop_slot(state));
+        if (!table) return false;
+        ta_key key = ta_set_element(state, table, index);
+        return ta_push_slot(state, key.type ? ta_pack_value(key.type, key.value) : ta_pack_value(TA_VOID, 0));
+    }
+    case TA_INTRINSIC_COLL_SET_NEW: { /* coll_set_new(source): a new Set, a copy of source unless it is undefined. */
+        ta_binary64 source = ta_pop_slot(state);
+        if (!ta_construct_table(state, TA_INTRINSIC_SET_NEW)) return false;
+        double handle = ta_pop(state);
+        ta_ordered_table *result = ta_table_at(state, handle, TA_SET);
+        if (!result) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+        if (ta_tag_kind(source.bits) != TA_VOID) {
+            const ta_ordered_table *copied = ta_coll_table(state, source);
+            if (!copied) return false;
+            if (!ta_set_copy(result, copied, ta_heap_arena(state))) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+        }
+        return ta_push_slot(state, ta_pack_value(TA_SET, handle));
+    }
+    case TA_INTRINSIC_COLL_SET_HAS: { /* coll_set_has(set, value): SetDataHas. */
+        ta_binary64 value = ta_pop_slot(state);
+        const ta_ordered_table *table = ta_coll_table(state, ta_pop_slot(state));
+        ta_key key;
+        return table && ta_coll_key(state, value, &key) && ta_push_slot(state, ta_pack_value(TA_BOOLEAN, ta_set_has(table, &key)));
+    }
+    case TA_INTRINSIC_COLL_SET_PUT: { /* coll_set_put(set, value, add): the value appended when absent, or removed. */
+        bool add = ta_pop_slot(state).bits == ta_pack_value(TA_BOOLEAN, 1).bits;
+        ta_binary64 value = ta_pop_slot(state);
+        ta_ordered_table *table = ta_coll_table(state, ta_pop_slot(state));
+        ta_key key;
+        if (!table || !ta_coll_key(state, value, &key)) return false;
+        if (add ? !ta_set_has(table, &key) && !ta_set_add(table, &key, ta_heap_arena(state)) : ta_map_delete(table, &key, ta_heap_arena(state)) < 0)
+            return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+        return ta_push_slot(state, ta_pack_value(TA_VOID, 0));
+    }
+    case TA_INTRINSIC_COLL_GROUP: { /* coll_group(target, key): AddValueToKeyedGroup's group of key, made empty when absent. */
+        ta_binary64 key = ta_pop_slot(state), target = ta_pop_slot(state), group;
+        bool map = ta_tag_kind(target.bits) == TA_MAP;
+        ta_map_pair pair = {0};
+        ta_key property;
+        uint64_t found;
+        bool present;
+        if (map) {
+            if (ta_tag_kind(key.bits) == TA_NUMBER && key.number == 0) key = ta_pack_value(TA_NUMBER, 0);
+            pair.key = (ta_key){.type = ta_tag_kind(key.bits), .value = ta_unpack_scalar(key)};
+            const ta_ordered_table *table = ta_table_at(state, ta_unpack_scalar(target), TA_MAP);
+            if (!table || !ta_make_key(state, &pair.key)) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+            present = ta_map_get(table, &pair.key, &found);
+        } else {
+            if (ta_tag_kind(target.bits) != TA_RECORD || !ta_property_key(state, key, &property)) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+            present = ta_chain_lookup(state, (ta_key_query){target, &property}, &found);
+        }
+        if (present) return ta_push_slot(state, (ta_binary64){.bits = found});
+        if (!ta_array_instruction(state, TA_INTRINSIC_ARRAY_NEW)) return false;
+        group = ta_pack_value(TA_ARRAY, ta_pop(state));
+        if (map) {
+            ta_ordered_table *table = ta_table_at(state, ta_unpack_scalar(target), TA_MAP);
+            pair.value = group.bits;
+            if (!table) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+            if (!ta_map_put(table, &pair, ta_heap_arena(state))) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+        } else {
+            ta_binary64 yes = ta_pack_value(TA_BOOLEAN, 1);
+            ta_descriptor_input input = {.fields = 1u << TA_DESC_VALUE | 1u << TA_DESC_WRITABLE | 1u << TA_DESC_ENUMERABLE | 1u << TA_DESC_CONFIGURABLE,
+                .values = {[TA_DESC_VALUE] = group, [TA_DESC_WRITABLE] = yes, [TA_DESC_ENUMERABLE] = yes, [TA_DESC_CONFIGURABLE] = yes}};
+            if (!ta_apply_descriptor(state, (ta_descriptor_definition){TA_NATIVE_STATIC_REFLECT_DEFINEPROPERTY, target, property, input}))
+                return false;
+            ta_drop(state, 1);
+        }
+        return ta_push_slot(state, group);
+    }
+    case TA_INTRINSIC_COLL_ENTRY: { /* coll_entry(collection, cursor): the next live entry past cursor [after, hint, value, key], written into it. */
+        ta_binary64 cursor = ta_pop_slot(state), collection = ta_pop_slot(state);
+        uint8_t kind = ta_tag_kind(collection.bits);
+        const ta_ordered_table *table = kind == TA_MAP || kind == TA_SET ? ta_table_at(state, ta_unpack_scalar(collection), kind) : NULL;
+        ta_array *at = ta_tag_kind(cursor.bits) == TA_ARRAY ? ta_new_array_at(state, ta_unpack_scalar(cursor)) : NULL;
+        if (!table || !at || at->length < 2) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+        ta_table_cursor position = {(uint64_t)((ta_binary64){.bits = ta_array_element(state, at, 0)}).number,
+            (uint32_t)((ta_binary64){.bits = ta_array_element(state, at, 1)}).number};
+        uint32_t slot = ta_table_advance(table, &position);
+        if (!slot) return ta_push_slot(state, ta_pack_value(TA_BOOLEAN, 0));
+        const ta_key *entry = &table->entries[slot - 1].key;
+        ta_binary64 key = ta_pack_value(entry->type, entry->value);
+        ta_binary64 value = kind == TA_MAP ? (ta_binary64){.bits = table->values[slot - 1]} : key;
+        const ta_binary64 fields[4] = {{.number = (double)position.after}, {.number = position.hint}, value, key};
+        for (uint32_t i = 0; i < 4; ++i)
+            if (!ta_array_put(state, at, &(ta_map_pair){.key = ta_index_key(i), .value = fields[i].bits})) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+        return ta_push_slot(state, ta_pack_value(TA_BOOLEAN, 1));
+    }
+    case TA_INTRINSIC_COLL_PUT: { /* coll_put(map, key, value): the value stored for the key of a Map or WeakMap. */
+        ta_binary64 value = ta_pop_slot(state), key = ta_pop_slot(state), map = ta_pop_slot(state);
+        uint8_t kind = ta_tag_kind(map.bits);
+        ta_map_pair pair = {.key = {.type = ta_tag_kind(key.bits), .value = ta_unpack_scalar(key)}, .value = value.bits};
+        ta_ordered_table *table = kind == TA_MAP || kind == TA_WEAK_MAP ? ta_table_at(state, ta_unpack_scalar(map), kind) : NULL;
+        if (!table || !ta_make_key(state, &pair.key)) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+        if (!ta_map_put(table, &pair, ta_heap_arena(state))) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
+        return ta_push_slot(state, ta_pack_value(TA_VOID, 0));
+    }
+    default: return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    }
 }

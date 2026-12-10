@@ -15,7 +15,6 @@
 
 enum {
     IMAGE_SPACE = 512 * 1024,
-    PREPARED_SPACE = IMAGE_SPACE + 96 * 1024, /* and the image heap, built at prepare */
     REALM_SPACE = 512 * 1024,                 /* a realm's ceiling, and the CBOR exchange's scratch */
     EXECUTOR_SPACE = 384 * 1024,
     COMPILE_SPACE = 16 * 1024 * 1024,
@@ -58,6 +57,25 @@ enum {
 
 typedef struct ta_adapter_chart ta_adapter_chart;
 
+/* A waiting event's data that an expression can take as arguments instead of _event (its $tsF):
+ * a map of at most PROJECTED_FIELDS scalars in at most PROJECTED_DATA_SPACE bytes. */
+enum { PROJECTED_FIELDS = 8, PROJECTED_DATA_SPACE = 1024 };
+
+/* The CBOR a session's values cross as: major types, and the simple values and floats tinyscript
+ * reads as scalars. */
+enum {
+    CBOR_UNSIGNED = 0, CBOR_NEGATIVE = 1, CBOR_BYTES_MAJOR = 2, CBOR_TEXT_MAJOR = 3, CBOR_ARRAY_MAJOR = 4,
+    CBOR_MAP_MAJOR = 5, CBOR_FALSE_BYTE = 0xf4, CBOR_TRUE_BYTE = 0xf5, CBOR_NULL_BYTE = 0xf6,
+    CBOR_UNDEFINED_BYTE = 0xf7, CBOR_HALF_BYTE = 0xf9, CBOR_SINGLE_BYTE = 0xfa, CBOR_DOUBLE_BYTE = 0xfb
+};
+
+/* The fields of _event.data an expression's $tsF takes, after the event's name id and type: views
+ * into the image's expression source. */
+typedef struct {
+    uint32_t count;
+    ta_string_view fields[PROJECTED_FIELDS];
+} ta_adapter_projection;
+
 /* Bytes the datamodel writes and keeps: grown through the allocator, never truncated. A failed
  * growth is remembered; the output's writer reports it once. */
 typedef struct {
@@ -84,21 +102,38 @@ struct ta_adapter_chart {
     uint32_t variable_count;
     uint32_t chart, expressions, states, slot_count;
     uint32_t loop_base, loop_count; /* The slots of nested <foreach> copies. */
-    ta_tinyscript_buffer wasm, prepared;
-    ta_tinyscript_module *module;
-    char (*script_names)[NAME_SPACE];
+    ta_tinyscript_buffer wasm;
+    ta_tinyscript_program *module;
+    /* Each expression's export (write_module): "$tsE" and its id, which reads it, or "$tsScript" and
+     * its id for a script; empty for none. A location's write is "$tsW" and its id. */
+    char (*entry_names)[NAME_SPACE];
+    uint8_t *entries; /* Each expression's entry kind (NO_ENTRY ...). */
+    /* Each expression's $tsF, which reads a waiting event's scalars as arguments, or NULL. */
+    ta_adapter_projection **projections;
+    /* Each location's chart variable slot, when the location is that variable's name alone: an
+     * <assign> saves its value there (assign); 0 for any other. */
+    uint32_t *variable_slots;
     char (*declare_names)[NAME_SPACE]; /* A chart-level script's declare entry, made again on a wake. */
     bool uses_in, uses_processors; /* The chart's code names In or _ioprocessors. */
+    /* Code of the chart may read _event without naming it (event_dynamic): a session's _event is
+     * then made as its event is bound. */
+    bool event_dynamic;
 };
 
+/* A session. Its last event's _event is made in its realm only when code that can read it runs
+ * (materialize_event): until then the event waits here, its data's payload retained. */
 typedef struct {
     ta_adapter_chart *code;
-    bool has_initial_data, has_dom, has_event;
-    ta_tinyscript_invocation *realm;
+    ta_tinyscript_session *realm;
     uint8_t *old_variables; /* After the deserialize of another chart's blob: its "v", until migrate. */
-    size_t old_size;
     uint8_t *membership; /* code->states bytes, when the chart names In. */
+    ta_payload pending_data; /* The waiting event's data, or 0. */
+    uint32_t old_size;
     uint32_t loops;
+    uint32_t pending_name; /* The waiting event's name, an image event name's id. */
+    uint8_t pending_type : 2; /* Its type, a ta_event_type. */
+    bool event_pending : 1;
+    bool has_initial_data : 1, has_dom : 1, has_event : 1;
 } ta_adapter_session;
 
 typedef struct {
@@ -114,10 +149,10 @@ struct ta_tinyscript_datamodel {
     ta_table payloads; /* Rows: ta_adapter_payload *. */
     ta_adapter_chart **charts; /* Attached, for a restore to find by segment and chart. */
     uint32_t chart_count, chart_capacity;
-    /* What every session shares: the executor its realms run on, and the scratch of their CBOR
-     * exchange (lent to one call at a time). */
-    ta_tinyscript_executor *executor;
-    ta_tinyscript_buffer executor_memory, scratch;
+    /* What every session shares: the engine its realms run on, which holds their CBOR exchange's
+     * scratch. */
+    ta_tinyscript_engine *executor;
+    ta_tinyscript_buffer executor_memory;
     ta_growable_arena xml; /* txml's blocks, above a mark released after each parse. */
     ta_adapter_output output; /* serialize, to_wire, payload_serialize, a snapshot: until the next call. */
     ta_adapter_output text;   /* A <log>'s or a string's UTF-8: until the next call. */
@@ -247,13 +282,6 @@ static ta_tinyscript_bytes ta_adapter_text(const char *s) {
     return (ta_tinyscript_bytes){(const uint8_t *)s, ta_adapter_length(s)};
 }
 
-/* The CBOR exchange's scratch, lent to one call. */
-static ta_tinyscript_buffer ta_adapter_scratch(const ta_adapter_session *instance) {
-    ta_tinyscript_buffer scratch = ta_adapter_of(instance)->scratch;
-    scratch.length = 0;
-    return scratch;
-}
-
 static int ta_adapter_same(ta_string_view s, const char *name) {
     return s.length == ta_adapter_length(name) && ta_adapter_equal(s.pointer, name, s.length);
 }
@@ -325,69 +353,31 @@ static void ta_adapter_add_script(ta_adapter_scripts *scripts, const char *name,
     scripts->exports[index] = (ta_tinyscript_script){.source = index + 1, .export_name = ta_adapter_text(name)};
 }
 
-/* What an expression function allows: read calls it with no arguments, write (a location's)
- * passes the value and true. */
-enum { NO_ENTRY, READ_ENTRY, LOCATION_ENTRY, ENTRY_CHUNK = 64, MAX_CHUNKS = 128 };
+/* An expression's entry: a read ($tsE and its id, called with no arguments), a location's read
+ * and write ($tsW and its id, called with the value), or a script ($tsScript and its id); with
+ * READS_EVENT when its source names _event. */
+enum { NO_ENTRY, READ_ENTRY, LOCATION_ENTRY, SCRIPT_ENTRY, ENTRY_KIND = 3, READS_EVENT = 4 };
 
-/* What the module is written from: the chart, its expressions' entries, and the source text. */
-typedef struct {
-    ta_adapter_output *source;
-    const uint8_t *entries;
-    uint32_t count;
-} ta_adapter_dispatch;
-
-/* read(id) and write(id, value): a switch over chunks of 64 ids, each a switch over its ids,
- * so both compile to two branch tables (a switch's cases are at most 128). */
-static int ta_adapter_write_dispatch(const ta_adapter_dispatch *dispatch) {
-    ta_adapter_output *source = dispatch->source;
-    const uint8_t *entries = dispatch->entries;
-    uint32_t count = dispatch->count;
-    if ((count + ENTRY_CHUNK - 1) / ENTRY_CHUNK > MAX_CHUNKS) return 0;
-    static const char *const names[] = {"R", "W"};
-    static const char *const no_such = "throw new TypeError('no such expression');}\n";
-    for (unsigned writing = 0; writing < 2; ++writing) {
-        bool any_chunk = false;
-        ta_adapter_put(source, writing ? "export function write(id:number,v:unknown){" : "export function read(id:number){");
-        for (uint32_t chunk = 0; chunk * ENTRY_CHUNK < count; ++chunk) {
-            bool any = false;
-            for (uint32_t i = chunk * ENTRY_CHUNK; i < count && i < (chunk + 1) * ENTRY_CHUNK; ++i)
-                any |= writing ? entries[i] == LOCATION_ENTRY : entries[i] != NO_ENTRY;
-            if (!any) continue;
-            if (!any_chunk) ta_adapter_put(source, "switch(id>>>6){");
-            any_chunk = true;
-            ta_adapter_put(source, "case ");
-            ta_adapter_number(source, chunk);
-            ta_adapter_put(source, writing ? ":$tsW" : ":return $tsR");
-            ta_adapter_number(source, chunk);
-            ta_adapter_put(source, writing ? "(id,v);return;" : "(id);");
-        }
-        if (any_chunk) ta_adapter_put(source, "}");
-        ta_adapter_put(source, no_such);
-        for (uint32_t chunk = 0; chunk * ENTRY_CHUNK < count; ++chunk) {
-            bool any = false;
-            for (uint32_t i = chunk * ENTRY_CHUNK; i < count && i < (chunk + 1) * ENTRY_CHUNK; ++i) {
-                bool wanted = writing ? entries[i] == LOCATION_ENTRY : entries[i] != NO_ENTRY;
-                if (!wanted) continue;
-                if (!any) {
-                    ta_adapter_put(source, "function $ts");
-                    ta_adapter_put(source, names[writing]);
-                    ta_adapter_number(source, chunk);
-                    ta_adapter_put(source, writing ? "(id:number,v:unknown){switch(id){" : "(id:number){switch(id){");
-                }
-                any = true;
-                ta_adapter_put(source, "case ");
-                ta_adapter_number(source, i);
-                ta_adapter_put(source, writing ? ":$tsE" : ":return $tsE");
-                ta_adapter_number(source, i);
-                ta_adapter_put(source, writing ? "(v,true);return;" : "();");
-            }
-            if (any) {
-                ta_adapter_put(source, "}");
-                ta_adapter_put(source, no_such);
-            }
-        }
+/* Whether code reaches _event other than by naming it in the expression that runs: a script (its
+ * functions outlive it), code made from text or reached through the global object, or a function
+ * written beside a mention of _event, which an expression that does not name it can call. */
+static bool ta_adapter_event_dynamic(const ta_expression_info *expr) {
+    static const char *const dynamic[] = {"eval", "Function", "globalThis", "import", "this"};
+    static const char *const closures[] = {"function", "class", "get", "set"};
+    if (expr->kind == TA_EXPRESSION_SCRIPT || expr->kind == TA_EXPRESSION_GLOBAL_SCRIPT) return true;
+    for (unsigned i = 0; i < sizeof dynamic / sizeof dynamic[0]; ++i)
+        if (ta_adapter_mentions(expr->source, dynamic[i])) return true;
+    if (!ta_adapter_mentions(expr->source, "_event")) return false;
+    /* An arrow function's "=>", or a method's ")" then "{". */
+    for (uint32_t i = 0; i + 1 < expr->source.length; ++i) {
+        if (expr->source.pointer[i] == '=' && expr->source.pointer[i + 1] == '>') return true;
+        uint32_t next = i + 1;
+        while (next < expr->source.length && ta_adapter_contains(" \t\n\r", expr->source.pointer[next])) ++next;
+        if (expr->source.pointer[i] == ')' && next < expr->source.length && expr->source.pointer[next] == '{') return true;
     }
-    return !source->failed;
+    for (unsigned i = 0; i < sizeof closures / sizeof closures[0]; ++i)
+        if (ta_adapter_mentions(expr->source, closures[i])) return true;
+    return false;
 }
 
 /* A chart's variable, a realm slot every source names directly (d-session-variables); false when
@@ -435,21 +425,118 @@ static int ta_adapter_write_event_names(ta_adapter_output *source, const ta_adap
     return !source->failed;
 }
 
-/* One expression's function: its kind's wrapper around its source. */
+/* One expression's export: its kind's wrapper around its source, named prefix ("$tsE" or "$tsW") and
+ * its id. */
 typedef struct {
     uint32_t id;
     ta_string_view code;
+    const char *prefix;
 } ta_adapter_expression;
 
 static void ta_adapter_function(ta_adapter_output *source, const ta_adapter_expression *expression, const char *parts) {
-    /* parts: the text before the source, '|' where the source goes, the text after; a second '|' and
-     * the rest repeat it (a location's read and write). */
-    ta_adapter_put(source, "function $tsE");
+    /* parts: the text before the source, '|' where the source goes, the text after. */
+    ta_adapter_put(source, "export function ");
+    ta_adapter_put(source, expression->prefix);
     ta_adapter_number(source, expression->id);
     for (const char *at = parts; *at; ++at) {
         if (*at == '|') ta_adapter_view(source, expression->code);
         else ta_adapter_bytes(source, (ta_bytes){at, 1});
     }
+}
+
+/* An expression that reads a waiting event's scalars: its source, the fields of _event.data it
+ * reads, and its source rewritten to take them as $tsF's parameters. */
+typedef struct {
+    ta_string_view code;
+    ta_adapter_projection *projection;
+    ta_adapter_output *rewritten;
+} ta_adapter_event_reads;
+
+/* Whether the '=' at `at` assigns: anything but ==, ===, !=, !==, <= and >= (<<= and >>= assign). */
+static bool ta_adapter_assigns(ta_string_view code, uint32_t at) {
+    char before = at ? code.pointer[at - 1] : 0, earlier = at > 1 ? code.pointer[at - 2] : 0;
+    char after = at + 1 < code.length ? code.pointer[at + 1] : 0;
+    if (after == '>') return true; /* an arrow */
+    if (after == '=' || before == '=' || before == '!') return false;
+    return !((before == '<' || before == '>') && earlier != '<' && earlier != '>');
+}
+
+/* A run of name characters at *at, which it passes. */
+static bool ta_adapter_read_word(ta_string_view code, uint32_t *at, ta_string_view *word) {
+    uint32_t start = *at;
+    while (*at < code.length && ta_adapter_name_char(code.pointer[*at])) ++*at;
+    *word = (ta_string_view){code.pointer + start, *at - start};
+    return *at > start;
+}
+
+static const char ta_adapter_event_type[] = "($tsT===0?\"platform\":$tsT===1?\"internal\":\"external\")";
+
+/* Whether every _event the expression names is _event.name, _event.type or _event.data.<identifier>,
+ * read and never written: then the value of each is a scalar the call can pass, as eventShort would
+ * have made it, and nothing else of _event or _event.data can be reached. The scan refuses what it
+ * cannot follow: template literals, comments and regular expressions ('/'), escapes outside a string,
+ * any assignment, ++ and --, delete, arguments (which would see the parameters), and names of $ts. */
+static bool ta_adapter_scan_event_reads(const ta_adapter_event_reads *reads) {
+    ta_string_view code = reads->code;
+    ta_adapter_projection *projection = reads->projection;
+    ta_adapter_output *out = reads->rewritten;
+    if (ta_adapter_mentions(code, "delete") || ta_adapter_mentions(code, "arguments")) return false;
+    projection->count = 0;
+    bool reads_event = false;
+    uint32_t copied = 0;
+    for (uint32_t at = 0; at < code.length;) {
+        char c = code.pointer[at];
+        if (c == '\'' || c == '"') {
+            for (++at; at < code.length && code.pointer[at] != c; ++at)
+                if (code.pointer[at] == '\\') ++at;
+            if (at >= code.length) return false;
+            ++at;
+            continue;
+        }
+        if (c == '`' || c == '/' || c == '\\' || (c == '=' && ta_adapter_assigns(code, at)) ||
+            ((c == '+' || c == '-') && at + 1 < code.length && code.pointer[at + 1] == c) ||
+            (c == '$' && at + 2 < code.length && code.pointer[at + 1] == 't' && code.pointer[at + 2] == 's'))
+            return false;
+        bool event = at + 6 <= code.length && ta_adapter_equal(code.pointer + at, "_event", 6) &&
+                     (at == 0 || !ta_adapter_name_char(code.pointer[at - 1])) &&
+                     (at + 6 == code.length || !ta_adapter_name_char(code.pointer[at + 6]));
+        if (!event) {
+            ++at;
+            continue;
+        }
+        /* _event itself, never a property named _event of something else. */
+        uint32_t before = at;
+        while (before && ta_adapter_contains(" \t\n\r", code.pointer[before - 1])) --before;
+        if (before && code.pointer[before - 1] == '.') return false;
+        uint32_t end = at + 6;
+        ta_string_view member, field = {0};
+        if (end >= code.length || code.pointer[end++] != '.' || !ta_adapter_read_word(code, &end, &member)) return false;
+        if (ta_adapter_same(member, "data")) {
+            if (end >= code.length || code.pointer[end++] != '.' || !ta_adapter_read_word(code, &end, &field) ||
+                !ta_adapter_identifier(field) || ta_adapter_same(field, "__proto__"))
+                return false;
+        } else if (!ta_adapter_same(member, "name") && !ta_adapter_same(member, "type"))
+            return false;
+        ta_adapter_view(out, (ta_string_view){code.pointer + copied, at - copied});
+        if (field.length) {
+            uint32_t k = 0;
+            while (k < projection->count && !(projection->fields[k].length == field.length &&
+                                              ta_adapter_equal(projection->fields[k].pointer, field.pointer, field.length)))
+                ++k;
+            if (k == projection->count) {
+                if (k == PROJECTED_FIELDS) return false;
+                projection->fields[projection->count++] = field;
+            }
+            ta_adapter_put(out, "($tsD");
+            ta_adapter_number(out, k);
+            ta_adapter_put(out, ")");
+        } else
+            ta_adapter_put(out, ta_adapter_same(member, "name") ? "($tsEventName($tsN))" : ta_adapter_event_type);
+        copied = at = end;
+        reads_event = true;
+    }
+    ta_adapter_view(out, (ta_string_view){code.pointer + copied, code.length - copied});
+    return reads_event;
 }
 
 static const char ta_adapter_helpers[] =
@@ -470,11 +557,17 @@ static const char ta_adapter_helpers[] =
     "invokeid:unknown,raw:unknown,data:unknown){return "
     "{name:typeof name===\"number\"?$tsEventName(name):name,"
     "type:type===0?\"platform\":type===1?\"internal\":\"external\","
-    "sendid,origin,origintype,invokeid,raw,data};}\n";
+    "sendid,origin,origintype,invokeid,raw,data};}"
+    "export function eventShort(name:unknown,type:number,data:unknown){return "
+    "{name:typeof name===\"number\"?$tsEventName(name):name,"
+    "type:type===0?\"platform\":type===1?\"internal\":\"external\","
+    "sendid:undefined,origin:undefined,origintype:undefined,invokeid:undefined,raw:undefined,data};}\n";
 
 static const unsigned char ta_adapter_dom_source[] = {
 #include "datamodel-dom.inc"
 };
+
+static const char ta_adapter_membership[] = "export function membership(active:unknown){return (id:string)=>active[id]===true;}\n";
 
 /* What write_module works with: the chart, its scripts, the compiler that checks each expression's
  * syntax, and the module's source text. */
@@ -485,11 +578,85 @@ typedef struct {
     ta_adapter_output *source;
 } ta_adapter_module;
 
+/* An expression's $tsF beside its $tsE, when the chart cannot reach _event unnamed and the expression
+ * only reads scalars of it (scan_event_reads): the same wrapper (parts, as function's) around the
+ * rewritten source, called with the event's name id, its type and the fields of its data. The
+ * rewritten source is checked as the original was; one that does not parse gets no $tsF. False
+ * when memory ran out. */
+static bool ta_adapter_add_projection(const ta_adapter_module *module, const ta_adapter_expression *expression,
+                                      const char *parts) {
+    ta_adapter_chart *code = module->code;
+    if (code->event_dynamic) return true;
+    ta_adapter_output rewritten = {.allocator = &code->datamodel->allocator};
+    ta_adapter_projection projection;
+    bool made = true;
+    if (ta_adapter_scan_event_reads(&(ta_adapter_event_reads){expression->code, &projection, &rewritten})) {
+        ta_tinyscript_source input = {ta_adapter_text("fragment.js"), {rewritten.data, rewritten.length}};
+        ta_tinyscript_diagnostic diagnostic;
+        ta_adapter_projection *kept = NULL;
+        made = !rewritten.failed;
+        if (made && ta_tinyscript_check_syntax(module->compiler,
+                &(ta_tinyscript_syntax_request){.source = &input, .goal = TA_TINYSCRIPT_EXPRESSION_SYNTAX},
+                &diagnostic) == TA_TINYSCRIPT_OK) {
+            made = (kept = ta_growable_arena_alloc(&code->arena, sizeof *kept, 8)) != NULL;
+        }
+        if (kept) {
+            *kept = projection;
+            ta_adapter_output *source = module->source;
+            ta_adapter_put(source, "export function $tsF");
+            ta_adapter_number(source, expression->id);
+            ta_adapter_put(source, "($tsN:number,$tsT:number");
+            for (uint32_t k = 0; k < projection.count; ++k) {
+                ta_adapter_put(source, ",$tsD");
+                ta_adapter_number(source, k);
+                ta_adapter_put(source, ":unknown");
+            }
+            ta_adapter_put(source, ")");
+            for (const char *at = parts + 2; *at; ++at) { /* parts begin "()" */
+                if (*at == '|') ta_adapter_view(source, (ta_string_view){(const char *)rewritten.data, (uint32_t)rewritten.length});
+                else ta_adapter_bytes(source, (ta_bytes){at, 1});
+            }
+            code->projections[expression->id] = kept;
+        }
+    }
+    ta_adapter_output_free(&rewritten);
+    return made;
+}
+
+/* Whether the module's own code (its helpers, the DOM's and In's) names an identifier: a name it
+ * declares at its top level binds there before a session variable of that name. */
+static bool ta_adapter_module_names(ta_string_view name) {
+    char text[NAME_SPACE + 1];
+    if (name.length > NAME_SPACE) return true;
+    ta_adapter_copy(text, name.pointer, name.length);
+    text[name.length] = 0;
+    return ta_adapter_mentions(ta_string(ta_adapter_helpers), text) || ta_adapter_mentions(ta_string(ta_adapter_membership), text) ||
+           ta_adapter_mentions((ta_string_view){(const char *)ta_adapter_dom_source, sizeof ta_adapter_dom_source}, text);
+}
+
+/* The chart variable a location names alone, as an <assign> may write it straight into its slot
+ * (assign): a <data> id or a <foreach> item the chart declares, which every source reads and writes
+ * in that slot (d-session-variables); 0 for any other. A name the module's own code declares binds
+ * there first, and names a strict program treats as special keep their meaning: both are left to
+ * $tsW. */
+static uint32_t ta_adapter_variable_slot(const ta_adapter_scripts *scripts, ta_string_view location) {
+    static const char *const special[] = {"undefined", "NaN", "Infinity", "eval", "arguments", "globalThis"};
+    if (!ta_adapter_identifier(location) || ta_adapter_protected_location(location) || ta_adapter_module_names(location))
+        return 0;
+    for (unsigned i = 0; i < sizeof special / sizeof special[0]; ++i)
+        if (ta_adapter_same(location, special[i])) return 0;
+    for (uint32_t i = SYSTEM_VARIABLES; i < scripts->variable_count; ++i)
+        if (scripts->variables[i].name.length == location.length &&
+            ta_adapter_equal(scripts->variables[i].name.data, location.pointer, location.length))
+            return scripts->variables[i].slot;
+    return 0;
+}
+
 static int ta_adapter_write_module(const ta_adapter_module *module) {
     ta_adapter_chart *code = module->code;
     ta_adapter_scripts *scripts = module->scripts;
     ta_adapter_output *source = module->source;
-    ta_adapter_put(source, "export function membership(active:unknown){return (id:string)=>active[id]===true;}\n");
+    ta_adapter_put(source, ta_adapter_membership);
     for (unsigned i = 0; i < SYSTEM_VARIABLES; ++i) ta_adapter_add_variable(scripts, ta_string(ta_adapter_system_names[i]), true);
     uint32_t n = ta_image_data_count(code->image, code->chart);
     for (uint32_t i = 0; i < n; ++i) {
@@ -508,15 +675,14 @@ static int ta_adapter_write_module(const ta_adapter_module *module) {
             ta_adapter_add_variable(scripts, expr.source, false);
         code->uses_in = code->uses_in || ta_adapter_mentions(expr.source, "In");
         code->uses_processors = code->uses_processors || ta_adapter_mentions(expr.source, "_ioprocessors");
+        code->event_dynamic = code->event_dynamic || ta_adapter_event_dynamic(&expr);
     }
-    uint8_t *entries = ta_growable_arena_alloc(scripts->arena, (size_t)code->expressions + 1, 1);
-    if (!entries) return 0;
-    for (uint32_t i = 0; i <= code->expressions; ++i) entries[i] = NO_ENTRY;
+    uint8_t *entries = code->entries;
     for (uint32_t i = 0; i < code->expressions; ++i) {
         ta_expression_info expr;
         if (ta_image_expression(code->image, (ta_chart_item){code->chart, i}, &expr) != TA_OK)
             return 0;
-        ta_adapter_expression expression = {i, expr.source};
+        ta_adapter_expression expression = {i, expr.source, "$tsE"};
         const char *s = expr.source.pointer;
         /* SCXML reports a syntax error when it evaluates that expression.
          * Valid syntax with missing compiler support must still fail attach. */
@@ -546,11 +712,16 @@ static int ta_adapter_write_module(const ta_adapter_module *module) {
                 }
             }
             if (result == TA_TINYSCRIPT_INVALID) {
-                ta_adapter_put(source, "function $tsE");
-                ta_adapter_number(source, i);
-                ta_adapter_put(source, "(){throw new SyntaxError('Invalid SCXML expression at byte ");
-                ta_adapter_number(source, diagnostic.offset);
-                ta_adapter_put(source, "');}\n");
+                /* Its read and its write throw, whatever its kind. */
+                for (unsigned writing = 0; writing < 2; ++writing) {
+                    ta_adapter_put(source, writing ? "export function $tsW" : "export function $tsE");
+                    ta_adapter_number(source, i);
+                    ta_adapter_put(source, writing ? "($tsValue:unknown){" : "(){");
+                    ta_adapter_put(source, "throw new SyntaxError('Invalid SCXML expression at byte ");
+                    ta_adapter_number(source, diagnostic.offset);
+                    ta_adapter_put(source, "');}\n");
+                }
+                ta_adapter_entry_name(code->entry_names[i], "$tsE", i);
                 entries[i] = LOCATION_ENTRY;
                 continue;
             }
@@ -559,15 +730,24 @@ static int ta_adapter_write_module(const ta_adapter_module *module) {
         switch (expr.kind) {
         case TA_EXPRESSION_CONDITION:
             ta_adapter_function(source, &expression, "(){return !!(|\n);}\n");
+            if (ta_adapter_mentions(expr.source, "_event") && !ta_adapter_add_projection(module, &expression, "(){return !!(|\n);}\n"))
+                return 0;
             entries[i] = READ_ENTRY;
+            ta_adapter_entry_name(code->entry_names[i], "$tsE", i);
             break;
         case TA_EXPRESSION_STRING:
             ta_adapter_function(source, &expression, "(){return String((|\n));}\n");
+            if (ta_adapter_mentions(expr.source, "_event") && !ta_adapter_add_projection(module, &expression, "(){return String((|\n));}\n"))
+                return 0;
             entries[i] = READ_ENTRY;
+            ta_adapter_entry_name(code->entry_names[i], "$tsE", i);
             break;
         case TA_EXPRESSION_VALUE:
             ta_adapter_function(source, &expression, "(){return (|\n);}\n");
+            if (ta_adapter_mentions(expr.source, "_event") && !ta_adapter_add_projection(module, &expression, "(){return (|\n);}\n"))
+                return 0;
             entries[i] = READ_ENTRY;
+            ta_adapter_entry_name(code->entry_names[i], "$tsE", i);
             break;
         case TA_EXPRESSION_SCRIPT:
         case TA_EXPRESSION_GLOBAL_SCRIPT: {
@@ -584,8 +764,9 @@ static int ta_adapter_write_module(const ta_adapter_module *module) {
                 ta_adapter_copy(block + 2 + expr.source.length, "\n}", 2);
                 body = (ta_tinyscript_bytes){(const uint8_t *)block, size};
             }
-            ta_adapter_entry_name(code->script_names[i], "$tsScript", i);
-            ta_adapter_add_script(scripts, code->script_names[i], body);
+            ta_adapter_entry_name(code->entry_names[i], "$tsScript", i);
+            ta_adapter_add_script(scripts, code->entry_names[i], body);
+            entries[i] = SCRIPT_ENTRY;
             if (expr.kind == TA_EXPRESSION_GLOBAL_SCRIPT) {
                 ta_adapter_entry_name(code->declare_names[i], "$tsDeclare", i);
                 scripts->exports[scripts->count - 1].declare_name = ta_adapter_text(code->declare_names[i]);
@@ -599,15 +780,18 @@ static int ta_adapter_write_module(const ta_adapter_module *module) {
             if (ta_adapter_protected_location(expr.source) ||
                 (expr.kind == TA_EXPRESSION_ITEM && !ta_adapter_identifier(expr.source)))
                 break;
-            ta_adapter_function(source, &expression,
-                                "($tsValue:unknown,$tsWrite:unknown){if($tsWrite){|=$tsValue;}else{return (|);}}\n");
+            ta_adapter_entry_name(code->entry_names[i], "$tsE", i);
+            ta_adapter_function(source, &expression, "(){return (|);}\n");
+            expression.prefix = "$tsW";
+            ta_adapter_function(source, &expression, "($tsValue:unknown){|=$tsValue;}\n");
             entries[i] = LOCATION_ENTRY;
+            if (expr.kind == TA_EXPRESSION_LOCATION) code->variable_slots[i] = ta_adapter_variable_slot(scripts, expr.source);
             break;
         default:
             return 0;
         }
+        if (ta_adapter_mentions(expr.source, "_event")) entries[i] = (uint8_t)(entries[i] | READS_EVENT);
     }
-    if (!ta_adapter_write_dispatch(&(ta_adapter_dispatch){source, entries, code->expressions})) return 0;
     ta_adapter_put(source, ta_adapter_helpers);
     if (!ta_adapter_write_event_names(source, code)) return 0;
     ta_adapter_bytes(source, (ta_bytes){ta_adapter_dom_source, sizeof ta_adapter_dom_source});
@@ -620,7 +804,7 @@ static void ta_adapter_detach(void *context, void *attached) {
     if (!code) return;
     for (uint32_t i = 0; i < datamodel->chart_count; ++i)
         if (datamodel->charts[i] == code) datamodel->charts[i] = datamodel->charts[--datamodel->chart_count];
-    ta_adapter_give_back(datamodel, code->prepared.data, code->prepared.capacity);
+    if (code->module) ta_tinyscript_program_close(code->module);
     ta_adapter_give_back(datamodel, code->wasm.data, code->wasm.capacity);
     ta_growable_arena_free(&code->arena);
     ta_adapter_give_back(datamodel, code, sizeof *code);
@@ -657,10 +841,11 @@ static ta_status ta_adapter_compile_chart(const ta_adapter_module *module) {
     ta_tinyscript_compile_request request = {
         .sources = scripts->sources, .source_count = scripts->count + 1,
         .scripts = scripts->exports, .script_count = scripts->count, .workspace = scratch,
-        .session_variables = scripts->variables, .session_variable_count = scripts->variable_count};
+        .session_variables = scripts->variables, .session_variable_count = scripts->variable_count,
+        .compiler = module->compiler};
     ta_tinyscript_compile_result compiled = {.image = code->wasm};
     ta_status status = TA_ERROR_UNSUPPORTED;
-    if (ta_tinyscript_compile_with(module->compiler, &request, &compiled) != TA_TINYSCRIPT_OK) {
+    if (ta_tinyscript_compile(&request, &compiled) != TA_TINYSCRIPT_OK) {
         ta_adapter_output *error = &datamodel->error;
         error->length = 0;
         ta_adapter_put(error, "chart source ");
@@ -670,27 +855,21 @@ static ta_status ta_adapter_compile_chart(const ta_adapter_module *module) {
         ta_adapter_put(error, ": ");
         ta_adapter_put(error, compiled.diagnostic.message ? compiled.diagnostic.message : "compilation failed");
     } else {
-        ta_tinyscript_prepare_request prepare = {{compiled.image.data, compiled.image.length}, code->prepared};
-        ta_tinyscript_prepare_result prepared;
-        ta_tinyscript_status result;
-        /* A chart that uses promises carries the promise driver: its image needs a larger workspace. */
-        while ((result = ta_tinyscript_prepare(&prepare, &prepared)) == TA_TINYSCRIPT_LIMIT &&
-               code->prepared.capacity < COMPILE_SPACE) {
-            ta_adapter_give_back(datamodel, code->prepared.data, code->prepared.capacity);
-            code->prepared = prepare.workspace = ta_adapter_region(datamodel, 2 * code->prepared.capacity);
-            if (!code->prepared.data) break;
-        }
-        if (!code->prepared.data) status = TA_ERROR_NO_MEMORY;
-        else if (result == TA_TINYSCRIPT_OK) {
-            code->module = prepared.module;
-            status = TA_OK;
-        } else {
+        /* The program's storage comes from the environment's allocator, sized from the image. */
+        ta_allocator allocator = datamodel->allocator;
+        ta_tinyscript_program_request open = {.image = {compiled.image.data, compiled.image.length},
+            .allocator = {allocator.context, allocator.alloc, allocator.free}};
+        ta_tinyscript_diagnostic diagnostic = {0};
+        ta_tinyscript_status result = ta_tinyscript_program_open(&open, &code->module, &diagnostic);
+        if (result == TA_TINYSCRIPT_OK) status = TA_OK;
+        else if (result == TA_TINYSCRIPT_LIMIT) status = TA_ERROR_NO_MEMORY;
+        else {
             ta_adapter_output *error = &datamodel->error;
             error->length = 0;
             ta_adapter_put(error, "chart image byte ");
-            ta_adapter_number(error, prepared.diagnostic.offset);
+            ta_adapter_number(error, diagnostic.offset);
             ta_adapter_put(error, ": ");
-            ta_adapter_put(error, prepared.diagnostic.message ? prepared.diagnostic.message : "prepare failed");
+            ta_adapter_put(error, diagnostic.message ? diagnostic.message : "prepare failed");
         }
     }
     ta_adapter_give_back(datamodel, scratch.data, scratch.capacity);
@@ -706,11 +885,20 @@ static bool ta_adapter_chart_tables(ta_adapter_chart *code, ta_adapter_scripts *
         ((size_t)SYSTEM_VARIABLES + data_count + expressions) * sizeof *scripts->variables, 8);
     scripts->sources = ta_growable_arena_alloc(scripts->arena, ((size_t)expressions + 2) * sizeof *scripts->sources, 8);
     scripts->exports = ta_growable_arena_alloc(scripts->arena, ((size_t)expressions + 1) * sizeof *scripts->exports, 8);
-    code->script_names = ta_growable_arena_alloc(&code->arena, ((size_t)expressions + 1) * sizeof *code->script_names, 1);
+    code->entry_names = ta_growable_arena_alloc(&code->arena, ((size_t)expressions + 1) * sizeof *code->entry_names, 1);
+    code->entries = ta_growable_arena_alloc(&code->arena, (size_t)expressions + 1, 1);
     code->declare_names = ta_growable_arena_alloc(&code->arena, ((size_t)expressions + 1) * sizeof *code->declare_names, 1);
-    if (!scripts->variables || !scripts->sources || !scripts->exports || !code->script_names || !code->declare_names)
+    code->projections = ta_growable_arena_alloc(&code->arena, ((size_t)expressions + 1) * sizeof *code->projections, 8);
+    code->variable_slots = ta_growable_arena_alloc(&code->arena, ((size_t)expressions + 1) * sizeof *code->variable_slots, 8);
+    if (!scripts->variables || !scripts->sources || !scripts->exports || !code->entry_names || !code->entries ||
+        !code->declare_names || !code->projections || !code->variable_slots)
         return false;
-    for (uint32_t i = 0; i <= expressions; ++i) code->script_names[i][0] = code->declare_names[i][0] = 0;
+    for (uint32_t i = 0; i <= expressions; ++i) {
+        code->entry_names[i][0] = code->declare_names[i][0] = 0;
+        code->entries[i] = NO_ENTRY;
+        code->projections[i] = NULL;
+        code->variable_slots[i] = 0;
+    }
     for (uint32_t i = 0; i < expressions + 1; ++i) scripts->exports[i] = (ta_tinyscript_script){0};
     return true;
 }
@@ -737,8 +925,7 @@ static ta_status ta_adapter_attach(void *context, const ta_datamodel_chart *char
     code->states = ta_image_state_count(code->image, code->chart);
     code->expressions = ta_image_expression_count(code->image, code->chart);
     code->wasm = ta_adapter_region(datamodel, IMAGE_SPACE);
-    code->prepared = ta_adapter_region(datamodel, PREPARED_SPACE);
-    if (!parser.data || !code->wasm.data || !code->prepared.data || !ta_adapter_chart_tables(code, &scripts) ||
+    if (!parser.data || !code->wasm.data || !ta_adapter_chart_tables(code, &scripts) ||
         ta_tinyscript_compiler_init(parser, &compiler) != TA_TINYSCRIPT_OK)
         goto done;
     ta_adapter_module module = {code, &scripts, compiler, &source};
@@ -779,11 +966,15 @@ typedef struct {
     uint32_t count;
 } ta_adapter_call;
 
-static ta_tinyscript_status ta_adapter_run_status(ta_adapter_session *instance, const ta_adapter_call *call) {
-    ta_tinyscript_call_request request = {ta_adapter_text(call->name), call->slots, call->count};
-    ta_tinyscript_outcome result;
-    ta_tinyscript_status status = ta_tinyscript_call(instance->realm, &request);
+static ta_tinyscript_status ta_adapter_run_request(ta_adapter_session *instance, const ta_tinyscript_call_request *request) {
+    ta_tinyscript_step result;
+    ta_tinyscript_status status = ta_tinyscript_call(instance->realm, request);
     return status == TA_TINYSCRIPT_OK ? ta_tinyscript_run(instance->realm, FUEL, &result) : status;
+}
+
+static ta_tinyscript_status ta_adapter_run_status(ta_adapter_session *instance, const ta_adapter_call *call) {
+    return ta_adapter_run_request(instance, &(ta_tinyscript_call_request){
+        .name = ta_adapter_text(call->name), .slots = call->slots, .argument_count = call->count});
 }
 
 static int ta_adapter_run(ta_adapter_session *instance, const ta_adapter_call *call) {
@@ -798,7 +989,7 @@ static bool ta_adapter_run_jobs(ta_adapter_session *instance) {
     for (unsigned run = 0; run < JOB_RUNS; ++run) {
         ta_tinyscript_status status = ta_tinyscript_run_jobs(instance->realm);
         if (status == TA_TINYSCRIPT_DONE) return true;
-        ta_tinyscript_outcome result;
+        ta_tinyscript_step result;
         if (status != TA_TINYSCRIPT_OK || ta_tinyscript_run(instance->realm, FUEL, &result) != TA_TINYSCRIPT_DONE)
             return false;
     }
@@ -865,15 +1056,12 @@ static bool ta_adapter_ensure_dom(ta_adapter_session *instance) {
 
 static bool ta_adapter_import_payload(ta_adapter_session *instance, uint32_t slot, const ta_adapter_payload *message) {
     if (!message) return ta_tinyscript_write_slot(instance->realm, slot, NULL) == TA_TINYSCRIPT_OK;
-    if (ta_tinyscript_write_cbor_slot(instance->realm, &(ta_tinyscript_cbor_write){
-            .slot = slot, .message = {message->bytes, message->size}, .scratch = ta_adapter_scratch(instance)}) !=
+    if (ta_tinyscript_write_cbor_slot(instance->realm, slot, (ta_tinyscript_bytes){message->bytes, message->size}) !=
         TA_TINYSCRIPT_OK)
         return false;
     if (!message->dom_size) return true;
     const uint32_t args[] = {DOM, slot, DOM_METADATA};
-    return ta_adapter_ensure_dom(instance) && ta_tinyscript_write_cbor_slot(instance->realm, &(ta_tinyscript_cbor_write){
-               .slot = DOM_METADATA, .message = {message->bytes + message->size, message->dom_size},
-               .scratch = ta_adapter_scratch(instance)}) == TA_TINYSCRIPT_OK &&
+    return ta_adapter_ensure_dom(instance) && ta_tinyscript_write_cbor_slot(instance->realm, DOM_METADATA, (ta_tinyscript_bytes){message->bytes + message->size, message->dom_size}) == TA_TINYSCRIPT_OK &&
            ta_adapter_run(instance, &(ta_adapter_call){"unpackDocuments", args, 3}) &&
            ta_tinyscript_save_result(instance->realm, slot) == TA_TINYSCRIPT_OK;
 }
@@ -919,9 +1107,201 @@ static ta_payload ta_adapter_payload_new(ta_tinyscript_datamodel *datamodel, con
     return handle;
 }
 
+/* ---- a waiting event's data as scalars, without its _event ------------------------------------- */
+
+/* The largest integer CBOR gives the realm as a Number: a head of magnitude m and major type 0 or 1
+ * is m (or -1 - m) at most this less the major; anything larger is a BigInt. */
+static const uint64_t ta_adapter_safe_magnitude = UINT64_C(9007199254740991);
+
+/* A waiting event's data as the realm's import would read it: a map of text keys and scalars. A
+ * string's bytes are its UTF-8 until project decodes them. */
+typedef struct {
+    bool present; /* The event has data; without, _event.data is undefined. */
+    uint32_t count;
+    ta_bytes keys[PROJECTED_FIELDS];
+    ta_tinyscript_value values[PROJECTED_FIELDS];
+} ta_adapter_fields;
+
+/* The bytes of a big-endian number of `width` bytes at the reader's position, which it passes. */
+static bool ta_adapter_read_bytes(ta_bytes *input, size_t width, uint64_t *value) {
+    if (width > input->length) return false;
+    const uint8_t *at = input->pointer;
+    *value = 0;
+    for (size_t i = 0; i < width; ++i) *value = *value << 8 | at[i];
+    *input = (ta_bytes){at + width, input->length - width};
+    return true;
+}
+
+/* A CBOR head of `major` in its shortest form, as the realm's import requires one. */
+static bool ta_adapter_read_head(ta_bytes *input, unsigned major, uint64_t *value) {
+    static const uint64_t minimum[] = {24, 256, UINT64_C(65536), UINT64_C(4294967296)};
+    uint64_t head;
+    if (!ta_adapter_read_bytes(input, 1, &head) || head >> 5 != major) return false;
+    unsigned code = (unsigned)(head & 31);
+    if (code < 24) {
+        *value = code;
+        return true;
+    }
+    return code <= 27 && ta_adapter_read_bytes(input, (size_t)1 << (code - 24), value) && *value >= minimum[code - 24];
+}
+
+/* Text the realm takes: well-formed UTF-8, as its decoder reads it. */
+static bool ta_adapter_valid_text(ta_bytes text) {
+    uint8_t units[2 * PROJECTED_DATA_SPACE];
+    ta_tinyscript_buffer decoded = {units, sizeof units, 0};
+    return text.length <= PROJECTED_DATA_SPACE &&
+           ta_tinyscript_decode_utf8((ta_tinyscript_bytes){text.pointer, text.length}, &decoded) == TA_TINYSCRIPT_OK;
+}
+
+static double ta_adapter_double_of(uint64_t bits) {
+    double number;
+    ta_adapter_copy(&number, &bits, sizeof number);
+    return number;
+}
+
+/* A half-precision float's value, exact in a double. */
+static double ta_adapter_half(uint64_t bits) {
+    unsigned exponent = (unsigned)(bits >> 10 & 31), fraction = (unsigned)(bits & 1023);
+    double number;
+    if (exponent == 31) number = ta_adapter_double_of(fraction ? UINT64_C(0x7ff8000000000000) : UINT64_C(0x7ff0000000000000));
+    else {
+        number = exponent ? 1024.0 + fraction : (double)fraction;
+        for (unsigned i = exponent ? exponent : 1; i < 25; ++i) number /= 2;
+        for (unsigned i = 25; i < exponent; ++i) number *= 2;
+    }
+    return bits & 0x8000 ? -number : number;
+}
+
+/* A scalar the realm imports as a primitive: a Number (an integer within the safe range, or a
+ * float of any width, -0.0 kept), a boolean, null, undefined, or a string. Anything else (a BigInt,
+ * bytes, a tag, an array, a map, another simple value) is refused. */
+static bool ta_adapter_read_scalar(ta_bytes *input, ta_tinyscript_value *value) {
+    if (!input->length) return false;
+    uint8_t head = *(const uint8_t *)input->pointer;
+    unsigned major = head >> 5;
+    uint64_t number;
+    if (major == CBOR_UNSIGNED || major == CBOR_NEGATIVE) {
+        if (!ta_adapter_read_head(input, major, &number) || number > ta_adapter_safe_magnitude - major) return false;
+        *value = (ta_tinyscript_value){.kind = TA_TINYSCRIPT_NUMBER_VALUE, .number = major ? -1.0 - (double)number : (double)number};
+        return true;
+    }
+    if (major == CBOR_TEXT_MAJOR) {
+        if (!ta_adapter_read_head(input, major, &number) || number > input->length) return false;
+        ta_bytes text = {input->pointer, (size_t)number};
+        *input = (ta_bytes){(const uint8_t *)input->pointer + text.length, input->length - text.length};
+        *value = (ta_tinyscript_value){.kind = TA_TINYSCRIPT_STRING_VALUE, .bytes = {text.pointer, text.length}};
+        return ta_adapter_valid_text(text);
+    }
+    if (head >= CBOR_FALSE_BYTE && head <= CBOR_UNDEFINED_BYTE) {
+        static const ta_tinyscript_value_kind kinds[] = {TA_TINYSCRIPT_BOOLEAN_VALUE, TA_TINYSCRIPT_BOOLEAN_VALUE,
+                                                         TA_TINYSCRIPT_NULL_VALUE, TA_TINYSCRIPT_UNDEFINED_VALUE};
+        *value = (ta_tinyscript_value){.kind = kinds[head - CBOR_FALSE_BYTE], .number = head == CBOR_TRUE_BYTE};
+        *input = (ta_bytes){(const uint8_t *)input->pointer + 1, input->length - 1};
+        return true;
+    }
+    if (head < CBOR_HALF_BYTE || head > CBOR_DOUBLE_BYTE) return false;
+    *input = (ta_bytes){(const uint8_t *)input->pointer + 1, input->length - 1};
+    if (!ta_adapter_read_bytes(input, (size_t)1 << (head - CBOR_HALF_BYTE + 1), &number)) return false;
+    float single;
+    uint32_t single_bits = (uint32_t)number;
+    ta_adapter_copy(&single, &single_bits, sizeof single);
+    double read = head == CBOR_HALF_BYTE ? ta_adapter_half(number) : head == CBOR_SINGLE_BYTE ? (double)single
+                                                                                              : ta_adapter_double_of(number);
+    *value = (ta_tinyscript_value){.kind = TA_TINYSCRIPT_NUMBER_VALUE, .number = read};
+    return true;
+}
+
+/* The waiting event's data, when the realm would import it as a flat object of scalars: a map of at
+ * most PROJECTED_FIELDS distinct keys, each well-formed text, and scalar values, in at most PROJECTED_DATA_SPACE bytes with nothing after it. False
+ * for anything else: the event is then made, and its import refuses what the realm would refuse. */
+static bool ta_adapter_pending_fields(const ta_adapter_session *instance, ta_adapter_fields *fields) {
+    fields->count = 0;
+    fields->present = instance->pending_data != 0;
+    if (!fields->present) return true;
+    const ta_adapter_payload *message = ta_adapter_payload_of(ta_adapter_of(instance), instance->pending_data);
+    if (!message || message->dom_size || message->size > PROJECTED_DATA_SPACE) return false;
+    ta_bytes input = {message->bytes, message->size};
+    uint64_t count, length;
+    if (!ta_adapter_read_head(&input, CBOR_MAP_MAJOR, &count) || count > PROJECTED_FIELDS) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!ta_adapter_read_head(&input, CBOR_TEXT_MAJOR, &length) || length > input.length) return false;
+        ta_bytes key = {input.pointer, (size_t)length};
+        input = (ta_bytes){(const uint8_t *)input.pointer + key.length, input.length - key.length};
+        if (!ta_adapter_valid_text(key)) return false;
+        /* Well-formed UTF-8 is one string's only spelling: equal strings are equal bytes. */
+        for (uint32_t j = 0; j < i; ++j)
+            if (fields->keys[j].length == key.length && ta_adapter_equal(fields->keys[j].pointer, key.pointer, key.length))
+                return false;
+        fields->keys[i] = key;
+        if (!ta_adapter_read_scalar(&input, &fields->values[i])) return false;
+        fields->count = i + 1;
+    }
+    return input.length == 0;
+}
+
+/* The arguments of an expression's $tsF for the waiting event: its name id, its type, and the
+ * fields the expression reads, each of which the data must hold as its own; a string decoded into
+ * the datamodel's text, which the call copies. False when the event must be made instead. */
+static bool ta_adapter_project(const ta_adapter_session *instance, const ta_adapter_projection *projection,
+                               ta_tinyscript_value *values) {
+    ta_adapter_fields fields;
+    if (!ta_adapter_pending_fields(instance, &fields) || (projection->count && !fields.present)) return false;
+    values[0] = (ta_tinyscript_value){.kind = TA_TINYSCRIPT_NUMBER_VALUE, .number = instance->pending_name};
+    values[1] = (ta_tinyscript_value){.kind = TA_TINYSCRIPT_NUMBER_VALUE, .number = instance->pending_type};
+    ta_adapter_output *units = &ta_adapter_of(instance)->text;
+    units->length = 0;
+    if (projection->count && !ta_adapter_reserve(units, 2 * PROJECTED_DATA_SPACE)) return false;
+    for (uint32_t k = 0; k < projection->count; ++k) {
+        ta_string_view field = projection->fields[k];
+        uint32_t j = 0;
+        while (j < fields.count && !(fields.keys[j].length == field.length &&
+                                     ta_adapter_equal(fields.keys[j].pointer, field.pointer, field.length)))
+            ++j;
+        if (j == fields.count) return false; /* What it would read is not the data's own. */
+        ta_tinyscript_value value = fields.values[j];
+        if (value.kind == TA_TINYSCRIPT_STRING_VALUE) {
+            ta_tinyscript_buffer decoded = {units->data + units->length, units->capacity - units->length, 0};
+            if (ta_tinyscript_decode_utf8(value.bytes, &decoded) != TA_TINYSCRIPT_OK) return false;
+            value.bytes = (ta_tinyscript_bytes){decoded.data, decoded.length};
+            units->length += decoded.length;
+        }
+        values[2 + k] = value;
+    }
+    return true;
+}
+
+/* The waiting event's _event made in the session's realm, as event would make it, its data's
+ * payload released. The slots it takes are none a call holds across an evaluation: EVENT_DATA,
+ * DOM_WIRE and RAW (which import_payload fills first, for a document's metadata). */
+static bool ta_adapter_materialize_event(ta_adapter_session *instance) {
+    if (!instance->event_pending) return true;
+    ta_tinyscript_datamodel *datamodel = ta_adapter_of(instance);
+    ta_payload data = instance->pending_data;
+    instance->event_pending = false;
+    instance->pending_data = 0;
+    const uint32_t slots[] = {DOM_WIRE, RAW, EVENT_DATA};
+    ta_tinyscript_value name = {.kind = TA_TINYSCRIPT_NUMBER_VALUE, .number = instance->pending_name};
+    ta_tinyscript_value type = {.kind = TA_TINYSCRIPT_NUMBER_VALUE, .number = instance->pending_type};
+    bool made = ta_adapter_import_payload(instance, EVENT_DATA, ta_adapter_payload_of(datamodel, data)) &&
+                ta_tinyscript_write_slot(instance->realm, DOM_WIRE, &name) == TA_TINYSCRIPT_OK &&
+                ta_tinyscript_write_slot(instance->realm, RAW, &type) == TA_TINYSCRIPT_OK &&
+                ta_adapter_run(instance, &(ta_adapter_call){"eventShort", slots, 3}) &&
+                ta_tinyscript_save_result(instance->realm, EVENT) == TA_TINYSCRIPT_OK;
+    ta_adapter_release(datamodel, data);
+    return made;
+}
+
+/* A waiting event no code read: its data's payload goes back. */
+static void ta_adapter_drop_event(ta_adapter_session *instance) {
+    if (instance->event_pending) ta_adapter_release(ta_adapter_of(instance), instance->pending_data);
+    instance->event_pending = false;
+    instance->pending_data = 0;
+}
+
 static void ta_adapter_instance_close(ta_adapter_session *instance) {
     ta_tinyscript_datamodel *datamodel = ta_adapter_of(instance);
-    if (instance->realm) ta_tinyscript_close_realm(instance->realm);
+    ta_adapter_drop_event(instance);
+    if (instance->realm) ta_tinyscript_session_close(instance->realm);
     ta_adapter_give_back(datamodel, instance->old_variables, instance->old_size);
     ta_adapter_give_back(datamodel, instance->membership, instance->code->uses_in ? instance->code->states : 0);
     ta_adapter_give_back(datamodel, instance, sizeof *instance);
@@ -935,9 +1315,9 @@ static ta_adapter_session *ta_adapter_instance_open(ta_adapter_chart *code, cons
     instance->code = code;
     if (code->uses_in) instance->membership = ta_adapter_zeroed(datamodel, code->states);
     if ((code->uses_in && code->states && !instance->membership) ||
-        ta_tinyscript_open_realm(&(ta_tinyscript_realm_request){
-            .module = code->module, .workspace = {NULL, REALM_SPACE, 0}, .slot_count = code->slot_count,
-            .executor = datamodel->executor, .host_protocol = 2}, &instance->realm) != TA_TINYSCRIPT_OK ||
+        ta_tinyscript_session_open(&(ta_tinyscript_session_request){
+            .program = code->module, .engine = datamodel->executor, .workspace = {NULL, REALM_SPACE, 0},
+            .slot_count = code->slot_count}, &instance->realm) != TA_TINYSCRIPT_OK ||
         !(system ? ta_adapter_initialize_system(instance, system) : ta_adapter_initialize_membership(instance))) {
         ta_adapter_instance_close(instance);
         return NULL;
@@ -1119,8 +1499,7 @@ static ta_status ta_adapter_read_xml(ta_adapter_session *instance, ta_string_vie
     if (status == TA_OK) status = ta_cbor_writer_bytes(&writer, &wire);
     const uint32_t args[] = {DOM, DOM_WIRE};
     if (status == TA_OK && (!ta_adapter_ensure_dom(instance) ||
-        ta_tinyscript_write_cbor_slot(instance->realm, &(ta_tinyscript_cbor_write){
-            .slot = DOM_WIRE, .message = {wire.pointer, wire.length}, .scratch = ta_adapter_scratch(instance)}) !=
+        ta_tinyscript_write_cbor_slot(instance->realm, DOM_WIRE, (ta_tinyscript_bytes){wire.pointer, wire.length}) !=
             TA_TINYSCRIPT_OK ||
         !ta_adapter_run(instance, &(ta_adapter_call){"readDocument", args, 2}))) status = TA_ERROR_EXECUTION;
     ta_cbor_writer_free(&writer);
@@ -1182,15 +1561,36 @@ static ta_status ta_adapter_evaluate(const ta_datamodel_call *call, uint32_t id,
                        (!ta_adapter_identifier(expr.source) || ta_adapter_protected_location(expr.source)))))
             return TA_ERROR_EXECUTION;
     }
+    const ta_adapter_chart *code = instance->code;
+    uint8_t entry = id < code->expressions ? code->entries[id] : NO_ENTRY;
+    /* An expression that reads only scalars of a waiting event takes them as its $tsF's arguments,
+     * and the event goes on waiting: no _event is made. */
+    ta_tinyscript_value projected[2 + PROJECTED_FIELDS];
+    const ta_adapter_projection *projection = NULL;
+    if ((entry & READS_EVENT) && !write && instance->event_pending && code->projections[id] &&
+        ta_adapter_project(instance, code->projections[id], projected))
+        projection = code->projections[id];
+    else if ((entry & READS_EVENT) && !ta_adapter_materialize_event(instance)) {
+        ++stats->errors;
+        return TA_ERROR_EXECUTION;
+    }
+    entry = (uint8_t)(entry & ENTRY_KIND);
     ++stats->evaluations;
-    ta_tinyscript_value number = {.kind = TA_TINYSCRIPT_NUMBER_VALUE, .number = id};
-    const uint32_t slots[] = {EXPRESSION, VALUE};
     if (ta_adapter_refresh_states(instance, call->environment)) {
-        ta_tinyscript_status status = TA_TINYSCRIPT_INVALID;
-        if (!write && id < instance->code->expressions && instance->code->script_names[id][0])
-            status = ta_adapter_run_status(instance, &(ta_adapter_call){instance->code->script_names[id], NULL, 0});
-        else if (ta_tinyscript_write_slot(instance->realm, EXPRESSION, &number) == TA_TINYSCRIPT_OK)
-            status = ta_adapter_run_status(instance, &(ta_adapter_call){write ? "write" : "read", slots, write ? 2u : 1u});
+        /* The expression's own export: its read, a location's write with the value, or a script. An
+         * expression without that entry throws, as a TypeError would. */
+        ta_tinyscript_status status = TA_TINYSCRIPT_THROWN;
+        if (write ? entry == LOCATION_ENTRY : entry != NO_ENTRY) {
+            char name[NAME_SPACE];
+            if (write) ta_adapter_entry_name(name, "$tsW", id);
+            if (projection) ta_adapter_entry_name(name, "$tsF", id);
+            const uint32_t value = VALUE;
+            status = projection
+                ? ta_adapter_run_request(instance, &(ta_tinyscript_call_request){
+                      .name = ta_adapter_text(name), .values = projected, .argument_count = 2 + projection->count})
+                : ta_adapter_run_status(instance, &(ta_adapter_call){write ? name : code->entry_names[id],
+                                                                      write ? &value : NULL, write ? 1u : 0u});
+        }
         if (status == TA_TINYSCRIPT_DONE) return TA_OK;
         if (status == TA_TINYSCRIPT_THROWN) {
             /* The processor queues error.execution. The chart decides how to
@@ -1205,10 +1605,40 @@ static ta_status ta_adapter_evaluate(const ta_datamodel_call *call, uint32_t id,
 
 static ta_status ta_adapter_assign(const ta_datamodel_call *call, ta_expression location, ta_expression expr) {
     ta_adapter_session *instance = ta_adapter_instance_of(call);
-    if (ta_adapter_evaluate(call, expr, 0) != TA_OK ||
-        ta_tinyscript_save_result(instance->realm, VALUE) != TA_TINYSCRIPT_OK)
-        return TA_ERROR_EXECUTION;
+    uint32_t slot = location < instance->code->expressions ? instance->code->variable_slots[location] : 0;
+    if (ta_adapter_evaluate(call, expr, 0) != TA_OK) return TA_ERROR_EXECUTION;
+    if (slot) {
+        /* A chart variable named alone is its slot, which $tsW would write without a check that can
+         * throw: the value goes there, and the write counts as the evaluation it replaces. */
+        ++((ta_tinyscript_datamodel *)call->datamodel)->observation.evaluations;
+        return ta_tinyscript_save_result(instance->realm, slot) == TA_TINYSCRIPT_OK ? TA_OK : TA_ERROR_EXECUTION;
+    }
+    if (ta_tinyscript_save_result(instance->realm, VALUE) != TA_TINYSCRIPT_OK) return TA_ERROR_EXECUTION;
     return ta_adapter_evaluate(call, location, 1);
+}
+
+/* A value expression that is a literal a slot takes as it is, with nothing to run and nothing to
+ * allocate: undefined, null, true, false, or a decimal integer of at most 15 digits (exact as a
+ * double), around spaces. */
+static bool ta_adapter_literal(ta_string_view s, ta_tinyscript_value *value) {
+    while (s.length && ta_adapter_contains(" \t\n\r", *s.pointer)) ++s.pointer, --s.length;
+    while (s.length && ta_adapter_contains(" \t\n\r", s.pointer[s.length - 1])) --s.length;
+    static const char *const words[] = {"undefined", "null", "true", "false"};
+    static const ta_tinyscript_value_kind kinds[] = {TA_TINYSCRIPT_UNDEFINED_VALUE, TA_TINYSCRIPT_NULL_VALUE,
+                                                     TA_TINYSCRIPT_BOOLEAN_VALUE, TA_TINYSCRIPT_BOOLEAN_VALUE};
+    for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i)
+        if (ta_adapter_same(s, words[i])) {
+            *value = (ta_tinyscript_value){.kind = kinds[i], .number = i == 2};
+            return true;
+        }
+    if (!s.length || s.length > 15 || (s.length > 1 && s.pointer[0] == '0')) return false;
+    double number = 0;
+    for (uint32_t i = 0; i < s.length; ++i) {
+        if (s.pointer[i] < '0' || s.pointer[i] > '9') return false;
+        number = number * 10 + (s.pointer[i] - '0');
+    }
+    *value = (ta_tinyscript_value){.kind = TA_TINYSCRIPT_NUMBER_VALUE, .number = number};
+    return true;
 }
 
 static ta_status ta_adapter_initialize(const ta_datamodel_call *call, uint32_t i) {
@@ -1232,7 +1662,14 @@ static ta_status ta_adapter_initialize(const ta_datamodel_call *call, uint32_t i
         }
     }
     if (data.expression == TA_NIL) return TA_OK;
-    /* <data> i is the chart's variable in slot VARIABLE_BASE + i (write_module). */
+    /* <data> i is the chart's variable in slot VARIABLE_BASE + i (write_module). A literal the slot
+     * holds as it is goes there without a call. */
+    ta_expression_info expr;
+    ta_tinyscript_value literal;
+    if (ta_image_expression(code->image, (ta_chart_item){code->chart, data.expression}, &expr) == TA_OK &&
+        expr.kind == TA_EXPRESSION_VALUE && ta_adapter_literal(expr.source, &literal))
+        return ta_tinyscript_write_slot(instance->realm, VARIABLE_BASE + i, &literal) == TA_TINYSCRIPT_OK ? TA_OK
+                                                                                                    : TA_ERROR_EXECUTION;
     if (ta_adapter_evaluate(call, data.expression, 0) != TA_OK) return TA_ERROR_EXECUTION;
     return ta_tinyscript_save_result(instance->realm, VARIABLE_BASE + i) == TA_TINYSCRIPT_OK ? TA_OK : TA_ERROR_EXECUTION;
 }
@@ -1275,6 +1712,20 @@ static ta_status ta_adapter_bind_event(const ta_datamodel_call *call, const ta_e
     ta_string_view known = ta_image_event_name(instance->code->image, event->name_id);
     bool literal = ta_adapter_event_literal(event->name) && known.length == event->name.length &&
                    ta_adapter_equal(known.pointer, event->name.pointer, known.length);
+    /* An event with an image name and none of the fields a peer gives waits until code that can
+     * read _event runs (materialize_event); a chart whose code can read it unnamed makes it now. */
+    ta_adapter_drop_event(instance);
+    if (literal && !event->sendid.length && !event->origin.length && !event->origintype.length &&
+        !event->invokeid.length && !event->raw.length) {
+        ta_adapter_retain(call->datamodel, event->data);
+        instance->pending_data = event->data;
+        instance->pending_name = event->name_id;
+        instance->pending_type = (uint8_t)(event->type & 3u);
+        instance->event_pending = true;
+        if (instance->code->event_dynamic && !ta_adapter_materialize_event(instance)) return TA_ERROR_EXECUTION;
+        instance->has_event = true;
+        return TA_OK;
+    }
     ta_tinyscript_value name_id = {.kind = TA_TINYSCRIPT_NUMBER_VALUE, .number = event->name_id};
     ta_tinyscript_value type = {.kind = TA_TINYSCRIPT_NUMBER_VALUE, .number = event->type};
     /* The data first: its documents' metadata takes a slot a field takes after it. */
@@ -1422,18 +1873,27 @@ static ta_status ta_adapter_capture(const ta_datamodel_call *call, const ta_data
      * payload of exactly their size. */
     ta_tinyscript_datamodel *datamodel = call->datamodel;
     ta_adapter_output *out = &datamodel->output;
-    for (size_t capacity = 128; capacity <= REALM_SPACE; capacity *= 2) {
+    /* A short output's LIMIT says the size each part needs: the value, then its side table, each
+     * read again once with that much room. LIMIT with no size is the engine's scratch. */
+    size_t capacity = 128;
+    for (unsigned tries = 0; tries < 3 && capacity <= REALM_SPACE; ++tries) {
         out->length = 0;
         if (!ta_adapter_reserve(out, capacity)) return TA_ERROR_NO_MEMORY;
         ta_tinyscript_buffer bytes = {out->data, out->capacity, 0};
         ta_tinyscript_status status =
-            ta_tinyscript_read_cbor_slot(instance->realm,
-                &(ta_tinyscript_cbor_read){.slot = CAPTURE, .scratch = ta_adapter_scratch(instance)}, &bytes);
+            ta_tinyscript_read_cbor_slot(instance->realm, CAPTURE, &bytes);
+        if (status == TA_TINYSCRIPT_LIMIT && bytes.length > bytes.capacity) {
+            capacity = bytes.length;
+            continue;
+        }
         size_t dom_size = 0;
         if (status == TA_TINYSCRIPT_OK && instance->has_dom) {
             ta_tinyscript_buffer meta = {out->data + bytes.length, out->capacity - bytes.length, 0};
-            status = ta_tinyscript_read_cbor_slot(instance->realm,
-                &(ta_tinyscript_cbor_read){.slot = DOM_METADATA, .scratch = ta_adapter_scratch(instance)}, &meta);
+            status = ta_tinyscript_read_cbor_slot(instance->realm, DOM_METADATA, &meta);
+            if (status == TA_TINYSCRIPT_LIMIT && meta.length > meta.capacity) {
+                capacity = bytes.length + meta.length;
+                continue;
+            }
             /* The empty CBOR array has a one-byte encoding. Its side table
              * adds nothing to a plain payload, even in a realm that read XML. */
             if (meta.length > 1) dom_size = meta.length;
@@ -1459,7 +1919,7 @@ static ta_status ta_adapter_capture(const ta_datamodel_call *call, const ta_data
             ta_tinyscript_write_slot(instance->realm, DOM_METADATA, NULL);
             return TA_OK;
         }
-        if (status != TA_TINYSCRIPT_LIMIT) return TA_ERROR_UNSUPPORTED;
+        return status == TA_TINYSCRIPT_LIMIT ? TA_ERROR_NO_MEMORY : TA_ERROR_UNSUPPORTED;
     }
     return TA_ERROR_NO_MEMORY;
 }
@@ -1474,9 +1934,7 @@ static ta_status ta_adapter_capture(const ta_datamodel_call *call, const ta_data
  * function, a promise, an XML document) refuses the session, naming the variable. A function a
  * chart-level script declares is not stored: its declare entry makes it again on the wake. */
 
-enum { BLOB_FORMAT = 1, CBOR_UNSIGNED = 0, CBOR_TEXT_MAJOR = 3, CBOR_ARRAY_MAJOR = 4, CBOR_MAP_MAJOR = 5,
-       CBOR_BYTES_MAJOR = 2, CBOR_NULL_BYTE = 0xf6, MAX_VALUE_BYTES = 64 * 1024 * 1024,
-       GLOBAL_PARTS = 4 /* "g", "l", "a", "d" */ };
+enum { BLOB_FORMAT = 1, MAX_VALUE_BYTES = 64 * 1024 * 1024, GLOBAL_PARTS = 4 /* "g", "l", "a", "d" */ };
 
 /* A CBOR head of `major` and `value` in its shortest form. */
 typedef struct {
@@ -1507,18 +1965,17 @@ static void ta_adapter_output_text(ta_adapter_output *out, ta_string_view text_v
     ta_adapter_bytes(out, (ta_bytes){(const uint8_t *)text_value.pointer, text_value.length});
 }
 
-/* A slot's value appended to out; LIMIT when it needs more than MAX_VALUE_BYTES. */
+/* A slot's value appended to out; LIMIT when it needs more than MAX_VALUE_BYTES or the engine's
+ * scratch is short. A short output's LIMIT says the size the value needs, so one retry reads it. */
 static ta_tinyscript_status ta_adapter_output_slot(ta_adapter_output *out, ta_adapter_session *instance, uint32_t slot) {
-    for (size_t room = 256; room <= MAX_VALUE_BYTES; room *= 2) {
+    size_t room = 256;
+    for (unsigned tries = 0; tries < 2; ++tries) {
         if (!ta_adapter_reserve(out, room)) return TA_TINYSCRIPT_LIMIT;
         ta_tinyscript_buffer bytes = {out->data + out->length, out->capacity - out->length, 0};
-        ta_tinyscript_status status = ta_tinyscript_read_cbor_slot(instance->realm,
-            &(ta_tinyscript_cbor_read){.slot = slot, .scratch = ta_adapter_scratch(instance)}, &bytes);
-        if (status == TA_TINYSCRIPT_OK) {
-            out->length += bytes.length;
-            return status;
-        }
-        if (status != TA_TINYSCRIPT_LIMIT) return status;
+        ta_tinyscript_status status = ta_tinyscript_read_cbor_slot(instance->realm, slot, &bytes);
+        if (status == TA_TINYSCRIPT_OK) out->length += bytes.length;
+        if (status != TA_TINYSCRIPT_LIMIT || bytes.length <= bytes.capacity || bytes.length > MAX_VALUE_BYTES) return status;
+        room = bytes.length;
     }
     return TA_TINYSCRIPT_LIMIT;
 }
@@ -1545,8 +2002,7 @@ static bool ta_adapter_holds_document(ta_adapter_session *instance, uint32_t slo
         return false;
     uint8_t empty[1];
     ta_tinyscript_buffer side = {empty, sizeof empty, 0};
-    return ta_tinyscript_read_cbor_slot(instance->realm,
-               &(ta_tinyscript_cbor_read){.slot = DOM_METADATA, .scratch = ta_adapter_scratch(instance)}, &side) ==
+    return ta_tinyscript_read_cbor_slot(instance->realm, DOM_METADATA, &side) ==
            TA_TINYSCRIPT_LIMIT;
 }
 
@@ -1579,11 +2035,11 @@ static ta_status ta_adapter_output_globals(ta_tinyscript_datamodel *datamodel, t
     ta_adapter_output *out = &datamodel->output;
     uint8_t name[128];
     ta_tinyscript_buffer refused = {name, sizeof name, 0};
-    for (size_t room = 256; room <= MAX_VALUE_BYTES; room *= 2) {
+    size_t room = 256;
+    for (unsigned tries = 0; tries < 2; ++tries) {
         if (!ta_adapter_reserve(out, room)) return TA_ERROR_NO_MEMORY;
         ta_tinyscript_buffer bytes = {out->data + out->length, out->capacity - out->length, 0};
-        ta_tinyscript_status status = ta_tinyscript_read_globals(instance->realm,
-            &(ta_tinyscript_globals_read){.scratch = ta_adapter_scratch(instance), .refused = &refused}, &bytes);
+        ta_tinyscript_status status = ta_tinyscript_read_globals(instance->realm, &bytes, &refused);
         if (status == TA_TINYSCRIPT_OK) {
             if (!bytes.length || bytes.data[0] < (CBOR_MAP_MAJOR << 5 | 2) || bytes.data[0] > (CBOR_MAP_MAJOR << 5 | GLOBAL_PARTS))
                 return TA_ERROR_INVALID;
@@ -1602,13 +2058,80 @@ static ta_status ta_adapter_output_globals(ta_tinyscript_datamodel *datamodel, t
             return TA_ERROR_UNSUPPORTED;
         }
         if (status != TA_TINYSCRIPT_LIMIT) return TA_ERROR_INVALID;
+        /* A short output's LIMIT says the size the map needs; 0 is the engine's scratch. */
+        if (bytes.length <= bytes.capacity || bytes.length > MAX_VALUE_BYTES) break;
+        room = bytes.length;
     }
     return TA_ERROR_UNSUPPORTED;
+}
+
+/* A scalar as the realm's export writes it: a Number that is a safe integer other than -0 as an
+ * integer, any other as a double (NaN as one NaN); a string as its UTF-8, which is the payload's. */
+static void ta_adapter_output_scalar(ta_adapter_output *out, const ta_tinyscript_value *value) {
+    if (value->kind == TA_TINYSCRIPT_STRING_VALUE) {
+        ta_adapter_output_head(out, (ta_adapter_head){CBOR_TEXT_MAJOR, value->bytes.length});
+        ta_adapter_bytes(out, (ta_bytes){value->bytes.data, value->bytes.length});
+        return;
+    }
+    if (value->kind != TA_TINYSCRIPT_NUMBER_VALUE) {
+        uint8_t simple = value->kind == TA_TINYSCRIPT_BOOLEAN_VALUE ? (value->number != 0 ? CBOR_TRUE_BYTE : CBOR_FALSE_BYTE)
+                         : value->kind == TA_TINYSCRIPT_NULL_VALUE ? CBOR_NULL_BYTE : CBOR_UNDEFINED_BYTE;
+        ta_adapter_bytes(out, (ta_bytes){&simple, 1});
+        return;
+    }
+    double number = value->number;
+    uint64_t bits;
+    ta_adapter_copy(&bits, &number, sizeof bits);
+    double safe = (double)ta_adapter_safe_magnitude;
+    if (number >= -safe && number <= safe && (double)(int64_t)number == number && bits != UINT64_C(1) << 63) {
+        ta_adapter_output_head(out, number < 0 ? (ta_adapter_head){CBOR_NEGATIVE, (uint64_t)(-1.0 - number)}
+                                               : (ta_adapter_head){CBOR_UNSIGNED, (uint64_t)number});
+        return;
+    }
+    if ((bits & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000)) bits = UINT64_C(0x7ff8000000000000);
+    uint8_t bytes[9] = {CBOR_DOUBLE_BYTE};
+    for (unsigned i = 0; i < 8; ++i) bytes[8 - i] = (uint8_t)(bits >> (8 * i));
+    ta_adapter_bytes(out, (ta_bytes){bytes, sizeof bytes});
+}
+
+/* A waiting event's _event appended as the realm's export of eventShort's object writes it, without
+ * making it: {name, type, sendid, origin, origintype, invokeid, raw (each undefined), data}. Only an
+ * event whose data pending_fields reads; any other is made and written from the realm. */
+static void ta_adapter_output_pending(ta_adapter_output *out, const ta_adapter_session *instance,
+                                      const ta_adapter_fields *fields) {
+    static const char *const types[] = {"platform", "internal", "external"};
+    static const char *const absent[] = {"sendid", "origin", "origintype", "invokeid", "raw"};
+    static const uint8_t undefined_byte = CBOR_UNDEFINED_BYTE;
+    ta_adapter_output_head(out, (ta_adapter_head){CBOR_MAP_MAJOR, 8});
+    ta_adapter_output_text(out, ta_string("name"));
+    ta_adapter_output_text(out, ta_image_event_name(instance->code->image, instance->pending_name));
+    ta_adapter_output_text(out, ta_string("type"));
+    ta_adapter_output_text(out, ta_string(types[instance->pending_type < 2 ? instance->pending_type : 2]));
+    for (unsigned i = 0; i < sizeof absent / sizeof absent[0]; ++i) {
+        ta_adapter_output_text(out, ta_string(absent[i]));
+        ta_adapter_bytes(out, (ta_bytes){&undefined_byte, 1});
+    }
+    ta_adapter_output_text(out, ta_string("data"));
+    if (!fields->present) {
+        ta_adapter_bytes(out, (ta_bytes){&undefined_byte, 1});
+        return;
+    }
+    ta_adapter_output_head(out, (ta_adapter_head){CBOR_MAP_MAJOR, fields->count});
+    for (uint32_t i = 0; i < fields->count; ++i) {
+        ta_adapter_output_head(out, (ta_adapter_head){CBOR_TEXT_MAJOR, fields->keys[i].length});
+        ta_adapter_bytes(out, fields->keys[i]);
+        ta_adapter_output_scalar(out, &fields->values[i]);
+    }
 }
 
 /* The session's blob appended to the output. */
 static ta_status ta_adapter_output_session(ta_tinyscript_datamodel *datamodel, ta_adapter_session *instance) {
     ta_adapter_chart *code = instance->code;
+    /* A blob stores _event as the realm's value. A waiting event of scalar data is written as that
+     * value without being made, so a snapshot of many sessions makes none; any other is made first. */
+    ta_adapter_fields fields;
+    bool pending = instance->event_pending && ta_adapter_pending_fields(instance, &fields);
+    if (!pending && !ta_adapter_materialize_event(instance)) return TA_ERROR_EXECUTION;
     ta_adapter_output *out = &datamodel->output;
     ta_adapter_output_head(out, (ta_adapter_head){CBOR_ARRAY_MAJOR, 4});
     ta_adapter_output_head(out, (ta_adapter_head){CBOR_UNSIGNED, BLOB_FORMAT});
@@ -1625,7 +2148,8 @@ static ta_status ta_adapter_output_session(ta_tinyscript_datamodel *datamodel, t
     }
     if (status == TA_OK && instance->has_event) {
         ta_adapter_output_text(out, ta_string("e"));
-        status = ta_adapter_output_variable(datamodel, instance, (ta_adapter_stored){ta_string("_event"), EVENT});
+        if (pending) ta_adapter_output_pending(out, instance, &fields);
+        else status = ta_adapter_output_variable(datamodel, instance, (ta_adapter_stored){ta_string("_event"), EVENT});
     }
     if (status == TA_OK && instance->has_initial_data) {
         ta_adapter_output_text(out, ta_string("i"));
@@ -1707,8 +2231,7 @@ static bool ta_adapter_read_blob(ta_bytes bytes, ta_adapter_blob *blob) {
 }
 
 static bool ta_adapter_write_value(ta_adapter_session *instance, uint32_t slot, ta_bytes value) {
-    return ta_tinyscript_write_cbor_slot(instance->realm, &(ta_tinyscript_cbor_write){
-               .slot = slot, .message = {value.pointer, value.length}, .scratch = ta_adapter_scratch(instance)}) ==
+    return ta_tinyscript_write_cbor_slot(instance->realm, slot, (ta_tinyscript_bytes){value.pointer, value.length}) ==
            TA_TINYSCRIPT_OK;
 }
 
@@ -1741,8 +2264,7 @@ static ta_status ta_adapter_restore_globals(ta_adapter_session *instance, const 
         ta_adapter_copy(at + 2, parts[i].pointer, parts[i].length);
         at += 2 + parts[i].length;
     }
-    ta_tinyscript_status status = ta_tinyscript_write_globals(instance->realm, &(ta_tinyscript_globals_write){
-        .message = {message, size}, .scratch = ta_adapter_scratch(instance)});
+    ta_tinyscript_status status = ta_tinyscript_write_globals(instance->realm, (ta_tinyscript_bytes){message, size});
     return status == TA_TINYSCRIPT_OK ? TA_OK : TA_ERROR_INVALID;
 }
 
@@ -1769,10 +2291,11 @@ static ta_status ta_adapter_apply_blob(ta_adapter_session *instance, const ta_ad
     ta_status status = ta_adapter_restore_globals(instance, blob);
     if (status != TA_OK) return status;
     if (blob->hash != code->hash || blob->chart != code->chart) {
-        if (!(instance->old_variables = ta_adapter_alloc(ta_adapter_of(instance), blob->variables.length)))
+        if (blob->variables.length > UINT32_MAX ||
+            !(instance->old_variables = ta_adapter_alloc(ta_adapter_of(instance), blob->variables.length)))
             return TA_ERROR_NO_MEMORY;
         ta_adapter_copy(instance->old_variables, blob->variables.pointer, blob->variables.length);
-        instance->old_size = blob->variables.length;
+        instance->old_size = (uint32_t)blob->variables.length;
     }
     if (blob->event.length) {
         if (!ta_adapter_write_value(instance, EVENT, blob->event)) return TA_ERROR_INVALID;
@@ -2078,9 +2601,8 @@ static void ta_adapter_close(ta_tinyscript_datamodel *datamodel) {
     }
     ta_table_free(&datamodel->sessions);
     ta_table_free(&datamodel->payloads);
-    if (datamodel->executor) ta_tinyscript_close_executor(datamodel->executor);
+    if (datamodel->executor) ta_tinyscript_engine_close(datamodel->executor);
     ta_adapter_give_back(datamodel, datamodel->executor_memory.data, datamodel->executor_memory.capacity);
-    ta_adapter_give_back(datamodel, datamodel->scratch.data, datamodel->scratch.capacity);
     ta_adapter_give_back(datamodel, datamodel->charts, datamodel->chart_capacity * sizeof *datamodel->charts);
     ta_growable_arena_free(&datamodel->xml);
     ta_adapter_output_free(&datamodel->output);
@@ -2105,13 +2627,13 @@ ta_status ta_tinyscript_datamodel_new(const ta_tinyscript_datamodel_config *conf
     ta_table_init(&datamodel->payloads, &(ta_table_config){sizeof(ta_table_config), sizeof(ta_adapter_payload *), own});
     ta_growable_arena_init(&datamodel->xml, &(ta_growable_arena_config){sizeof(ta_growable_arena_config), 0, 0, own});
     datamodel->executor_memory = (ta_tinyscript_buffer){ta_adapter_alloc(datamodel, EXECUTOR_SPACE), EXECUTOR_SPACE, 0};
-    datamodel->scratch = (ta_tinyscript_buffer){ta_adapter_alloc(datamodel, REALM_SPACE), REALM_SPACE, 0};
     ta_status status = TA_OK;
-    if (!datamodel->executor_memory.data || !datamodel->scratch.data) status = TA_ERROR_NO_MEMORY;
-    /* Realms' heaps grow and shrink in the environment's allocator, passed through. */
-    else if (ta_tinyscript_open_executor(&(ta_tinyscript_executor_request){
+    if (!datamodel->executor_memory.data) status = TA_ERROR_NO_MEMORY;
+    /* Realms' heaps, and the CBOR exchange's scratch, come from the environment's allocator. */
+    else if (ta_tinyscript_engine_open(&(ta_tinyscript_engine_request){
                  .workspace = datamodel->executor_memory,
-                 .allocator = {allocator.context, allocator.alloc, allocator.free}}, &datamodel->executor) != TA_TINYSCRIPT_OK)
+                 .allocator = {allocator.context, allocator.alloc, allocator.free},
+                 .host_scratch = {NULL, REALM_SPACE, 0}}, &datamodel->executor) != TA_TINYSCRIPT_OK)
         status = TA_ERROR_NO_MEMORY;
     if (status != TA_OK) {
         ta_adapter_close(datamodel);
@@ -2146,7 +2668,7 @@ ta_bytes ta_tinyscript_datamodel_payload_bytes(const ta_tinyscript_datamodel *da
     return message ? (ta_bytes){message->bytes, message->size} : (ta_bytes){0};
 }
 
-ta_tinyscript_invocation *ta_tinyscript_datamodel_realm(const ta_tinyscript_datamodel *datamodel, uint64_t instance) {
+ta_tinyscript_session *ta_tinyscript_datamodel_session(const ta_tinyscript_datamodel *datamodel, uint64_t instance) {
     ta_adapter_session *const *row = ta_table_get(&datamodel->sessions, instance);
     return row && *row ? (*row)->realm : NULL;
 }

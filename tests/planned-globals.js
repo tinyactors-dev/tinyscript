@@ -3,13 +3,12 @@
 function check(condition) { if (!condition) throw new Error("planned globals"); }
 
 export function main() {
-    check(typeof Atomics === "undefined");
-    check(typeof DisposableStack === "undefined");
-    check(typeof globalThis.Temporal === "undefined");
-    check(!("Atomics" in globalThis));
-    check(Object.getOwnPropertyNames(globalThis).indexOf("AsyncDisposableStack") < 0);
-    const lengthOf = typeof DisposableStack !== "undefined" && DisposableStack.prototype;
+    check(typeof WebAssembly === "undefined");
+    check(typeof globalThis.WebAssembly === "undefined");
+    check(!("WebAssembly" in globalThis));
+    check(Object.getOwnPropertyNames(globalThis).indexOf("WebAssembly") < 0);
+    const lengthOf = typeof WebAssembly !== "undefined" && WebAssembly.Module;
     check(lengthOf === false);
-    if (typeof Temporal === "object") return Temporal.Now ? 1 : 2;
+    if (typeof WebAssembly === "object") return WebAssembly.Module ? 1 : 2;
     return 0;
 }

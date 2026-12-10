@@ -2,23 +2,9 @@
 
 /* Out of the bump path: an arena without overflow blocks has no more room. Overflow blocks align
  * to 8, the most a heap allocation asks for. */
-static __attribute__((noinline)) void *ta_allocate_beyond(ta_arena *arena, size_t count)
+__attribute__((noinline)) void *ta_allocate_beyond(ta_arena *arena, size_t count)
 {
     return arena->spill ? ta_spill_allocate(arena, count, 8) : NULL;
-}
-
-void *ta_allocate(ta_arena *arena, size_t count, size_t alignment)
-{
-    size_t address = (size_t)(uintptr_t)(arena->data + arena->used);
-    size_t padding = (alignment - (address & (alignment - 1))) & (alignment - 1);
-    size_t room = arena->capacity - arena->used;
-    if (padding <= room && count <= room - padding) {
-        arena->used += padding;
-        void *result = arena->data + arena->used;
-        arena->used += count;
-        return result;
-    }
-    return ta_allocate_beyond(arena, count);
 }
 
 bool ta_heap_room_grow(ta_arena *arena, ta_buffer *room)
@@ -36,18 +22,39 @@ void ta_heap_room_keep(ta_arena *arena, const ta_buffer *room)
     if (room->data == arena->data + arena->used) arena->used += room->length;
 }
 
-void ta_copy(void *destination, const void *source, size_t length)
+void ta_copy_long(void *destination, const void *source, size_t length)
 {
+    typedef struct { uint64_t words[4]; } ta_copy_block;
+    _Static_assert(sizeof(ta_copy_block) == TA_COPY_SHORT, "a long copy is longer than a block");
     uint8_t *output = destination;
     const uint8_t *input = source;
-    for (size_t index = 0; index < length; ++index)
-        output[index] = input[index];
+    /* A copy up into an overlapping range goes backwards. */
+    if ((uintptr_t)output - (uintptr_t)input < length) {
+        for (size_t index = length; index; --index) output[index - 1] = input[index - 1];
+        return;
+    }
+    /* Blocks forward, each read whole before it is written, so a copy down into an overlapping range
+     * stays right; the last block or less is a short copy. */
+    size_t index = 0;
+    for (; length - index > sizeof(ta_copy_block); index += sizeof(ta_copy_block)) {
+        ta_copy_block block;
+        __builtin_memcpy(&block, input + index, sizeof block);
+        __builtin_memcpy(output + index, &block, sizeof block);
+    }
+    output += index;
+    input += index;
+    length -= index;
+    ta_copy_short(output, input, length);
 }
 
+/* Blocks of TA_COPY_SHORT bytes, each one store sequence (an executor's caches are kilobytes), then
+ * the bytes past the last block. */
 void ta_zero(void *destination, size_t length)
 {
     uint8_t *output = destination;
-    for (size_t index = 0; index < length; ++index)
+    size_t index = 0;
+    for (; length - index >= TA_COPY_SHORT; index += TA_COPY_SHORT) __builtin_memset(output + index, 0, TA_COPY_SHORT);
+    for (; index < length; ++index)
         output[index] = 0;
 }
 
@@ -57,17 +64,6 @@ ta_bytes ta_text(const char *text)
     while (text[length] != 0)
         ++length;
     return (ta_bytes){(const uint8_t *)text, length};
-}
-
-bool ta_literal_utf16_at(ta_bytes data, uint32_t ref, ta_bytes *units)
-{
-    if (data.length < 4 || ref > data.length - 4) return false;
-    const uint8_t *header = data.data + ref;
-    uint32_t count = 0;
-    for (unsigned i = 0; i < 4; ++i) count |= (uint32_t)header[i] << (8 * i);
-    if (count > (data.length - ref - 4) / 2) return false;
-    *units = (ta_bytes){header + 4, 2 * (size_t)count};
-    return true;
 }
 
 /* Static literal layouts describe ordinary string properties only. Numeric
@@ -95,18 +91,35 @@ bool ta_has_line_break(ta_bytes bytes, size_t start, size_t end)
     return false;
 }
 
-bool ta_equal(ta_bytes left, ta_bytes right)
+bool ta_equal_units(ta_bytes left, ta_bytes right)
 {
-    if (left.length != right.length) return false;
-    for (size_t index = 0; index < left.length; ++index)
+    size_t index = 0;
+    for (; index + 8 <= left.length; index += 8) {
+        uint64_t a = 0, b = 0;
+        for (unsigned k = 0; k < 8; ++k) {
+            a |= (uint64_t)left.data[index + k] << (8 * k);
+            b |= (uint64_t)right.data[index + k] << (8 * k);
+        }
+        if (a != b) return false;
+    }
+    for (; index < left.length; ++index)
         if (left.data[index] != right.data[index]) return false;
     return true;
 }
 
+uint8_t ta_counting_mark[1];
+
 void ta_write(ta_writer *writer, ta_bytes bytes)
 {
-    if (writer->failed || bytes.length > writer->output->capacity - writer->output->length) {
+    ta_buffer *output = writer->output;
+    if (writer->failed || bytes.length > output->capacity - output->length) {
         writer->failed = true;
+        /* A counting buffer counts what does not fit, and its capacity follows, so no writer copies
+         * into it. */
+        if (output->data == ta_counting_mark) {
+            output->length = bytes.length > SIZE_MAX - output->length ? SIZE_MAX : output->length + bytes.length;
+            output->capacity = output->length;
+        }
         return;
     }
     ta_copy(writer->output->data + writer->output->length, bytes.data, bytes.length);

@@ -18,6 +18,29 @@ bool ta_iterator_make(ta_tinyscript_executor *state)
     ta_binary64 source = ta_pop_slot(state);
     uint8_t kind = ta_tag_kind(source.bits);
     double ref = ta_unpack_scalar(source);
+    if (mode == TA_ITER_CLOSE_CHECK) {
+        ta_generator_record *generator = kind == TA_RECORD ? ta_generator_at(state, ref) : NULL;
+        if (generator && (generator->flags & TA_GEN_THREW)) {
+            generator->flags &= (uint8_t)~TA_GEN_THREW;
+            return ta_push(state, 0);
+        }
+        return ta_push(state, 1);
+    }
+    if (mode == TA_ITER_FOR_OF) {
+        if (kind == TA_RECORD) {
+            const ta_generator_record *generator = ta_generator_at(state, ref);
+            if (generator && !generator->async_state) {
+                ta_key iter_key = ta_protocol_key(TA_WELL_KNOWN_ITERATOR), next_key = ta_fixed_key(TA_FIELD_NEXT);
+                uint64_t iter_method = ta_tag_prefix(TA_VOID), next_method = ta_tag_prefix(TA_VOID);
+                if (ta_chain_lookup(state, (ta_key_query){source, &iter_key}, &iter_method) &&
+                    iter_method == ta_pack_value(TA_NATIVE, TA_NATIVE_PROTO_ITERATOR_ITERATOR).bits &&
+                    ta_chain_lookup(state, (ta_key_query){source, &next_key}, &next_method) &&
+                    next_method == ta_pack_value(TA_NATIVE, TA_NATIVE_GENERATOR_NEXT).bits)
+                    return ta_push(state, -(double)(int32_t)ref - 2.0);
+            }
+        }
+        mode = TA_ITER_PROTOCOL;
+    }
     if (mode == TA_ITER_PROTOCOL) {
         if (kind != TA_STRING && kind != TA_ARRAY && kind != TA_ITERATOR && !ta_collection_type(kind)) return ta_push(state, 0);
         /* An array's @@iterator may be its own or a replaced Array.prototype's: GetIterator then
@@ -51,7 +74,7 @@ bool ta_iterator_make(ta_tinyscript_executor *state)
     ta_iterator *iterator = ta_allocate(ta_heap_arena(state), sizeof *iterator, _Alignof(ta_iterator));
     if (!iterator) return ta_runtime_error(state, TA_TINYSCRIPT_LIMIT);
     *iterator = (ta_iterator){.receiver = ref, .source = kind, .mode = (uint8_t)mode, .done = empty, .current = ta_tag_prefix(TA_VOID)};
-    return ta_store_object(state, (ta_object){.kind = TA_OBJECT_ITERATOR, .value.iterator = iterator});
+    return ta_store_object(state, (ta_object){.kind = TA_OBJECT_ITERATOR, .value.iterator = iterator}) && ta_realm_iterator(state);
 }
 
 bool ta_iterator_pair(ta_tinyscript_executor *state, uint64_t key, uint64_t value)
@@ -110,6 +133,9 @@ bool ta_iterator_advance(ta_tinyscript_executor *state, ta_iterator *it)
     uint64_t key = 0, value = 0;
     if (it->array_like) {
         if (__builtin_expect(it->source == TA_REGEXPSTRING, 0)) return ta_regexp_string_next(state, it);
+        /* A proxy's length and element are its traps', a length getter is guest code: false, with no
+         * error and no getter taken, and the caller's step starts the driver (ta_array_step_by_driver). */
+        if (__builtin_expect(ta_array_step_by_driver(state, it), 0)) return false;
         uint64_t length;
         if (!ta_array_like_length(state, ta_pack_value(it->source, it->receiver), &length)) return false;
         /* A typed array whose buffer was detached reads as empty, and its iterator throws (23.1.5.1). */
@@ -204,11 +230,29 @@ bool ta_iter_instruction(ta_tinyscript_executor *state, uint32_t intrinsic)
         if (!ta_push_slot(state, value)) return false;
         return intrinsic == TA_INTRINSIC_ITER_RESULT_VALUE || ta_value_test(state, TA_INTRINSIC_VALUE_TRUTH);
     }
-    /* A for-of that follows the protocol holds 0, -1 or -2 for its built-in iterator (TA_ITER_PROTOCOL). */
-    if (intrinsic == TA_INTRINSIC_ITER_STEP && (ref == 0 || ref == -1 || ref == -2)) return ta_push_slot(state, (ta_binary64){.bits = ta_tag_prefix(0)});
+    /* A for-of that follows the protocol holds 0, -1 or -2 for its built-in iterator (TA_ITER_PROTOCOL);
+     * a sync generator fast path holds -(handle + 2) <= -3 (TA_ITER_FOR_OF). */
+    if (intrinsic == TA_INTRINSIC_ITER_STEP) {
+        if (ref <= -3)
+            return ta_generator_resume(state, &(ta_generator_call){ta_pack_value(TA_RECORD, -(ref + 2.0)),
+                ta_pack_value(TA_VOID, 0), TA_NATIVE_GENERATOR_NEXT, false, TA_RETURN_GENERATOR_VALUE});
+        if (ref == 0 || ref == -1 || ref == -2) return ta_push_slot(state, (ta_binary64){.bits = ta_tag_prefix(0)});
+    }
     const ta_object *object = ta_iterator_object(state, ref);
     if (!object) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
     ta_iterator *it = object->value.iterator;
+    if (__builtin_expect(it->array_like, 0) && ta_array_step_by_driver(state, it)) {
+        /* Its length and element are Gets, the proxy's traps: a for-of's step runs them on the driver.
+         * ta_call_native answers a next() call before it comes here. */
+        if (intrinsic != TA_INTRINSIC_ITER_STEP) return ta_unsupported(state, "an array iterator's next() over a Proxy, outside a call");
+        return ta_array_step_start(state, &(ta_array_step){ta_pack_value(TA_ITERATOR, ref), TA_ARRAY_STEP_VALUE, false, TA_RETURN_PLAIN});
+    }
+    if (__builtin_expect(it->source == TA_REGEXPSTRING, 0) && ta_regexp_string_guest(state, it)) {
+        /* The matcher's exec is the program's: a for-of's step calls it in bytecode. ta_call_native
+         * answers a next() call before it comes here. */
+        if (intrinsic != TA_INTRINSIC_ITER_STEP) return ta_unsupported(state, "a RegExp String Iterator's next() over a program's exec, outside a call");
+        return ta_regexp_step_start(state, ta_pack_value(TA_ITERATOR, ref));
+    }
     if (!ta_iterator_advance(state, it)) {
         if (!ta_iterator_getter(it)) return false;
         /* An index getter (CreateArrayIterator's Get): the step takes it, and its result is the value.
@@ -239,8 +283,29 @@ bool ta_ensure_iterator_species(ta_tinyscript_executor *state, unsigned family)
     if (!ta_well_known_id(state, TA_WELL_KNOWN_ITERATOR_PROTOTYPE)) {
         if (!ta_ensure_root(state) || !ta_new_record(state, ta_object_prototype(state), NULL)) return false;
         ta_record *base = ta_new_record_at(state, ta_pop(state));
-        if (!ta_hidden_field(state, base, (ta_property_entry){.key = ta_protocol_key(TA_WELL_KNOWN_ITERATOR), .value = ta_pack_value(TA_NATIVE, TA_NATIVE_PROTO_ITERATOR_ITERATOR)})) return false;
-        ta_set_well_known(state, TA_WELL_KNOWN_ITERATOR_PROTOTYPE, base->identity);
+        if (!ta_hidden_field(state, base, (ta_property_entry){.key = ta_protocol_key(TA_WELL_KNOWN_ITERATOR), .value = ta_pack_value(TA_NATIVE, TA_NATIVE_PROTO_ITERATOR_ITERATOR)}) ||
+            !ta_hidden_field(state, base, (ta_property_entry){.key = ta_protocol_key(TA_WELL_KNOWN_DISPOSE), .value = ta_pack_value(TA_NATIVE, TA_NATIVE_PROTO_ITERATOR_DISPOSE)})) return false;
+        /* The iterator helpers' methods (27.1.4), run in bytecode (iterator-guest.c, builtins/iterator.ts). */
+        static const uint32_t helpers[] = {
+            TA_NATIVE_PROTO_ITERATOR_MAP, TA_NATIVE_PROTO_ITERATOR_FILTER, TA_NATIVE_PROTO_ITERATOR_TAKE, TA_NATIVE_PROTO_ITERATOR_DROP,
+            TA_NATIVE_PROTO_ITERATOR_FLATMAP, TA_NATIVE_PROTO_ITERATOR_REDUCE, TA_NATIVE_PROTO_ITERATOR_TOARRAY,
+            TA_NATIVE_PROTO_ITERATOR_FOREACH, TA_NATIVE_PROTO_ITERATOR_SOME, TA_NATIVE_PROTO_ITERATOR_EVERY, TA_NATIVE_PROTO_ITERATOR_FIND,
+            TA_NATIVE_PROTO_ITERATOR_JOIN, TA_NATIVE_PROTO_ITERATOR_INCLUDES, TA_NATIVE_PROTO_ITERATOR_CHUNKS, TA_NATIVE_PROTO_ITERATOR_WINDOWS,
+        };
+        for (size_t i = 0; i < sizeof helpers / sizeof helpers[0]; ++i)
+            if (!ta_hidden_field(state, base, (ta_property_entry){.key = ta_native_key(helpers[i]), .value = ta_pack_value(TA_NATIVE, helpers[i])}))
+                return false;
+        /* get and set [Symbol.toStringTag] (27.1.4.14) and constructor (27.1.2.1): accessors, so a frozen
+         * Iterator.prototype does not stop an iterator prototype over it from taking properties of its own. */
+        uint32_t base_id = base->identity;
+        ta_accessor_descriptor tag = {ta_pack_value(TA_NATIVE, TA_NATIVE_GET_ITERATOR_TOSTRINGTAG), ta_pack_value(TA_NATIVE, TA_NATIVE_SET_ITERATOR_TOSTRINGTAG)};
+        ta_accessor_descriptor ctor = {ta_pack_value(TA_NATIVE, TA_NATIVE_GET_ITERATOR_CONSTRUCTOR), ta_pack_value(TA_NATIVE, TA_NATIVE_SET_ITERATOR_CONSTRUCTOR)};
+        if (!ta_store_object(state, (ta_object){.kind = TA_OBJECT_ACCESSOR, .value.accessor = tag}) ||
+            !ta_hidden_field(state, ta_new_record_at(state, base_id), (ta_property_entry){.key = ta_protocol_key(TA_WELL_KNOWN_TOSTRINGTAG), .value = ta_pack_value(TA_ACCESSOR, ta_pop(state))}) ||
+            !ta_store_object(state, (ta_object){.kind = TA_OBJECT_ACCESSOR, .value.accessor = ctor}) ||
+            !ta_hidden_field(state, ta_new_record_at(state, base_id), (ta_property_entry){.key = ta_fixed_key(TA_FIELD_CONSTRUCTOR), .value = ta_pack_value(TA_ACCESSOR, ta_pop(state))}))
+            return false;
+        ta_set_well_known(state, TA_WELL_KNOWN_ITERATOR_PROTOTYPE, base_id);
     }
     if (ta_well_known_id(state, TA_WELL_KNOWN_ITERATOR_SPECIES + family)) return true;
     static const char *const labels[] = {"Array Iterator", "Map Iterator", "Set Iterator", "String Iterator", "RegExp String Iterator"};
@@ -256,17 +321,255 @@ bool ta_ensure_iterator_species(ta_tinyscript_executor *state, unsigned family)
     return true;
 }
 
+bool ta_iterator_tag(ta_tinyscript_executor *state, const ta_method_call *call)
+{
+    if (call->id == TA_NATIVE_GET_ITERATOR_TOSTRINGTAG) return ta_ascii_value(state, ta_text("Iterator"));
+    if (call->id == TA_NATIVE_GET_ITERATOR_CONSTRUCTOR) return ta_push_slot(state, ta_pack_value(TA_NATIVE, TA_NATIVE_GLOBAL_ITERATOR));
+    ta_key key = call->id == TA_NATIVE_SET_ITERATOR_CONSTRUCTOR ? ta_fixed_key(TA_FIELD_CONSTRUCTOR) : ta_protocol_key(TA_WELL_KNOWN_TOSTRINGTAG);
+    return ta_set_ignoring_prototype(state, &(ta_ignoring_set){call->receiver, call->argument,
+        ta_well_known_id(state, TA_WELL_KNOWN_ITERATOR_PROTOTYPE), key});
+}
+
+/* Set(this, p, v, true) on an own accessor of p whose setter is a setter that ignores prototype
+ * properties too: a realm's function object for one, or the shared native its realm's home object
+ * holds. It runs in its realm: on that realm's home object it refuses with that realm's TypeError; on
+ * any other it finds this same accessor again and calls itself without end, whose end is a RangeError.
+ * A guest setter runs guest code, which a native does not. */
+static bool ta_ignoring_accessor(ta_tinyscript_executor *state, const ta_ignoring_set *set, ta_binary64 setter)
+{
+    if (ta_tag_kind(setter.bits) == TA_VOID)
+        return ta_language_error(state, TA_ERROR_TYPEERROR, "Cannot set a property that has only a getter");
+    const ta_bound_function *bound = ta_bound_at(state, setter);
+    uint32_t owner = bound ? ta_realm_native(bound) : 0;
+    ta_binary64 native = owner ? bound->target : setter;
+    uint32_t id = ta_tag_kind(native.bits) == TA_NATIVE ? (uint32_t)ta_unpack_scalar(native) : 0;
+    if (id != TA_NATIVE_SET_ERROR_STACK && id != TA_NATIVE_SET_ITERATOR_TOSTRINGTAG && id != TA_NATIVE_SET_ITERATOR_CONSTRUCTOR)
+        return ta_unsupported(state, "a prototype's setter on an object whose own property is an accessor (a native calls no guest code)");
+    uint32_t home_id = id == TA_NATIVE_SET_ERROR_STACK ? TA_WELL_KNOWN_ERROR_PROTOTYPE + TA_ERROR_ERROR : TA_WELL_KNOWN_ITERATOR_PROTOTYPE;
+    uint32_t object = ta_tag_kind(set->object.bits) == TA_RECORD ? (uint32_t)ta_unpack_scalar(set->object) : 0;
+    uint32_t caller;
+    if (!ta_enter_realm(state, owner ? owner : ta_well_known_realm(state, home_id, object), &caller)) return false;
+    /* Made here, so its constructor is this realm's; a language error would be made after the return. */
+    bool home = object && object == ta_well_known_id(state, home_id);
+    bool made = ta_ascii_value(state, ta_text(home ? "Cannot assign to a read only property of a prototype" :
+        "Maximum call stack size exceeded"));
+    ta_binary64 message = made ? ta_pop_slot(state) : ta_pack_value(TA_VOID, 0);
+    made = made && ta_push(state, home ? TA_ERROR_TYPEERROR : TA_ERROR_RANGEERROR) && ta_push_slot(state, message) &&
+        ta_push_slot(state, ta_pack_value(TA_VOID, 0)) && ta_error_operation(state, TA_INTRINSIC_ERROR_NEW);
+    ta_binary64 error = made ? ta_pack_value(TA_RECORD, ta_pop(state)) : ta_pack_value(TA_VOID, 0);
+    if (!ta_leave_function_realm(state, caller) || !made) return false;
+    return ta_throw_pending(state, error);
+}
+
+/* SetterThatIgnoresPrototypeProperties (27.1.4.14.1): the receiver gets a property of its own, as a
+ * data property of the home object would if writable; the home object itself refuses. */
+bool ta_set_ignoring_prototype(ta_tinyscript_executor *state, const ta_ignoring_set *set)
+{
+    ta_binary64 object = set->object, holder = object;
+    uint8_t kind = ta_tag_kind(object.bits);
+    if (!ta_object_type(kind)) return ta_language_error(state, TA_ERROR_TYPEERROR, "A prototype's setter called on a non-object");
+    if (kind == TA_RECORD && ta_unpack_scalar(object) == set->home)
+        return ta_language_error(state, TA_ERROR_TYPEERROR, "Cannot assign to a read only property of a prototype");
+    if (ta_proxy_object(state, object)) return ta_unsupported(state, "a prototype's setter given a Proxy (a native calls no guest code)");
+    ta_key key = set->key;
+    if (!ta_function_properties(state, &holder)) return false;
+    ta_property_flags flags = {0};
+    ta_own_attributes attributes = ta_own_attributes_of(state, (ta_key_query){holder, &key}, &flags);
+    if (attributes == TA_PROPERTY_INVALID) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    const ta_binary64 yes = ta_pack_value(TA_BOOLEAN, 1);
+    ta_descriptor_input input = {.fields = 1u << TA_DESC_VALUE, .values = {[TA_DESC_VALUE] = set->value}};
+    if (attributes == TA_PROPERTY_ABSENT) { /* CreateDataPropertyOrThrow. */
+        input.fields |= (1u << TA_DESC_WRITABLE) | (1u << TA_DESC_ENUMERABLE) | (1u << TA_DESC_CONFIGURABLE);
+        input.values[TA_DESC_WRITABLE] = input.values[TA_DESC_ENUMERABLE] = input.values[TA_DESC_CONFIGURABLE] = yes;
+    } else { /* Set(this, p, v, true) on an own property: OrdinarySet writes its value. */
+        uint64_t raw = 0;
+        const ta_record *record = ta_tag_kind(holder.bits) == TA_RECORD ? ta_record_at(state, ta_unpack_scalar(holder)) : NULL;
+        ta_accessor_descriptor pair;
+        if (record && ta_record_own(record, &key, &raw) && ta_tag_kind(raw) == TA_ACCESSOR && ta_accessor_pair(state, raw, &pair))
+            return ta_ignoring_accessor(state, set, pair.set);
+        if (!record || !ta_record_own(record, &key, &raw) || ta_tag_kind(raw) == TA_ACCESSOR)
+            return ta_unsupported(state, "a prototype's setter on an object whose own property is an accessor (a native calls no guest code)");
+        if (flags.read_only) return ta_language_error(state, TA_ERROR_TYPEERROR, "Cannot assign to a read only property");
+    }
+    if (!ta_apply_descriptor(state, (ta_descriptor_definition){TA_NATIVE_STATIC_OBJECT_DEFINEPROPERTY, object, key, input})) return false;
+    ta_drop(state, 1);
+    return ta_push_slot(state, ta_pack_value(TA_VOID, 0));
+}
+
+/* An iterator's properties record over its family's prototype of the running realm. */
+static bool ta_iterator_record(ta_tinyscript_executor *state, double handle)
+{
+    const ta_object *object = ta_iterator_object(state, handle);
+    if (!object) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    unsigned family = ta_iterator_family(object->value.iterator);
+    if (!ta_ensure_iterator_species(state, family) ||
+        !ta_new_record(state, ta_record_at(state, ta_well_known_id(state, TA_WELL_KNOWN_ITERATOR_SPECIES + family)), NULL)) return false;
+    uint32_t record = (uint32_t)ta_pop(state);
+    ta_iterator_object(state, handle)->value.iterator->properties = record;
+    return true;
+}
+
 bool ta_iterator_properties(ta_tinyscript_executor *state, ta_binary64 *receiver)
 {
-    const ta_object *object = ta_iterator_object(state, ta_unpack_scalar(*receiver));
+    double handle = ta_unpack_scalar(*receiver);
+    const ta_object *object = ta_iterator_object(state, handle);
+    if (!object) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    if (!object->value.iterator->properties) {
+        /* Without one, its prototype is the program realm's (ta_parent_ref): made there. */
+        uint32_t caller = 0;
+        bool guest = __builtin_expect(ta_running_realm(state) != 0, 0);
+        if (guest && !ta_enter_realm(state, 0, &caller)) return false;
+        bool made = ta_iterator_record(state, handle);
+        if (guest && !ta_leave_function_realm(state, caller)) return false;
+        if (!made) return false;
+    }
+    *receiver = ta_pack_value(TA_RECORD, ta_iterator_object(state, handle)->value.iterator->properties);
+    return true;
+}
+
+bool ta_guest_iterator(ta_tinyscript_executor *state)
+{
+    return ta_iterator_record(state, ta_unpack_scalar(*ta_peek(state, 0)));
+}
+
+/* %IteratorHelperPrototype% (27.1.2.1), over %IteratorPrototype%: next, return and @@toStringTag;
+ * made once. Its handle in *handle. */
+static bool ta_iterator_helper_prototype(ta_tinyscript_executor *state, uint32_t *handle)
+{
+    *handle = ta_well_known_id(state, TA_WELL_KNOWN_ITERATOR_HELPER_PROTOTYPE);
+    if (*handle) return true;
+    if (!ta_ensure_iterator_species(state, 0) ||
+        !ta_new_record(state, ta_record_at(state, ta_well_known_id(state, TA_WELL_KNOWN_ITERATOR_PROTOTYPE)), NULL)) return false;
+    ta_record *prototype = ta_new_record_at(state, ta_pop(state));
+    ta_key next = ta_fixed_key(TA_FIELD_NEXT), close;
+    if (!ta_property_key(state, ta_pack_value(TA_STRING, TA_NATIVE_NAME_REFERENCE + TA_NATIVE_GENERATOR_RETURN), &close) ||
+        !ta_hidden_field(state, prototype, (ta_property_entry){.key = next, .value = ta_pack_value(TA_NATIVE, TA_NATIVE_ITERATOR_HELPER_NEXT)}) ||
+        !ta_hidden_field(state, ta_new_record_at(state, prototype->identity), (ta_property_entry){.key = close,
+            .value = ta_pack_value(TA_NATIVE, TA_NATIVE_ITERATOR_HELPER_RETURN)})) return false;
+    if (!ta_ascii_value(state, ta_text("Iterator Helper"))) return false;
+    ta_key tag = ta_protocol_key(TA_WELL_KNOWN_TOSTRINGTAG);
+    tag.read_only = true;
+    if (!ta_hidden_field(state, prototype, (ta_property_entry){.key = tag, .value = ta_pop_slot(state)})) return false;
+    *handle = prototype->identity;
+    ta_set_well_known(state, TA_WELL_KNOWN_ITERATOR_HELPER_PROTOTYPE, *handle);
+    return true;
+}
+
+/* %WrapForValidIteratorPrototype% (27.1.3.2.1.1), over %IteratorPrototype%: next and return; made
+ * once. Its handle in *handle. */
+static bool ta_wrap_iterator_prototype(ta_tinyscript_executor *state, uint32_t *handle)
+{
+    *handle = ta_well_known_id(state, TA_WELL_KNOWN_WRAP_ITERATOR_PROTOTYPE);
+    if (*handle) return true;
+    if (!ta_ensure_iterator_species(state, 0) ||
+        !ta_new_record(state, ta_record_at(state, ta_well_known_id(state, TA_WELL_KNOWN_ITERATOR_PROTOTYPE)), NULL)) return false;
+    ta_record *prototype = ta_new_record_at(state, ta_pop(state));
+    ta_key next = ta_fixed_key(TA_FIELD_NEXT), close;
+    if (!ta_property_key(state, ta_pack_value(TA_STRING, TA_NATIVE_NAME_REFERENCE + TA_NATIVE_GENERATOR_RETURN), &close) ||
+        !ta_hidden_field(state, prototype, (ta_property_entry){.key = next, .value = ta_pack_value(TA_NATIVE, TA_NATIVE_ITERATOR_WRAP_NEXT)}) ||
+        !ta_hidden_field(state, ta_new_record_at(state, prototype->identity), (ta_property_entry){.key = close,
+            .value = ta_pack_value(TA_NATIVE, TA_NATIVE_ITERATOR_WRAP_RETURN)})) return false;
+    *handle = prototype->identity;
+    ta_set_well_known(state, TA_WELL_KNOWN_WRAP_ITERATOR_PROTOTYPE, *handle);
+    return true;
+}
+
+bool ta_iterator_helper_make(ta_tinyscript_executor *state, const ta_binary64 *slots)
+{
+    uint32_t prototype;
+    bool wrap = (unsigned)slots[TA_HELPER_KIND].number == TA_HELPER_WRAP;
+    if (!(wrap ? ta_wrap_iterator_prototype(state, &prototype) : ta_iterator_helper_prototype(state, &prototype)) ||
+        !ta_array_from_arguments(state, (ta_native_arguments){slots, TA_HELPER_SLOTS}, false)) return false;
+    ta_binary64 list = ta_pop_slot(state);
+    if (!ta_new_boxed_record(state, ta_record_at(state, prototype), list)) return false;
+    double handle = ta_pop(state);
+    ta_handle_slot(state, (uint32_t)handle)->value.ordinary.brand = TA_BRAND_ITERATOR_HELPER;
+    return ta_push_slot(state, ta_pack_value(TA_RECORD, handle));
+}
+
+uint64_t *ta_iterator_helper_slots(ta_tinyscript_executor *state, ta_binary64 value)
+{
+    if (ta_tag_kind(value.bits) != TA_RECORD) return NULL;
+    const ta_object *object = ta_object_at(state, ta_unpack_scalar(value), TA_OBJECT_RECORD);
+    if (!object || object->value.ordinary.brand != TA_BRAND_ITERATOR_HELPER) return NULL;
+    ta_binary64 list = ((const ta_boxed_record *)object->value.ordinary.record)->primitive;
+    ta_array *array = ta_writable_array(state, ta_array_at(state, ta_unpack_scalar(list)), ta_unpack_scalar(list));
+    if (!array || !array->elements.dense || array->elements.size != TA_HELPER_SLOTS) return NULL;
+    return array->elements.values;
+}
+
+/* The leaves of builtins/iterator.ts's zip helper: iter_helper_make(kind, record) makes a helper of
+ * that kind whose callback slot holds record, suspended at its start; iter_helper_state(helper,
+ * state) sets its generator state; iter_result(value, done) is CreateIterResultObject. */
+bool ta_iterator_helper_intrinsic(ta_tinyscript_executor *state, uint32_t intrinsic)
+{
+    ta_binary64 second = ta_pop_slot(state), first = ta_pop_slot(state), undefined = ta_pack_value(TA_VOID, 0);
+    switch (intrinsic) {
+    case TA_INTRINSIC_ITER_HELPER_MAKE: {
+        const ta_binary64 slots[TA_HELPER_SLOTS] = {
+            [TA_HELPER_UNDERLYING] = undefined, [TA_HELPER_NEXT] = undefined, [TA_HELPER_CALLBACK] = second,
+            [TA_HELPER_COUNTER] = {.number = 0}, [TA_HELPER_KIND] = first, [TA_HELPER_STATE] = {.number = TA_HELPER_SUSPENDED_START},
+            [TA_HELPER_INNER] = undefined, [TA_HELPER_INNER_NEXT] = undefined,
+        };
+        return ta_iterator_helper_make(state, slots);
+    }
+    case TA_INTRINSIC_ITER_HELPER_STATE: {
+        uint64_t *slots = ta_iterator_helper_slots(state, first);
+        if (!slots) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+        slots[TA_HELPER_STATE] = second.bits;
+        return ta_push_slot(state, undefined);
+    }
+    case TA_INTRINSIC_ITER_RESULT:
+        if (!ta_iteration_result(state, first, second.bits == ta_pack_value(TA_BOOLEAN, 1).bits)) return false;
+        return ta_push_slot(state, ta_pack_value(TA_RECORD, ta_pop(state)));
+    default: return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
+    }
+}
+
+/* The leaves of builtins/array.ts's arrIterStep, an array iterator's step over a Proxy or a length
+ * getter: arr_iter_read(iterator, field) reads its source (0), its next index (1) or its kind (2:
+ * TA_ITER_KEYS, VALUES or ENTRIES); arr_iter_write(iterator, field, value) sets its next index (1),
+ * its current value (2) or marks it done (3); arr_iter_answer(iterator, answer) gives the step's
+ * answer, the iteration result for next() (TA_ARRAY_STEP_RESULT) or the value or the done marker for
+ * a for-of's step. */
+bool ta_array_iterator_intrinsic(ta_tinyscript_executor *state, uint32_t intrinsic)
+{
+    ta_binary64 value = ta_pack_value(TA_VOID, 0);
+    if (intrinsic == TA_INTRINSIC_ARR_ITER_WRITE) value = ta_pop_slot(state);
+    unsigned field = (unsigned)ta_pop_slot(state).number;
+    ta_binary64 iterator = ta_pop_slot(state);
+    const ta_object *object = ta_tag_kind(iterator.bits) == TA_ITERATOR ? ta_iterator_object(state, ta_unpack_scalar(iterator)) : NULL;
     if (!object) return ta_runtime_error(state, TA_TINYSCRIPT_TRAP);
     ta_iterator *it = object->value.iterator;
-    if (!it->properties) {
-        unsigned family = ta_iterator_family(it);
-        if (!ta_ensure_iterator_species(state, family)) return false;
-        if (!ta_new_record(state, ta_record_at(state, ta_well_known_id(state, TA_WELL_KNOWN_ITERATOR_SPECIES + family)), NULL)) return false;
-        it->properties = (uint32_t)ta_pop(state);
+    switch (intrinsic) {
+    case TA_INTRINSIC_ARR_ITER_READ:
+        if (field == 0) return ta_push_slot(state, ta_pack_value(it->source, it->receiver));
+        return ta_push_slot(state, (ta_binary64){.number = field == 1 ? (double)it->index : (double)it->mode});
+    case TA_INTRINSIC_ARR_ITER_WRITE:
+        if (field == 1) it->index = (uint64_t)value.number;
+        else if (field == 2) it->current = value.bits;
+        else {
+            it->done = true;
+            it->current = ta_tag_prefix(TA_VOID);
+        }
+        return ta_push_slot(state, ta_pack_value(TA_VOID, 0));
+    default: /* TA_INTRINSIC_ARR_ITER_ANSWER */
+        if (field == TA_ARRAY_STEP_VALUE) return ta_push_slot(state, (ta_binary64){.bits = it->done ? ta_tag_prefix(0) : it->current});
+        if (!ta_iteration_result(state, (ta_binary64){.bits = it->current}, it->done)) return false;
+        return ta_push_slot(state, ta_pack_value(TA_RECORD, ta_pop(state)));
     }
-    *receiver = ta_pack_value(TA_RECORD, it->properties);
-    return true;
+}
+
+bool ta_array_step_by_driver(const ta_tinyscript_executor *state, const ta_iterator *it)
+{
+    if (!it->array_like || it->done || it->source == TA_REGEXPSTRING) return false;
+    ta_binary64 source = ta_pack_value(it->source, it->receiver);
+    if (ta_proxy_object(state, source)) return true;
+    /* A length getter is guest code; a typed array's length is TypedArrayLength, never a Get. */
+    if (it->source != TA_RECORD || !ta_has_guest_accessors(state)) return false;
+    const ta_record *record = ta_record_at(state, it->receiver);
+    ta_key key = ta_fixed_key(TA_FIELD_LENGTH);
+    uint64_t raw;
+    return record && !ta_typed_indices(record) && ta_chain_lookup(state, (ta_key_query){source, &key}, &raw) &&
+        ta_tag_kind(raw) == TA_ACCESSOR;
 }

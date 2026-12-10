@@ -1,0 +1,519 @@
+<cases xmlns="https://www.tinyactors.dev/ns/tinyscript/cases" area="intl">
+  <case id="intl-number">
+    <description>tests/intl-number.js runs and prints what it should: Intl.NumberFormat over the built-in "en" data, every expected string ICU's.</description>
+    <command args="run tests/intl-number.js"><stdout>0</stdout></command>
+  </case>
+  <case id="intl-host-data">
+    <description>Intl.NumberFormat asks the host for a locale other than "en" (intl.localeData), and the CLI answers from --locale-data's files, shortening a tag until one is found; without it every locale formats as "en".</description>
+    <command args="run --locale-data tests/intl-data tests/intl-host.js"><stdout>"1,00" de toString,valueOf
+"1.234,5" de
+"-1.234,50 €" de
+"50 %" fr
+"1 234 567,5" fr
+"￥1,234" ja
+"1,2 Mio." de
+"98.765" de
+"9876" ja
+"١٬٢٣٤٫٥" ar-EG
+"0,5" de
+de-AT,en-US,ja
+many many other other
+"5 Kilometer pro Stunde"
+"2,5 l"
+"21°C"
+other,one,other,other,other other other one,other de
+one,one,other,one,many one other one,many,other fr
+other,other,other,other,other other other other ja
+"Sonntag, 4. Januar 2026 um 15:05" "4. Jan., 15:05" "4.–9. Januar 2026" h23
+"dimanche 4 janvier 2026 à 15:05" "4 janv., 15:05" "4–9 janvier 2026" h23
+"2026年1月4日日曜日 15:05" "1月4日 15:05" "2026年1月4日～9日" h23
+a, b und c a oder b
+a, b et c a ou b
+a、b、c aまたはb
+gestern | in 3 Stunden | vor 1.234,5 Monaten
+hier | dans 3 heures | il y a 1 234,5 mois
+昨日 | 3 時間後 | 1,234.5 か月前
+Englisch (Vereinigtes Königreich) | Chinesisch (Traditionell, Taiwan) | Vereinigte Staaten | Euro | Wochentag
+anglais britannique | chinois (traditionnel, Taïwan) | États-Unis | euro | jour de la semaine
+イギリス英語 | 中国語 (繁体字、台湾) | アメリカ合衆国 | ユーロ | 曜日
+1 Stunde, 2 Minuten, 3 Sekunden und 450 Millisekunden | 1:02:03,45
+1 heure, 2 minutes, 3 secondes et 450 millisecondes | 1:02:03,45
+1 時間 2 分 3 秒 450 ミリ秒 | 1:02:03.45
+de | Grüß/ /Gott/,/ /l'été/!
+fr | Grüß/ /Gott/,/ /l'été/!
+ja | Grüß/ /Gott/,/ /l'été/!
+0</stdout></command>
+    <command args="run tests/intl-host.js"><stdout>"1.00" en toString,valueOf
+"1,234.5" en
+"-€1,234.50" en
+"50%" en
+"1,234,567.5" en
+"¥1,234" en
+"1.2M" en
+"99K" en
+"9.9K" en
+"1,234.5" en
+"0.5" en
+en-US
+other other other other
+"5 kilometers per hour"
+"2.5 L"
+"21°C"
+other,one,other,other,other one other one,other en
+other,one,other,other,other one other one,other en
+other,one,other,other,other one other one,other en
+"Sunday, January 4, 2026 at 3:05 PM" "Jan 4, 3:05 PM" "January 4 – 9, 2026" h12
+"Sunday, January 4, 2026 at 3:05 PM" "Jan 4, 3:05 PM" "January 4 – 9, 2026" h12
+"Sunday, January 4, 2026 at 3:05 PM" "Jan 4, 3:05 PM" "January 4 – 9, 2026" h12
+a, b, and c a or b
+a, b, and c a or b
+a, b, and c a or b
+yesterday | in 3 hours | 1,234.5 months ago
+yesterday | in 3 hours | 1,234.5 months ago
+yesterday | in 3 hours | 1,234.5 months ago
+British English | Chinese (Traditional, Taiwan) | United States | Euro | day of the week
+British English | Chinese (Traditional, Taiwan) | United States | Euro | day of the week
+British English | Chinese (Traditional, Taiwan) | United States | Euro | day of the week
+1 hour, 2 minutes, 3 seconds, 450 milliseconds | 1:02:03.45
+1 hour, 2 minutes, 3 seconds, 450 milliseconds | 1:02:03.45
+1 hour, 2 minutes, 3 seconds, 450 milliseconds | 1:02:03.45
+en | Grüß/ /Gott/,/ /l'été/!
+en | Grüß/ /Gott/,/ /l'été/!
+en | Grüß/ /Gott/,/ /l'été/!
+0</stdout></command>
+  </case>
+  <case id="intl-plural">
+    <description>tests/intl-plural.js runs and prints what it should: Intl.PluralRules over the built-in "en" data, cardinal and ordinal, every expected category ICU's.</description>
+    <command args="run tests/intl-plural.js"><stdout>0</stdout></command>
+  </case>
+  <case id="intl-date">
+    <description>tests/intl-date.js runs and prints what it should: Intl.DateTimeFormat over the built-in "en" data, in UTC and offset time zones, every expected string ICU's.</description>
+    <command args="run tests/intl-date.js"><stdout>0</stdout></command>
+  </case>
+  <case id="intl-time-zone">
+    <description>Intl.DateTimeFormat and Temporal ask the host for a named time zone's rules (intl.timeZone), Temporal resolving the gap and overlap of a transition from them, and the CLI answers from --time-zone-data's files, matching the name ignoring case; without it a named zone is a RangeError, the Etc/GMT zones still work, and the default time zone is UTC.</description>
+    <command args="run --time-zone-data tests/intl-zones tests/intl-zone.js"><stdout>Jan 4, 2026, 4:05 AM | 5 AM GMT-04:00 | America/New_York
+Jan 4, 2026, 2:35 PM | 2 PM GMT+05:30 | Asia/Kolkata
+Jan 4, 2026, 10:05 AM | 11 AM GMT+02:00 | Europe/Berlin
+Jan 4, 2026, 10:05 AM | 11 AM GMT+02:00 | Europe/Berlin
+Jan 4, 2026, 4:05 AM | 4 AM GMT-05:00 | Etc/GMT+5
+UTC
+2026-03-29T01:30:00+01:00[Europe/Berlin] 23 2026-03-29T03:30:00+02:00[Europe/Berlin]
+2026-03-29T03:00:00+02:00[Europe/Berlin] 2026-03-29T00:00:00+01:00[Europe/Berlin]
+2026-10-25T02:30:00+02:00[Europe/Berlin]
+2026-10-25T02:30:00+01:00[Europe/Berlin]
+P1DT1H
+2026-03-29T06:00:00+05:30[Asia/Kolkata] true
+0.08333333333333333 -0.08
+Europe/Berlin
+0</stdout></command>
+    <command args="run tests/intl-zone.js"><stdout>America/New_York RangeError
+Asia/Kolkata RangeError
+Europe/Berlin RangeError
+europe/BERLIN RangeError
+Jan 4, 2026, 4:05 AM | 4 AM GMT-05:00 | Etc/GMT+5
+UTC
+Temporal RangeError
+0</stdout></command>
+  </case>
+  <case id="intl-calendar-data">
+    <description>Temporal asks the host for the chinese and islamic-umalqura calendars' tables of years (intl.calendarData) when a program names them, replaying the call without reading its arguments again, and the CLI answers from --locale-data's calendars/ files; dates and their arithmetic in the calendar (months across a leap month, a month code kept across years, until in years and months) are ICU's.</description>
+    <command args="run --locale-data tests/intl-data tests/intl-calendar-data.js"><stdout>2023-03-22[u-ca=chinese] 13 true 3 29 1
+2025-01-29 13
+2033-01-31 13
+2024-03-11 1445 M09 1 30
+2025-03-01 1446 M09 1 29
+2038-08-03 1460 M07 2 30
+2025-03-29[u-ca=hebrew] M06 M06
+RangeError
+M02L P1Y
+2024-06-07[u-ca=islamic-umalqura] M09</stdout></command>
+  </case>
+  <case id="intl-calendar-approximation">
+    <description>Without the host's tables the chinese calendar is approximated by the corrected mean moon and sun, which agree with ICU on these years, and islamic-umalqura counts as islamic-civil (Ramadan 1446 has 30 days, not Umm al-Qura's 29).</description>
+    <command args="run tests/intl-calendar-data.js"><stdout>2023-03-22[u-ca=chinese] 13 true 3 29 1
+2025-01-29 13
+2033-01-31 13
+2024-03-11 1445 M09 1 30
+2025-03-01 1446 M09 1 30
+2038-08-03 1460 M07 2 30
+2025-03-29[u-ca=hebrew] M06 M06
+RangeError
+M02L P1Y
+2024-06-08[u-ca=islamic-umalqura] M09</stdout></command>
+  </case>
+  <case id="intl-collator">
+    <description>tests/intl-collator.js runs and prints what it should: Intl.Collator over CLDR's root collation, its options and the u extension's kf and kn, every expected order ICU's.</description>
+    <command args="run tests/intl-collator.js"><stdout>0</stdout></command>
+  </case>
+  <case id="intl-calendar">
+    <description>tests/intl-calendar.js runs and prints what it should: Temporal in the rule-based calendars (hebrew, persian, ethiopic, islamic, japanese, roc and the others), their fields, eras and reference dates, every expected value ICU's.</description>
+    <command args="run tests/intl-calendar.js"><stdout>0</stdout></command>
+  </case>
+  <case id="intl-to-locale">
+    <description>localeCompare, Number's and Date's toLocaleString methods and toLocaleLowerCase and toLocaleUpperCase go through Intl: "en" built in, other locales from the host's data when --locale-data gives it.</description>
+    <command args="run --locale-data tests/intl-data tests/intl-to-locale.js"><stdout>"1/4/2026, 4:05:06 AM"
+"1/4/2026"
+"4:05:06 AM"
+"January"
+"1/4/2026, 4 AM"
+"Sunday 4:05:06 AM"
+"Sunday, January 4, 2026"
+"Invalid Date"
+"1,234,567.891"
+"€1,234.50"
+"26%"
+"a,ä,a10,a2,b,B"
+1
+0
+"ıiıi"
+"IİIİ"
+"IİII"
+"1.234.567,891"
+"04/01/2026 04:05:06"
+"2026年1月4日"
+TypeError
+TypeError
+RangeError
+TypeError
+TypeError
+"12,345,678,901,234,567,890"
+"-1.234,00 €"
+TypeError
+"ị i i"
+"i̇̀ i̇̀ j̇́"
+"I J̣ 𝐢"
+"1,234.50,,2.00"
+"0,2"
+"$1,234.00"
+TypeError
+"2undefined"
+0</stdout></command>
+    <command args="run tests/intl-to-locale.js"><stdout>"1/4/2026, 4:05:06 AM"
+"1/4/2026"
+"4:05:06 AM"
+"January"
+"1/4/2026, 4 AM"
+"Sunday 4:05:06 AM"
+"Sunday, January 4, 2026"
+"Invalid Date"
+"1,234,567.891"
+"€1,234.50"
+"26%"
+"a,ä,a10,a2,b,B"
+1
+0
+"ıiıi"
+"IİIİ"
+"IİII"
+"1,234,567.891"
+"1/4/2026, 4:05:06 AM"
+"January 4, 2026"
+TypeError
+TypeError
+RangeError
+TypeError
+TypeError
+"12,345,678,901,234,567,890"
+"-€1,234.00"
+TypeError
+"ị i i"
+"i̇̀ i̇̀ j̇́"
+"I J̣ 𝐢"
+"1,234.50,,2.00"
+"0,2"
+"$1,234.00"
+TypeError
+"2undefined"
+0</stdout></command>
+  </case>
+  <case id="intl-list">
+    <description>tests/intl-list.js runs and prints what it should: Intl.ListFormat over the built-in "en" data, every type and style, every expected string ICU's.</description>
+    <command args="run tests/intl-list.js"><stdout> | a | a and b | a, b, and c | a, b, c, d, and e
+ | a | a &amp; b | a, b, &amp; c | a, b, c, d, &amp; e
+ | a | a, b | a, b, c | a, b, c, d, e
+ | a | a or b | a, b, or c | a, b, c, d, or e
+ | a | a or b | a, b, or c | a, b, c, d, or e
+ | a | a or b | a, b, or c | a, b, c, d, or e
+ | a | a, b | a, b, c | a, b, c, d, e
+ | a | a, b | a, b, c | a, b, c, d, e
+ | a | a b | a b c | a b c d e
+[{"type":"element","value":"x"},{"type":"literal","value":", "},{"type":"element","value":"y"},{"type":"literal","value":", and "},{"type":"element","value":"z"}]
+{"locale":"en","type":"unit","style":"long"}
+p and q
+a and b
+[object Intl.ListFormat]
+0
+1
+g or h
+TypeError
+type style gen iterator next1 next2 next3 return
+TypeError
+RangeError
+TypeError
+TypeError
+TypeError
+0</stdout></command>
+  </case>
+  <case id="intl-relative">
+    <description>tests/intl-relative.js runs and prints what it should: Intl.RelativeTimeFormat over the built-in "en" data, every style, numeric and unit, every expected string ICU's.</description>
+    <command args="run tests/intl-relative.js"><stdout>2 seconds ago | 1 second ago | 0 seconds ago | in 0 seconds | in 1 second | in 2 seconds | in 3 seconds | 3.5 seconds ago | in 1,000 seconds | in 1,234,567.891 seconds
+2 minutes ago | 1 minute ago | 0 minutes ago | in 0 minutes | in 1 minute | in 2 minutes | in 3 minutes | 3.5 minutes ago | in 1,000 minutes | in 1,234,567.891 minutes
+2 hours ago | 1 hour ago | 0 hours ago | in 0 hours | in 1 hour | in 2 hours | in 3 hours | 3.5 hours ago | in 1,000 hours | in 1,234,567.891 hours
+2 days ago | 1 day ago | 0 days ago | in 0 days | in 1 day | in 2 days | in 3 days | 3.5 days ago | in 1,000 days | in 1,234,567.891 days
+2 weeks ago | 1 week ago | 0 weeks ago | in 0 weeks | in 1 week | in 2 weeks | in 3 weeks | 3.5 weeks ago | in 1,000 weeks | in 1,234,567.891 weeks
+2 months ago | 1 month ago | 0 months ago | in 0 months | in 1 month | in 2 months | in 3 months | 3.5 months ago | in 1,000 months | in 1,234,567.891 months
+2 quarters ago | 1 quarter ago | 0 quarters ago | in 0 quarters | in 1 quarter | in 2 quarters | in 3 quarters | 3.5 quarters ago | in 1,000 quarters | in 1,234,567.891 quarters
+2 years ago | 1 year ago | 0 years ago | in 0 years | in 1 year | in 2 years | in 3 years | 3.5 years ago | in 1,000 years | in 1,234,567.891 years
+2 seconds ago | 1 second ago | now | now | in 1 second | in 2 seconds | in 3 seconds | 3.5 seconds ago | in 1,000 seconds | in 1,234,567.891 seconds
+2 minutes ago | 1 minute ago | this minute | this minute | in 1 minute | in 2 minutes | in 3 minutes | 3.5 minutes ago | in 1,000 minutes | in 1,234,567.891 minutes
+2 hours ago | 1 hour ago | this hour | this hour | in 1 hour | in 2 hours | in 3 hours | 3.5 hours ago | in 1,000 hours | in 1,234,567.891 hours
+2 days ago | yesterday | today | today | tomorrow | in 2 days | in 3 days | 3.5 days ago | in 1,000 days | in 1,234,567.891 days
+2 weeks ago | last week | this week | this week | next week | in 2 weeks | in 3 weeks | 3.5 weeks ago | in 1,000 weeks | in 1,234,567.891 weeks
+2 months ago | last month | this month | this month | next month | in 2 months | in 3 months | 3.5 months ago | in 1,000 months | in 1,234,567.891 months
+2 quarters ago | last quarter | this quarter | this quarter | next quarter | in 2 quarters | in 3 quarters | 3.5 quarters ago | in 1,000 quarters | in 1,234,567.891 quarters
+2 years ago | last year | this year | this year | next year | in 2 years | in 3 years | 3.5 years ago | in 1,000 years | in 1,234,567.891 years
+2 sec. ago | 1 sec. ago | 0 sec. ago | in 0 sec. | in 1 sec. | in 2 sec. | in 3 sec. | 3.5 sec. ago | in 1,000 sec. | in 1,234,567.891 sec.
+2 min. ago | 1 min. ago | 0 min. ago | in 0 min. | in 1 min. | in 2 min. | in 3 min. | 3.5 min. ago | in 1,000 min. | in 1,234,567.891 min.
+2 hr. ago | 1 hr. ago | 0 hr. ago | in 0 hr. | in 1 hr. | in 2 hr. | in 3 hr. | 3.5 hr. ago | in 1,000 hr. | in 1,234,567.891 hr.
+2 days ago | 1 day ago | 0 days ago | in 0 days | in 1 day | in 2 days | in 3 days | 3.5 days ago | in 1,000 days | in 1,234,567.891 days
+2 wk. ago | 1 wk. ago | 0 wk. ago | in 0 wk. | in 1 wk. | in 2 wk. | in 3 wk. | 3.5 wk. ago | in 1,000 wk. | in 1,234,567.891 wk.
+2 mo. ago | 1 mo. ago | 0 mo. ago | in 0 mo. | in 1 mo. | in 2 mo. | in 3 mo. | 3.5 mo. ago | in 1,000 mo. | in 1,234,567.891 mo.
+2 qtrs. ago | 1 qtr. ago | 0 qtrs. ago | in 0 qtrs. | in 1 qtr. | in 2 qtrs. | in 3 qtrs. | 3.5 qtrs. ago | in 1,000 qtrs. | in 1,234,567.891 qtrs.
+2 yr. ago | 1 yr. ago | 0 yr. ago | in 0 yr. | in 1 yr. | in 2 yr. | in 3 yr. | 3.5 yr. ago | in 1,000 yr. | in 1,234,567.891 yr.
+2 sec. ago | 1 sec. ago | now | now | in 1 sec. | in 2 sec. | in 3 sec. | 3.5 sec. ago | in 1,000 sec. | in 1,234,567.891 sec.
+2 min. ago | 1 min. ago | this minute | this minute | in 1 min. | in 2 min. | in 3 min. | 3.5 min. ago | in 1,000 min. | in 1,234,567.891 min.
+2 hr. ago | 1 hr. ago | this hour | this hour | in 1 hr. | in 2 hr. | in 3 hr. | 3.5 hr. ago | in 1,000 hr. | in 1,234,567.891 hr.
+2 days ago | yesterday | today | today | tomorrow | in 2 days | in 3 days | 3.5 days ago | in 1,000 days | in 1,234,567.891 days
+2 wk. ago | last wk. | this wk. | this wk. | next wk. | in 2 wk. | in 3 wk. | 3.5 wk. ago | in 1,000 wk. | in 1,234,567.891 wk.
+2 mo. ago | last mo. | this mo. | this mo. | next mo. | in 2 mo. | in 3 mo. | 3.5 mo. ago | in 1,000 mo. | in 1,234,567.891 mo.
+2 qtrs. ago | last qtr. | this qtr. | this qtr. | next qtr. | in 2 qtrs. | in 3 qtrs. | 3.5 qtrs. ago | in 1,000 qtrs. | in 1,234,567.891 qtrs.
+2 yr. ago | last yr. | this yr. | this yr. | next yr. | in 2 yr. | in 3 yr. | 3.5 yr. ago | in 1,000 yr. | in 1,234,567.891 yr.
+2s ago | 1s ago | 0s ago | in 0s | in 1s | in 2s | in 3s | 3.5s ago | in 1,000s | in 1,234,567.891s
+2m ago | 1m ago | 0m ago | in 0m | in 1m | in 2m | in 3m | 3.5m ago | in 1,000m | in 1,234,567.891m
+2h ago | 1h ago | 0h ago | in 0h | in 1h | in 2h | in 3h | 3.5h ago | in 1,000h | in 1,234,567.891h
+2d ago | 1d ago | 0d ago | in 0d | in 1d | in 2d | in 3d | 3.5d ago | in 1,000d | in 1,234,567.891d
+2w ago | 1w ago | 0w ago | in 0w | in 1w | in 2w | in 3w | 3.5w ago | in 1,000w | in 1,234,567.891w
+2mo ago | 1mo ago | 0mo ago | in 0mo | in 1mo | in 2mo | in 3mo | 3.5mo ago | in 1,000mo | in 1,234,567.891mo
+2q ago | 1q ago | 0q ago | in 0q | in 1q | in 2q | in 3q | 3.5q ago | in 1,000q | in 1,234,567.891q
+2y ago | 1y ago | 0y ago | in 0y | in 1y | in 2y | in 3y | 3.5y ago | in 1,000y | in 1,234,567.891y
+2s ago | 1s ago | now | now | in 1s | in 2s | in 3s | 3.5s ago | in 1,000s | in 1,234,567.891s
+2m ago | 1m ago | this minute | this minute | in 1m | in 2m | in 3m | 3.5m ago | in 1,000m | in 1,234,567.891m
+2h ago | 1h ago | this hour | this hour | in 1h | in 2h | in 3h | 3.5h ago | in 1,000h | in 1,234,567.891h
+2d ago | yesterday | today | today | tomorrow | in 2d | in 3d | 3.5d ago | in 1,000d | in 1,234,567.891d
+2w ago | last wk. | this wk. | this wk. | next wk. | in 2w | in 3w | 3.5w ago | in 1,000w | in 1,234,567.891w
+2mo ago | last mo. | this mo. | this mo. | next mo. | in 2mo | in 3mo | 3.5mo ago | in 1,000mo | in 1,234,567.891mo
+2q ago | last qtr. | this qtr. | this qtr. | next qtr. | in 2q | in 3q | 3.5q ago | in 1,000q | in 1,234,567.891q
+2y ago | last yr. | this yr. | this yr. | next yr. | in 2y | in 3y | 3.5y ago | in 1,000y | in 1,234,567.891y
+[{"type":"integer","value":"1","unit":"day"},{"type":"group","value":",","unit":"day"},{"type":"integer","value":"234","unit":"day"},{"type":"decimal","value":".","unit":"day"},{"type":"fraction","value":"5","unit":"day"},{"type":"literal","value":" days ago"}]
+[{"type":"literal","value":"tomorrow"}]
+[{"type":"literal","value":"in "},{"type":"integer","value":"5","unit":"day"},{"type":"literal","value":" days"}]
+{"locale":"en","style":"narrow","numeric":"always","numberingSystem":"latn"}
+[object Intl.RelativeTimeFormat]
+0
+2
+TypeError
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+0</stdout></command>
+  </case>
+  <case id="intl-display">
+    <description>tests/intl-display.js runs and prints what it should: Intl.DisplayNames over the built-in "en" data, every type, style and fallback, every expected string ICU's.</description>
+    <command args="run tests/intl-display.js"><stdout>en "English" "English" "English" "English"
+en-US "American English" "English (United States)" "US English" "American English"
+en-GB "British English" "English (United Kingdom)" "UK English" "British English"
+en-Latn-US "English (Latin, United States)" "English (Latin, United States)" "English (Latin, US)" "English (Latin, United States)"
+zh-Hant-TW "Chinese (Traditional, Taiwan)" "Chinese (Traditional, Taiwan)" "Chinese (Traditional, Taiwan)" "Chinese (Traditional, Taiwan)"
+zh-Hant "Traditional Chinese" "Chinese (Traditional)" "Traditional Chinese" "Traditional Chinese"
+sr-Latn "Serbian (Latin)" "Serbian (Latin)" "Serbian (Latin)" "Serbian (Latin)"
+xyz "xyz" "xyz" "xyz" 
+xyz-US "xyz (United States)" "xyz (United States)" "xyz (US)" 
+de-CH "Swiss High German" "German (Switzerland)" "Swiss High German" "Swiss High German"
+de-AT-1996 "Austrian German (German orthography of 1996)" "German (Austria, German orthography of 1996)" "Austrian German (German orthography of 1996)" "Austrian German (German orthography of 1996)"
+es-419 "Latin American Spanish" "Spanish (Latin America)" "Latin American Spanish" "Latin American Spanish"
+en-u-ca-gregory RangeError RangeError RangeError RangeError
+nds-NL "Low Saxon" "Low German (Netherlands)" "Low Saxon" "Low Saxon"
+az "Azerbaijani" "Azerbaijani" "Azeri" "Azerbaijani"
+az-Latn "Azerbaijani (Latin)" "Azerbaijani (Latin)" "Azeri (Latin)" "Azerbaijani (Latin)"
+fr-CA "Canadian French" "French (Canada)" "Canadian French" "Canadian French"
+pt-BR "Brazilian Portuguese" "Portuguese (Brazil)" "Brazilian Portuguese" "Brazilian Portuguese"
+en-ZZ "English (Unknown Region)" "English (Unknown Region)" "English (Unknown Region)" "English (Unknown Region)"
+root RangeError RangeError RangeError RangeError
+ZH-hant "Traditional Chinese" "Chinese (Traditional)" "Traditional Chinese" "Traditional Chinese"
+iw "Hebrew" "Hebrew" "Hebrew" "Hebrew"
+sh "Serbian (Latin)" "Serbian (Latin)" "Serbian (Latin)" "Serbian (Latin)"
+en-x-foo RangeError RangeError RangeError RangeError
+a RangeError RangeError RangeError RangeError
+US "United States" "US" "US" "United States"
+419 "Latin America" "Latin America" "Latin America" "Latin America"
+001 "world" "world" "world" "world"
+ZZ "Unknown Region" "Unknown Region" "Unknown Region" "Unknown Region"
+XK "Kosovo" "Kosovo" "Kosovo" "Kosovo"
+CD "Congo - Kinshasa" "Congo - Kinshasa" "Congo - Kinshasa" "Congo - Kinshasa"
+AA "AA" "AA" "AA" 
+1234 RangeError RangeError RangeError RangeError
+HK "Hong Kong SAR China" "Hong Kong" "Hong Kong" "Hong Kong SAR China"
+Latn "Latin" "Latin" "Latin"
+Zzzz "Unknown Script" "Unknown Script" "Unknown Script"
+Abcd "Abcd" "Abcd" 
+Arab "Arabic" "Arabic" "Arabic"
+USD "US Dollar" "US Dollar" "US Dollar"
+eur "Euro" "Euro" "Euro"
+XYZ "XYZ" "XYZ" 
+JPY "Japanese Yen" "Japanese Yen" "Japanese Yen"
+CNY "Chinese Yuan" "Chinese Yuan" "Chinese Yuan"
+gregory "Gregorian Calendar" "Gregorian Calendar"
+islamic-civil "Hijri Calendar (tabular, civil epoch)" "Hijri Calendar (tabular, civil epoch)"
+roc "Minguo Calendar" "Minguo Calendar"
+japanese "Japanese Calendar" "Japanese Calendar"
+xxx "xxx" 
+ethioaa "Ethiopic Amete Alem Calendar" "Ethiopic Amete Alem Calendar"
+iso8601 "Gregorian Calendar (ISO 8601 Weeks)" "Gregorian Calendar (ISO 8601 Weeks)"
+x RangeError RangeError
+era "era" "era" "era"
+year "year" "yr." "yr"
+quarter "quarter" "qtr." "qtr"
+month "month" "mo." "mo"
+weekOfYear "week" "wk." "wk"
+weekday "day of the week" "day of wk." "day of wk."
+day "day" "day" "day"
+dayPeriod "AM/PM" "AM/PM" "AM/PM"
+hour "hour" "hr." "hr"
+minute "minute" "min." "min"
+second "second" "sec." "sec"
+timeZoneName "time zone" "zone" "zone"
+week RangeError RangeError RangeError
+{"locale":"en","style":"long","type":"language","fallback":"code","languageDisplay":"dialect"}
+{"locale":"en","style":"short","type":"region","fallback":"none"}
+[object Intl.DisplayNames]
+2
+1
+TypeError
+TypeError
+TypeError
+RangeError
+TypeError
+0</stdout></command>
+  </case>
+  <case id="intl-duration">
+    <description>tests/intl-duration.js runs and prints what it should: Intl.DurationFormat over the built-in "en" data, every style and unit style, every expected string ICU's.</description>
+    <command args="run tests/intl-duration.js"><stdout>long "1 year, 2 months, 3 weeks, 4 days, 5 hours, 6 minutes, 7 seconds, 8 milliseconds, 9 microseconds, 10 nanoseconds"
+long "1 hour, 2 minutes, 3 seconds"
+long "-1 hour, 2 minutes, 3 seconds, 450 milliseconds"
+long "2 days, 5 seconds"
+long ""
+long "1,234,567 years"
+short "1 yr, 2 mths, 3 wks, 4 days, 5 hr, 6 min, 7 sec, 8 ms, 9 μs, 10 ns"
+short "1 hr, 2 min, 3 sec"
+short "-1 hr, 2 min, 3 sec, 450 ms"
+short "2 days, 5 sec"
+short ""
+short "1,234,567 yrs"
+narrow "1y 2m 3w 4d 5h 6m 7s 8ms 9μs 10ns"
+narrow "1h 2m 3s"
+narrow "-1h 2m 3s 450ms"
+narrow "2d 5s"
+narrow ""
+narrow "1,234,567y"
+digital "1 yr, 2 mths, 3 wks, 4 days, 5:06:07.00800901"
+digital "1:02:03"
+digital "-1:02:03.45"
+digital "2 days, 0:00:05"
+digital "0:00:00"
+digital "1,234,567 yrs, 0:00:00"
+"1:02:03.45"
+"1:02:03"
+"01:02:00"
+"1 hr, 2:03"
+"1 day, 0 hours"
+"1.005 sec"
+"1.005007 ms"
+"0:00:00.000000001"
+"05:01"
+RangeError
+TypeError
+RangeError
+TypeError
+"1 yr"
+RangeError
+{"locale":"en","numberingSystem":"latn","style":"short","years":"short","yearsDisplay":"auto","months":"short","monthsDisplay":"auto","weeks":"short","weeksDisplay":"auto","days":"short","daysDisplay":"auto","hours":"short","hoursDisplay":"auto","minutes":"short","minutesDisplay":"auto","seconds":"short","secondsDisplay":"auto","milliseconds":"short","millisecondsDisplay":"auto","microseconds":"short","microsecondsDisplay":"auto","nanoseconds":"short","nanosecondsDisplay":"auto"}
+{"locale":"en","numberingSystem":"latn","style":"digital","years":"short","yearsDisplay":"auto","months":"short","monthsDisplay":"auto","weeks":"short","weeksDisplay":"auto","days":"short","daysDisplay":"auto","hours":"numeric","hoursDisplay":"always","minutes":"2-digit","minutesDisplay":"always","seconds":"2-digit","secondsDisplay":"always","milliseconds":"numeric","millisecondsDisplay":"auto","microseconds":"numeric","microsecondsDisplay":"auto","nanoseconds":"numeric","nanosecondsDisplay":"auto","fractionalDigits":3}
+[{"type":"integer","value":"1","unit":"hour"},{"type":"literal","value":" ","unit":"hour"},{"type":"unit","value":"hr","unit":"hour"},{"type":"literal","value":", "},{"type":"integer","value":"30","unit":"minute"},{"type":"literal","value":" ","unit":"minute"},{"type":"unit","value":"min","unit":"minute"}]
+[{"type":"integer","value":"1","unit":"hour"},{"type":"literal","value":":"},{"type":"integer","value":"30","unit":"minute"},{"type":"literal","value":":"},{"type":"integer","value":"05","unit":"second"}]
+[object Intl.DurationFormat]
+0
+1
+RangeError
+RangeError
+RangeError
+RangeError
+RangeError
+"0 yrs"
+0:00:9007199254740991.975424
+RangeError
+0</stdout></command>
+  </case>
+  <case id="intl-segmenter">
+    <description>tests/intl-segmenter.js runs and prints what it should: Intl.Segmenter by grapheme, word and sentence (UAX #29), containing and iteration, every segment ICU's.</description>
+    <command args="run tests/intl-segmenter.js"><stdout>{"locale":"en","granularity":"grapheme"}
+"é"@0 "a"@2 "👍🏽"@3 "🇩🇪"@7 "x"@11 "\r\n"@12 "👨‍👩‍👧"@14
+
+{"locale":"en","granularity":"word"}
+"The"@0w " "@3- "quick"@4w " "@9- "("@10- "\""@11- "brown"@12w "\""@17- ")"@18- " "@19- "fox"@20w " "@23- "can't"@24w " "@29- "jump"@30w " "@34- "32.3"@35w " "@39- "feet"@40w ","@44- " "@45- "right"@46w "?"@51-
+"e.g"@0w "."@3- " "@4- "U.S.A"@5w "."@10- " "@11- "3,000.5"@12w " "@19- "don't_stop"@20w " "@30- "ア"@31w
+"Hello there. "@0 "How are you? "@13 "I'm fine! "@26 "Mr. "@36 "Smith said \"Go.\" then left.\n"@40 "New line"@68
+world 7 Hello, world true
+, undefined undefined Hello
+0 Hello
+[object Segmenter String Iterator] function true
+{"value":{"segment":"Hello","index":0,"input":"Hello, world","isWordLike":true},"done":false}
+4 Hello|,| |world
+true
+[object Intl.Segmenter] en-US
+0 1 Segmenter
+RangeError
+TypeError
+TypeError
+0</stdout></command>
+  </case>
+  <case id="intl-temporal">
+    <description>tests/intl-temporal.js runs and prints what it should: Temporal objects in Intl.DateTimeFormat and the Temporal types' toLocaleString, each kind's format from the options, every expected string ICU's but where V8's Temporal departs from ECMA-402.</description>
+    <command args="run tests/intl-temporal.js"><stdout>date in +14:00 "3/15/2024"
+date-time in +14:00 "3/15/2024, 1:45:30 PM"
+time in +14:00 "11:30:05 PM"
+instant in +14:00 "3/16/2024, 3:45:30 AM"
+instant, number ["3/15/2024, 1:45:30 PM","3/15/2024"]
+zoned TypeError
+date, hour TypeError
+date, year and hour "2024"
+date-time, year and hour "2024, 1 PM"
+time, weekday TypeError
+date, era "3/15/2024 AD"
+date-time, zone name "3/15/2024, 1:45:30 PM"
+instant, zone name "3/15/2024, 1:45:30 PM UTC"
+date, full and short "Friday, March 15, 2024"
+date-time, full and full "Friday, March 15, 2024 at 1:45:30 PM"
+time, long time "11:30:05 PM"
+time, date style TypeError
+date, time style TypeError
+year-month RangeError
+iso8601 year-month, month-day ["March 2024","3/15","iso8601"]
+range of dates "3/15/2024 – 3/20/2024"
+range of times "9:00:00 AM – 11:30:05 PM"
+range of mixed TypeError
+range of date and number TypeError
+parts of time "hour:11,literal::,minute:30,literal::,second:05,literal: ,dayPeriod:PM"
+toLocaleString ["3/15/2024","3/15/2024, 1:45:30 PM","11:30:05 PM","3/15/2024, 1:45:30 PM","3/15/2024, 7:15:30 PM GMT+5:30"]
+toLocaleString options ["March","23:30:05","7 PM","Mar 15, 2024"]
+date, time style option TypeError
+zoned, time zone option TypeError
+Etc/GMT zone ["Etc/GMT-14","2024-03-16T03:45:30.123456789+14:00[Etc/GMT-14]","3:45 AM",false]
+duration "1y 2m 3d 4h"
+duration string ["1 yr, 2 mths, 3 wks, 4 days, 5 hr, 6 min, 7 sec, 8 ms",""]
+bad duration string RangeError
+0</stdout></command>
+  </case>
+</cases>

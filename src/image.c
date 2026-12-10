@@ -7,7 +7,7 @@
 /* The slot of an image handle, ignoring the session's copies; NULL for any other id. */
 static ta_object *ta_image_slot(const ta_tinyscript_executor *state, double id)
 {
-    const ta_image_heap *image = &state->module->image;
+    const ta_image_heap *image = &state->program->image;
     if (!(id > (double)TA_IMAGE_BASE && id <= (double)TA_IMAGE_BASE + image->count) || (uint32_t)id != id) return NULL;
     return (ta_object *)(uintptr_t)(image->top - ((uint32_t)id - TA_IMAGE_BASE));
 }
@@ -21,16 +21,30 @@ const ta_record *ta_image_original_record(const ta_tinyscript_executor *state, u
 }
 
 /* The session handle of the copy of an image handle, or 0. */
+static uint32_t ta_override_slot(uint32_t id)
+{
+    return (id * UINT32_C(2654435761)) >> 26;
+}
+
 static uint32_t ta_override_of(const ta_tinyscript_executor *state, uint32_t id)
 {
     if (!state->overrides) return 0;
+    uint32_t slot = ta_override_slot(id);
+    if (state->image_overrides[slot].image == id && state->image_overrides[slot].epoch == state->layout_epoch)
+        return state->image_overrides[slot].copy;
     const ta_object *map = ta_handle_slot(state, state->overrides);
     ta_key key = ta_index_key(id);
     uint64_t value;
-    return ta_map_get(map->value.table, &key, &value) ? (uint32_t)value : 0;
+    uint32_t copy = ta_map_get(map->value.table, &key, &value) ? (uint32_t)value : 0;
+    /* The cache is not state a lookup changes. */
+    ta_tinyscript_executor *cache = (ta_tinyscript_executor *)(uintptr_t)state;
+    cache->image_overrides[slot].image = id;
+    cache->image_overrides[slot].copy = copy;
+    cache->image_overrides[slot].epoch = state->layout_epoch;
+    return copy;
 }
 
-__attribute__((cold)) ta_object *ta_image_object_at(const ta_tinyscript_executor *state, double id, ta_object_kind kind)
+ta_object *ta_image_object_at(const ta_tinyscript_executor *state, double id, ta_object_kind kind)
 {
     ta_object *slot = ta_image_slot(state, id);
     if (!slot) return NULL;
@@ -41,13 +55,13 @@ __attribute__((cold)) ta_object *ta_image_object_at(const ta_tinyscript_executor
 
 uint32_t ta_handle_bound(const ta_tinyscript_executor *state)
 {
-    return state->hot.object_count + 1 + state->module->image.count;
+    return state->hot.object_count + 1 + state->program->image.count;
 }
 
 /* Image handles first, so their indices stay put while the session makes handles. */
 uint32_t ta_handle_index(const ta_tinyscript_executor *state, double id)
 {
-    if (id >= 1 && id <= state->hot.object_count && (uint32_t)id == id) return state->module->image.count + (uint32_t)id;
+    if (id >= 1 && id <= state->hot.object_count && (uint32_t)id == id) return state->program->image.count + (uint32_t)id;
     return ta_image_slot(state, id) ? (uint32_t)id - TA_IMAGE_BASE : 0;
 }
 
@@ -64,7 +78,20 @@ static bool ta_add_override(ta_tinyscript_executor *state, uint32_t id, ta_binar
     }
     ta_map_pair pair = {.key = ta_index_key(id), .value = copy.bits};
     if (!ta_map_put(ta_handle_slot(state, state->overrides)->value.table, &pair, arena)) return false;
+    state->hot.override_mask |= UINT64_C(1) << (id & 63u);
+    uint32_t slot = ta_override_slot(id);
+    if (state->image_overrides[slot].image == id) state->image_overrides[slot].epoch = 0;
     return true;
+}
+
+/* The override mask (the hot state's) of the session's copies, from its overrides table. */
+void ta_load_override_mask(ta_tinyscript_executor *state)
+{
+    state->hot.override_mask = 0;
+    if (!state->overrides) return;
+    const ta_ordered_table *map = ta_handle_slot(state, state->overrides)->value.table;
+    for (uint32_t i = 0; i < map->used; ++i)
+        state->hot.override_mask |= UINT64_C(1) << ((uint32_t)map->entries[i].key.value & 63u);
 }
 
 /* A copy of a table's storage in the session's heap: the collector moves only what lies there. */
@@ -105,7 +132,21 @@ __attribute__((noinline)) ta_record *ta_writable_image_record(ta_tinyscript_exec
     ta_record *copy = ta_allocate(arena, bytes, _Alignof(ta_boxed_record));
     if (!copy) return NULL;
     ta_copy(copy, record, bytes);
-    if (copy->field_count == TA_RECORD_TABLE && !ta_copy_table(&copy->properties, arena)) return NULL;
+    copy->is_prototype = true;
+    /* Its blocks are the image's, which every session shares: the copy takes its own. */
+    if (copy->field_count == TA_RECORD_TABLE) {
+        ta_ordered_table *table = ta_allocate(arena, sizeof *table, _Alignof(ta_ordered_table));
+        if (!table) return NULL;
+        *table = *record->table;
+        if (!ta_copy_table(table, arena)) return NULL;
+        copy->table = table;
+    }
+    if (copy->field_count == TA_INLINE_FIELDS) {
+        ta_map_pair *pairs = ta_allocate(arena, TA_INLINE_FIELDS * sizeof *pairs, _Alignof(ta_map_pair));
+        if (!pairs) return NULL;
+        ta_copy(pairs, record->pairs, TA_INLINE_FIELDS * sizeof *pairs);
+        copy->pairs = pairs;
+    }
     if (copy->field_count == TA_RECORD_SHAPED && copy->compact.shape->count > TA_SHAPE_INLINE) {
         size_t overflow = ta_overflow_capacity(copy->compact.shape->count) * sizeof(uint64_t);
         uint64_t *values = ta_allocate(arena, overflow, _Alignof(uint64_t));
@@ -149,12 +190,12 @@ static void ta_image_read_only_keys(ta_key_filter *keys, const ta_object *top, u
             for (uint32_t i = 0; i < record->compact.shape->count; ++i)
                 if (record->compact.shape->keys[i].read_only) ta_key_filter_add(keys, &record->compact.shape->keys[i]);
         } else if (record->field_count == TA_RECORD_TABLE) {
-            const ta_ordered_table *table = &record->properties;
+            const ta_ordered_table *table = record->table;
             for (uint32_t i = 0; !table->dense && i < table->used; ++i)
                 if (table->entries[i].key.read_only) ta_key_filter_add(keys, &table->entries[i].key);
         } else {
             for (uint32_t i = 0; i < record->field_count; ++i)
-                if (record->fields[i].key.read_only) ta_key_filter_add(keys, &record->fields[i].key);
+                if (ta_record_pairs(record)[i].key.read_only) ta_key_filter_add(keys, &ta_record_pairs(record)[i].key);
         }
     }
 }
@@ -167,7 +208,7 @@ static void ta_image_read_only_keys(ta_key_filter *keys, const ta_object *top, u
 /* The families the session's program image left unbuilt, also while linked code runs beside it. */
 unsigned ta_unbuilt_families(const ta_tinyscript_executor *state)
 {
-    return ta_linked_program(state->module)->unbuilt_families;
+    return state->program->unbuilt_families;
 }
 
 bool ta_build_image(ta_tinyscript_module *module, ta_arena *arena)
@@ -180,7 +221,7 @@ bool ta_build_image(ta_tinyscript_module *module, ta_arena *arena)
     ta_tinyscript_executor *state = (ta_tinyscript_executor *)at;
     ta_zero(state, executor_bytes);
     uintptr_t end = at & ~(uintptr_t)(_Alignof(ta_object) - 1);
-    state->module = module;
+    state->module = state->program = module;
     state->hot.managed = (ta_arena){(uint8_t *)start, end - start, 0, NULL};
     /* Slot k of the builder's heap, below end, is handle TA_IMAGE_BASE + k. */
     state->hot.objects = (ta_object *)(end + (uintptr_t)TA_IMAGE_BASE * sizeof(ta_object));
@@ -197,8 +238,14 @@ bool ta_build_image(ta_tinyscript_module *module, ta_arena *arena)
     image->has_guest_accessors = state->hot.has_guest_accessors;
     uint32_t count = state->hot.object_count - TA_IMAGE_BASE;
     ta_heap heap = {.payload = state->hot.managed, .end = (ta_object *)end, .count = count, .root = state->hot.root};
+    /* The collector's scratch, its marks and its move plan: the builder's executor, dead now, or the
+     * free part of the arena between the payloads and the slots when that is larger. */
+    ta_buffer scratch = {(uint8_t *)state, executor_bytes, 0};
+    uintptr_t gap = (start + state->hot.managed.used + 7u) & ~(uintptr_t)7u;
+    uintptr_t slots_start = end - (uintptr_t)count * sizeof(ta_object);
+    if (slots_start > gap && slots_start - gap > executor_bytes) scratch = (ta_buffer){(uint8_t *)gap, slots_start - gap, 0};
     ta_heap_trace trace;
-    if (!ta_heap_begin(&trace, heap, (ta_buffer){(uint8_t *)state, executor_bytes, 0})) return false;
+    if (!ta_heap_begin(&trace, heap, scratch)) return false;
     ta_heap_keep_all(&trace);
     if (!ta_heap_plan(&trace) || !ta_heap_apply(&trace, NULL) || trace.heap.count != count) return false;
     uintptr_t payloads = (start + trace.heap.payload.used + _Alignof(ta_object) - 1) & ~(uintptr_t)(_Alignof(ta_object) - 1);

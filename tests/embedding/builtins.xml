@@ -1,0 +1,6 @@
+<group name="builtins">
+  <test function="nested_reentry"/>
+  <test function="suspended_builtin"/>
+  <test function="collected_builtin"/>
+  <test function="realm_builtins"/><test function="nary_string_join"/>
+</group>

@@ -1,8 +1,8 @@
-// Generated from spec/host-protocol-v2.xml by spec/host-protocol-generate.xq (mise run
+// Generated from spec/host-protocol.xml by spec/host-protocol-generate.xq (mise run
 // protocol-generate); do not edit. The host protocol's frames, built-in methods, statuses and
 // state transitions, for the harness and the host adapter.
 
-export const NEWEST = 2;
+export const NEWEST = 1;
 
 export const KIND = Object.freeze({
   REQUEST: 0,
@@ -22,8 +22,18 @@ export const frames = Object.freeze([
 
 export const methods = Object.freeze([
   { name: "console.write", wire: "console.write", kind: 4, argumentsMin: 1, argumentsMax: 1, thrownReply: false },
+  { name: "timer.set", wire: "timer.set", kind: 1, argumentsMin: 1, argumentsMax: 1, thrownReply: false },
+  { name: "timer.cancel", wire: "timer.cancel", kind: 4, argumentsMin: 1, argumentsMax: 1, thrownReply: false },
+  { name: "promise.rejection", wire: "promise.rejection", kind: 4, argumentsMin: 1, argumentsMax: 1, thrownReply: false },
   { name: "clock.now", wire: "clock.now", kind: 0, argumentsMin: 0, argumentsMax: 0, thrownReply: false },
   { name: "random.next", wire: "random.next", kind: 0, argumentsMin: 0, argumentsMax: 0, thrownReply: false },
+  { name: "intl.localeData", wire: "intl.localeData", kind: 0, argumentsMin: 1, argumentsMax: 1, thrownReply: true },
+  { name: "intl.timeZone", wire: "intl.timeZone", kind: 0, argumentsMin: 1, argumentsMax: 1, thrownReply: true },
+  { name: "intl.calendarData", wire: "intl.calendarData", kind: 0, argumentsMin: 1, argumentsMax: 1, thrownReply: true },
+  { name: "atomics.wait", wire: "atomics.wait", kind: 0, argumentsMin: 5, argumentsMax: 5, thrownReply: true },
+  { name: "atomics.waitAsync", wire: "atomics.waitAsync", kind: 0, argumentsMin: 6, argumentsMax: 6, thrownReply: false },
+  { name: "atomics.notify", wire: "atomics.notify", kind: 0, argumentsMin: 3, argumentsMax: 3, thrownReply: false },
+  { name: "compiler.allow", wire: "compiler.allow", kind: 0, argumentsMin: 4, argumentsMax: 4, thrownReply: true },
   { name: "tinyscript:host request(method, args)", wire: null, kind: 0, argumentsMin: null, argumentsMax: null, thrownReply: true },
   { name: "tinyscript:host requestAsync(method, args)", wire: null, kind: 1, argumentsMin: null, argumentsMax: null, thrownReply: true },
   { name: "tinyscript:host notify(method, args)", wire: null, kind: 4, argumentsMin: null, argumentsMax: null, thrownReply: false },
@@ -34,6 +44,7 @@ export const STATUS = Object.freeze({
   YIELD: 5,
   EFFECT: 6,
   NOTIFY: 10,
+  WAITING: 11,
   SUSPENDED: 8,
   DONE: 7,
   THROWN: 9,
@@ -105,5 +116,49 @@ export const transitions = Object.freeze([
   { from: "DONE", call: "ta_tinyscript_run", returns: "DONE", to: "DONE", case: "none" },
   { from: "THROWN", call: "ta_tinyscript_run", returns: "THROWN", to: "THROWN", case: "none" },
   { from: "NOTIFY", call: "ta_tinyscript_collect", returns: "OK", to: "NOTIFY", case: "none" },
+  { from: "OK", call: "ta_tinyscript_compile_run", returns: "NOTIFY", to: "NOTIFY", case: "none" },
+  { from: "OK", call: "ta_tinyscript_compile_run", returns: "WAITING", to: "WAITING", case: "none" },
+  { from: "OK", call: "ta_tinyscript_compile_run", returns: "DONE", to: "DONE", case: "none" },
+  { from: "OK", call: "ta_tinyscript_compile_run", returns: "INVALID", to: "INVALID", case: "none" },
+  { from: "OK", call: "ta_tinyscript_compile_run", returns: "LIMIT", to: "LIMIT", case: "none" },
+  { from: "OK", call: "ta_tinyscript_compile_run", returns: "UNSUPPORTED", to: "UNSUPPORTED", case: "none" },
+  { from: "NOTIFY", call: "ta_tinyscript_compile_run", returns: "NOTIFY", to: "NOTIFY", case: "none" },
+  { from: "NOTIFY", call: "ta_tinyscript_compile_run", returns: "WAITING", to: "WAITING", case: "none" },
+  { from: "NOTIFY", call: "ta_tinyscript_compile_run", returns: "DONE", to: "DONE", case: "none" },
+  { from: "NOTIFY", call: "ta_tinyscript_compile_run", returns: "INVALID", to: "INVALID", case: "none" },
+  { from: "NOTIFY", call: "ta_tinyscript_compile_run", returns: "LIMIT", to: "LIMIT", case: "none" },
+  { from: "NOTIFY", call: "ta_tinyscript_compile_run", returns: "UNSUPPORTED", to: "UNSUPPORTED", case: "none" },
+  { from: "NOTIFY", call: "ta_tinyscript_compile_reply", returns: "INVALID", to: "NOTIFY", case: "none" },
+  { from: "WAITING", call: "ta_tinyscript_compile_reply", returns: "OK", to: "WAITING", case: "none" },
+  { from: "WAITING", call: "ta_tinyscript_compile_reply", returns: "INVALID", to: "WAITING", case: "none" },
+  { from: "WAITING", call: "ta_tinyscript_compile_run", returns: "NOTIFY", to: "NOTIFY", case: "none" },
+  { from: "WAITING", call: "ta_tinyscript_compile_run", returns: "WAITING", to: "WAITING", case: "none" },
+  { from: "WAITING", call: "ta_tinyscript_compile_run", returns: "DONE", to: "DONE", case: "none" },
+  { from: "WAITING", call: "ta_tinyscript_compile_run", returns: "INVALID", to: "INVALID", case: "none" },
+  { from: "WAITING", call: "ta_tinyscript_compile_run", returns: "LIMIT", to: "LIMIT", case: "none" },
+  { from: "WAITING", call: "ta_tinyscript_compile_run", returns: "UNSUPPORTED", to: "UNSUPPORTED", case: "none" },
+  { from: "OK", call: "ta_tinyscript_run", returns: "WAITING", to: "WAITING", case: "none" },
+  { from: "YIELD", call: "ta_tinyscript_run", returns: "WAITING", to: "WAITING", case: "none" },
+  { from: "NOTIFY", call: "ta_tinyscript_run", returns: "WAITING", to: "WAITING", case: "none" },
+  { from: "WAITING", call: "ta_tinyscript_run", returns: "DONE", to: "DONE", case: "none" },
+  { from: "WAITING", call: "ta_tinyscript_run", returns: "YIELD", to: "YIELD", case: "none" },
+  { from: "WAITING", call: "ta_tinyscript_run", returns: "EFFECT", to: "EFFECT", case: "none" },
+  { from: "WAITING", call: "ta_tinyscript_run", returns: "NOTIFY", to: "NOTIFY", case: "none" },
+  { from: "WAITING", call: "ta_tinyscript_run", returns: "WAITING", to: "WAITING", case: "none" },
+  { from: "WAITING", call: "ta_tinyscript_run", returns: "SUSPENDED", to: "SUSPENDED", case: "none" },
+  { from: "WAITING", call: "ta_tinyscript_run", returns: "THROWN", to: "THROWN", case: "none" },
+  { from: "WAITING", call: "ta_tinyscript_run", returns: "TRAP", to: "TRAP", case: "none" },
+  { from: "WAITING", call: "ta_tinyscript_run", returns: "LIMIT", to: "LIMIT", case: "none" },
+  { from: "WAITING", call: "ta_tinyscript_run", returns: "UNSUPPORTED", to: "UNSUPPORTED", case: "none" },
+  { from: "WAITING", call: "ta_tinyscript_reply", returns: "OK", to: "WAITING", case: "async-reply" },
+  { from: "WAITING", call: "ta_tinyscript_reply", returns: "INVALID", to: "WAITING", case: "refused" },
+  { from: "YIELD", call: "ta_tinyscript_cancel", returns: "OK", to: "OK", case: "none" },
+  { from: "EFFECT", call: "ta_tinyscript_cancel", returns: "OK", to: "OK", case: "none" },
+  { from: "NOTIFY", call: "ta_tinyscript_cancel", returns: "OK", to: "OK", case: "none" },
+  { from: "SUSPENDED", call: "ta_tinyscript_cancel", returns: "OK", to: "OK", case: "none" },
+  { from: "WAITING", call: "ta_tinyscript_cancel", returns: "OK", to: "TRAP", case: "none" },
+  { from: "OK", call: "ta_tinyscript_cancel", returns: "OK", to: "OK", case: "none" },
+  { from: "DONE", call: "ta_tinyscript_cancel", returns: "OK", to: "DONE", case: "none" },
+  { from: "THROWN", call: "ta_tinyscript_cancel", returns: "OK", to: "THROWN", case: "none" },
 ]);
 

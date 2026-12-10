@@ -7,7 +7,6 @@
 #include "bigint.h"
 #include "number.h"
 #include "instructions.inc"
-#include "array-visitors.inc"
 #include "resolve.h"
 
 /* Where a diagnostic points: a byte of a source, with the compilation that reports it and the
@@ -67,14 +66,40 @@ typedef struct ta_position_site {
     uint32_t source, offset;
 } ta_position_site;
 
+/* A Backend A direct-call fixup (resolved in ta_bc_link once intrinsic_count and dispatch settle). */
+typedef struct ta_bc_call_site {
+    struct ta_bc_call_site *previous;
+    uint32_t owner; /* 0-based index in program->functions */
+    uint32_t op_offset; /* Byte offset of the 2-byte little-endian aux field inside fn->bc_code */
+    uint32_t function; /* Target definition index, TA_CALL_DISPATCH, or UINT32_MAX (construct) */
+} ta_bc_call_site;
+
+/* A source position in Backend A register bytecode (serialized into tinyscript.bc-positions). */
+typedef struct ta_bc_position_site {
+    struct ta_bc_position_site *previous;
+    uint32_t owner; /* 0-based index in program->functions */
+    uint32_t rpc; /* Register bytecode instruction ordinal */
+    uint32_t source, offset;
+} ta_bc_position_site;
+
 typedef struct {
     ta_bytes name;
     bool writable;
 } ta_capture;
 
+enum { TA_FIELD_DECORATED = 1, TA_FIELD_EXTRA };
+
 typedef struct ta_class_field {
     struct ta_class_field *next;
     uint32_t index, after, initializer;
+    /* An auto-accessor's (accessor x, decorators proposal): its getter's and setter's closures,
+     * one-based, over hidden storage the field's entry holds; 0 for any other field. */
+    uint32_t getter, setter;
+    /* A decorated class's (decorators proposal): TA_FIELD_DECORATED for a decorated field or
+     * auto-accessor, whose value passes through its decorators' initializers, its element record
+     * the entry after its own (it takes two); TA_FIELD_EXTRA for an entry that runs its placement's
+     * extra initializers, first after the brand, its key the class's decorator record; else 0. */
+    uint8_t decorated;
     uint8_t kind;
     bool brand; /* The class's private brand: its table's first entry, added before its fields. */
 } ta_class_field;
@@ -90,6 +115,9 @@ typedef struct {
     uint32_t owner, after, capture_count, capture_capacity, named_class;
     ta_capture *captures;
     bool arrow, expression, declaration, implicit_derived, method, home, initializer, static_block;
+    /* An auto-accessor's getter or setter (TA_METHOD_GET or _SET), its body made by the compiler:
+     * its text the field's, its one capture the storage's private name (accessor.storage). */
+    uint8_t auto_accessor;
     uint8_t frame_uses; /* TA_FRAME_*: what its own code and its arrows' use of the frame. */
     bool names_this; /* An arrow whose code, or its arrows', reads this. */
     bool arrow_arguments; /* An arrow whose code, or its arrows', names arguments. */
@@ -117,25 +145,57 @@ typedef struct {
     /* A module evaluated only when an import() asks for it (ta_plan_dynamic_imports): one-based, its
      * evaluator function and the global that marks it evaluated; 0 for a module the start evaluates. */
     uint32_t evaluator, evaluated;
+    /* A "<name>#deferred" module's (import defer): name's source, one-based, which the start loads
+     * and links as it does an import's but leaves to the deferred namespace to evaluate; else 0. */
+    uint32_t deferred;
+    /* A module in an import defer's graph: one-based globals marking its evaluation begun and done,
+     * which ReadyForSyncExecution reads; and for the deferred module itself, one-based, the function
+     * that answers it (TA_EVALUATOR_READY). 0 elsewhere. */
+    uint32_t entered, finished, ready;
+    /* A module in a deferred namespace's graph whose evaluator is async only because what it imports
+     * awaits: one-based, the evaluator a read of the namespace calls, which runs it synchronously,
+     * those awaiting ones being settled by then, and the function holding its steps, which both
+     * evaluators call (ta_deferred_evaluators). 0 elsewhere. */
+    uint32_t synchronous, steps;
+    /* A module in an import cycle of async evaluators: one-based, the member whose evaluator records
+     * the member the cycle was entered at (ta_async_cycles); 0 elsewhere. */
+    uint32_t async_cycle;
+    bool eager; /* The start evaluates it: the entry's imports reach it (ta_plan_async_start). */
+    /* An eager one's place in the start's order (one-based, post-order) and the module its import
+     * cycle was entered at (one-based; itself outside a cycle), whose evaluation ends the cycle's. */
+    uint32_t order, cycle;
     const char *link_error; /* A module only an import() reaches that does not link: why (ta_link_error). */
     ta_tinyscript_diagnostic early; /* An early error found reading the module, kept until its reach is known. */
     bool has_early;
+    /* An import of the module names no module the program can have: the status its refusal had, or
+     * TA_TINYSCRIPT_OK. Only an import() reaching it, the error is a load error, not a link error. */
+    ta_tinyscript_status unloaded;
 } ta_module_plan;
 
 /* An import() of a module (ECMA-262 13.3.10): where it is, and the namespace module of what it loads. */
 typedef struct ta_dynamic_import {
     struct ta_dynamic_import *next;
     uint32_t source, offset;
-    uint32_t namespace; /* The generated namespace module of the imported module; UINT32_MAX: a source the request lacks. */
-    bool json; /* Its options name type "json" (an object literal's): the namespace is the JSON module's. */
+    /* The generated namespace module of the imported module; TA_IMPORT_MISSING: a source the request
+     * lacks; TA_IMPORT_COMPUTED: a specifier that is not a string literal, resolved when it runs
+     * among the program's modules (ta_computed_import_targets). */
+    uint32_t namespace;
+    /* The type its options name (an object literal's): 0 none, 1 "json", 2 "text", 3 "bytes"; the
+     * namespace is then the JSON, text or bytes module's. A computed one's: 1 for import.defer(). */
+    uint8_t type;
+    /* An import defer statement's: its namespace is read synchronously, when its module is ready
+     * (the deferred module's ready function), not in a job the import() queues. */
+    bool deferred;
 } ta_dynamic_import;
 
+/* TA_IMPORT_SOURCE: import.source(), which loads no namespace; type is 1 when the specifier names
+ * a module (a source text module, which has no source phase: a SyntaxError), 0 when it names none,
+ * 2 for "<module source>", the host's one module source (tinyscript:module-source). */
+static const uint32_t TA_IMPORT_MISSING = UINT32_MAX, TA_IMPORT_COMPUTED = UINT32_MAX - 1, TA_IMPORT_SOURCE = UINT32_MAX - 2;
+
 /* A call site's target before linking: a function's index, UINT32_MAX for
- * a construction, or one of these (a visitor adds its key to TA_CALL_VISITOR). */
-enum { TA_CALL_DISPATCH = 0x40000000, TA_CALL_VISITOR = TA_CALL_DISPATCH + 1 };
-/* A lowered library body (ta_lowered_visitors) adds its index to TA_CALL_LOWERED; linking compiles
- * the bodies a program calls, each once (d-library-bodies). */
-static const uint32_t TA_CALL_LOWERED = UINT32_MAX - 16;
+ * a construction, or a dispatch. */
+enum { TA_CALL_DISPATCH = 0x40000000 };
 /* A JSON call's operator carries its route above the intrinsic: the guest body directly, or the
  * native call with the guest body when it returns null (d-json-guest). */
 enum { TA_JSON_GUEST = 0x100, TA_JSON_FALLBACK = 0x200 };
@@ -165,6 +225,9 @@ typedef struct ta_namespace_plan {
     ta_namespace_export *exports;
 } ta_namespace_plan;
 
+/* An interned literal: its record's one-based offset in the program's data (0: empty) and hash. */
+typedef struct { uint32_t offset, hash; } ta_literal_slot;
+
 typedef struct {
     ta_module_binding *bindings, *last_binding;
     ta_export_entry *exports, *last_export;
@@ -172,9 +235,6 @@ typedef struct {
     uint32_t binding_count, flag_count, start_function;
     uint32_t module_body; /* One-based: the async body a top-level await runs the module steps in, or 0. */
     bool evaluate_modules, script_entries, regex_objects, needs_descriptors;
-    /* The first import defer or import source, refused once every module of the graph has read
-     * (a module it names that does not parse is reported first); 0 when none, else its offset + 1. */
-    uint32_t phase_import_source, phase_import_at;
     ta_compiled_pattern *patterns;
     uint32_t pattern_count;
     ta_bytes regexps; /* tinyscript.regexp's body after its version (ta_image.regexps). */
@@ -184,8 +244,17 @@ typedef struct {
     ta_bytes position_section; /* tinyscript.positions's body after its version (ta_image.positions). */
     ta_dynamic_import *dynamic_imports;
     uint32_t import_helper; /* One-based: the generated module whose dynamicImport an import() calls. */
+    /* One-based: the generated module whose asyncEvaluate starts an async evaluator once and hands
+     * every caller its promise (ta_evaluate_helper); 0 in a program with no async evaluator. */
+    uint32_t evaluate_helper;
+    uint32_t decorator_helper; /* One-based: the generated module a decorated class calls (imports.c). */
     uint32_t import_refusal; /* One-based: the function an import() after a failed evaluation calls (it traps). */
     uint32_t import_missing; /* One-based: the evaluator of an import() of a source the request lacks (it throws). */
+    bool computed_imports; /* An import() names a computed specifier: every module gets a namespace module. */
+    /* A direct eval: its code's import() resolves as a computed one of the eval's source does, through
+     * the importer the call passes it ($tinyscript$import, ta_tree_direct_eval_call). */
+    bool eval_imports;
+    bool computed_defers; /* An import.defer() does: every module gets a deferred module too. */
     /* The tables grow in the compilation's arena (ta_grow_table); each
      * capacity counts entries. addressed and table_functions are sized once the closures
      * are known. */
@@ -194,24 +263,15 @@ typedef struct {
     ta_source_facts **sources; /* Each source's facts stay where they are as the table grows. */
     struct ta_class_plan *classes; /* Each class's fields and constructor closures (ta_class_at). */
     uint32_t function_count, function_capacity, import_capacity, closure_capacity, source_capacity;
-    uint32_t definitions, closure_count, array_visitor, species_result, promise_driver, async_generator_driver;
-    bool uses_promise; /* The program names Promise: it links the promise driver. */
-    uint32_t promise_source; /* One-based: the promise driver's module, a source of the compilation's own. */
-    uint32_t async_generator_source; /* One-based: the async generator driver's module, when the program has an async generator. */
-    ta_tinyscript_diagnostic promise_cause; /* Where the program linked the promise driver (Promise, async; else the entry), where a refusal inside a driver is reported. */
-    uint32_t wide_lowered[TA_LOWERED_COUNT]; /* Lowered members the wider visitor calls by name. */
-    uint64_t wide_named[2]; /* Bit k: the program names ta_wide_visitor_names[k]; it links the lowered bodies they reach. */
-    uint64_t proxy_named[2]; /* The same, for the names whose bodies only a Proxy reaches: they join wide_named when
-                              * the program can reach Proxy (d-intrinsic-families, ta_note_proxy_names). */
-    bool names_string; /* The program names the String global. */
-    bool names_number; /* The program names the Number global. */
+    uint32_t definitions, closure_count;
+    bool uses_promise; /* The program names Promise or async: module evaluation drains jobs. */
     bool dynamic_visitors;
     /* The prescan of the sources' leaves (binding.c): the most arguments a call may pass, and whether
      * the program calls Number and names valueOf or toString. */
     uint32_t scan_arity;
     bool calls_number, names_conversion;
     uint8_t families; /* The intrinsic families it can reach (d-intrinsic-families). */
-    bool extended_visitors; /* The program names a member of the wider visitor (array-visitors.xsl). */
+    bool extended_visitors; /* The program names a member whose bytecode calls back with up to four arguments (ta_wide_visitor_names). */
     ta_lexical **closures;
     uint32_t import_count;
     uint32_t *modules; /* Per source, as are wanted, namespace_module and namespace_target. */
@@ -228,6 +288,10 @@ typedef struct {
     uint32_t intrinsic_count;
     ta_call_site *calls;
     ta_position_site *positions;
+    ta_bc_call_site *bc_calls;
+    ta_bc_position_site *bc_positions;
+    ta_bytes bc_position_section;
+    uint32_t target; /* ta_tinyscript_target from compile request */
     bool *addressed; /* Per definition and closure. */
     uint32_t *table_functions; /* Per table slot: TA_FIRST_GUEST_SLOT, then each definition and closure. */
     uint32_t table_count;
@@ -235,12 +299,24 @@ typedef struct {
     uint32_t dispatch, construct, definition_driver, own_value_driver, iterable_driver;
     uint16_t coercions[TA_ALL_INTRINSICS];
     ta_arena *scratch;
-    uint32_t literal_offsets[256]; /* One-based offsets of interned UTF-16 records. */
+    /* The interned UTF-16 records: an open-addressed table of a power-of-two capacity, taken from the
+     * arena's top (ta_grow_table) on the first literal and doubled at half full, so a small program
+     * needs little and a large bundle keeps deduplicating. Each slot is a one-based offset into data
+     * and the record's hash, kept so the table rehashes without reading the records again. */
+    ta_literal_slot *literals;
+    uint32_t literal_capacity, literal_count;
     uint32_t literal_base; /* Added to every literal reference: nonzero in a linked compilation. */
+    uint32_t template_site_count; /* Dense index for linked tagged-template sites ($tinyscript$templates[i]). */
     bool linked; /* Code compiled at run time (ta_compile_call). */
+    /* The built-ins' sources (builtins/NAME.ts, ta_compile_call): every body is the library's, a body may
+     * call a privileged intrinsic by its name, and none reads the global object (d-bc-builtins). */
+    bool builtins;
     const ta_image_layout *layouts, *layout_buckets[64];
     ta_buffer data;
     ta_buffer code;
+    /* A write into code or data found no room: a LIMIT then names the image's buffer when it bounded
+     * them (ta_compile_module), else the workspace. */
+    bool output_full;
 } ta_program;
 
 typedef struct {
@@ -256,9 +332,11 @@ typedef struct {
     bool session; /* slot names a realm slot: a session variable of the request. */
 } ta_binding;
 
-/* The pattern temporaries a finished destructuring gave back, for the next one to take
- * (lower-tree.h's lowering), and as many a linked start function's modules hand on. */
-enum { TA_TREE_SPARE = 256 };
+/* The ranges of slots a linked start function's modules hand on to the next (ta_body). */
+enum { TA_MODULE_SPARE_RANGES = 8 };
+
+/* The Backend A bytecode of a function written as several trees (src/emit-bc.c). */
+typedef struct ta_bc_series ta_bc_series;
 
 typedef struct {
     ta_function *function;
@@ -269,16 +347,20 @@ typedef struct {
     uint32_t temporary_slots[4]; /* One-based scratch slots for Number and managed references. */
     uint32_t argument_slot_count;
     /* A linked program's start function lowers its modules' top levels one after another: the frame
-     * slots the modules before took, free once they ran, which the next module's lowering starts with:
-     * the first TA_TREE_SPARE, as many as a lowering takes. */
-    uint16_t module_spare[TA_TREE_SPARE];
+     * slots the modules before took, free once they ran, which the next module's lowering starts with,
+     * as ranges [first, end) of slots, a module's joined to the one before when they meet (they do
+     * unless code between them took slots); past TA_MODULE_SPARE_RANGES the latest replaces the last. */
+    struct { uint32_t first, end; } module_spare[TA_MODULE_SPARE_RANGES];
     uint32_t module_spare_count;
     bool original_intrinsics, effectful;
+    /* Calls are recorded, their intrinsics imported and their sites listed, with nothing written:
+     * register code stands in for the body's WebAssembly (ta_ir_record_calls). */
+    bool calls_only;
     bool library;
-    uint32_t reducer; /* A library visitor's numeric reducer, one-based (numericReducer). */
     uint32_t generator; /* One-based: the generator object's local, then a value's and a resume kind's. */
     ta_bytes initializing;
     const ta_place *place; /* While ta_compile_body runs: the source its throw sites are in (ta_mark_token). */
+    ta_bc_series *bc_series; /* While its trees are written one after another (a module's start): their bytecode so far. */
     ta_program *program;
     ta_writer writer;
 } ta_body;
@@ -297,6 +379,9 @@ typedef struct {
     size_t data_length;
     ta_call_site *calls;
     ta_position_site *positions;
+    ta_bc_call_site *bc_calls; /* The register code's lists and payload live in the arena too. */
+    ta_bc_position_site *bc_positions;
+    ta_bytes bc_code;
     uint32_t intrinsic_count;
     uint32_t local_count;
     uint32_t temporary_slots[4];
@@ -316,24 +401,41 @@ extern const uint8_t ta_compiler_source[];
 /* A construct outside the supported profile, or a limit: TA_TINYSCRIPT_UNSUPPORTED. */
 bool ta_error(const ta_place *place, const char *message);
 
+/* A re-export of a CommonJS module (module.exports = require(specifier)), asked of the importer: the
+ * specifier as written and where; answered with the named exports of the module it names when that
+ * is CommonJS too (commonjs set), which the re-exporting module declares as its own. */
+typedef struct {
+    ta_bytes specifier;
+    uint32_t offset;
+    const ta_bytes *names;
+    uint32_t name_count;
+    bool commonjs;
+    uint32_t target; /* The source the specifier names, UINT32_MAX for none. */
+} ta_commonjs_reexport;
 /* A source read for an import, and how to ask whether its package's type is "module" (asked only of a
- * .js source that looks CommonJS). */
+ * .js source that looks CommonJS) and what a re-export names. */
 typedef struct {
     ta_bytes name, text;
     uint32_t index;
     bool (*module_type)(void *context, uint32_t index);
+    /* Fills reexport; false when the compilation failed. */
+    bool (*reexport)(void *context, uint32_t index, ta_commonjs_reexport *reexport);
     void *context;
 } ta_commonjs_source;
 /* The text to compile: the source's own, or, for a CommonJS module, its wrapper's, the original
- * shift bytes in (commonjs.c, d-commonjs-interop). */
+ * shift bytes in, and the named exports the wrapper declares (commonjs.c, d-commonjs-interop). */
 typedef struct {
     ta_bytes text;
     uint32_t shift;
     bool commonjs;
+    const ta_bytes *names;
+    uint32_t name_count;
 } ta_commonjs_result;
 bool ta_commonjs_wrap(ta_compilation *compilation, const ta_commonjs_source *source, ta_commonjs_result *result);
 /* A source of the request's own, wrapped when it is a CommonJS module (imports.c); a Script never is. */
 bool ta_commonjs_supplied(ta_compilation *compilation, ta_program *program, uint32_t index);
+/* Adds the evaluate helper (program->evaluate_helper) to the program's modules, once. */
+bool ta_evaluate_helper(ta_compilation *compilation, ta_program *program);
 /* An early error ECMA-262 defines (a SyntaxError before evaluation): TA_TINYSCRIPT_INVALID. */
 bool ta_early_error(const ta_place *place, const char *message);
 /* A limit of the compiler's, as deep nesting meets one: TA_TINYSCRIPT_LIMIT. */
@@ -353,12 +455,13 @@ ta_bytes ta_node_text(const ta_source_tree *tree, const ta_syntax_node *node);
 bool ta_node_field(ta_syntax_node *node, ta_grammar_field field);
 bool ta_node_first(ta_syntax_node *node);
 bool ta_node_next(ta_syntax_node *node);
-/* Whether the node has a direct child token or keyword spelled so. */
-bool ta_node_has(const ta_source_tree *tree, const ta_syntax_node *node, const char *spelling);
 bool ta_trivia_symbol(ta_grammar_symbol symbol);
-/* A node sought in a tree: where it starts and its symbol. */
-typedef struct { uint32_t offset; ta_grammar_symbol symbol; } ta_node_sought;
-/* The innermost node of the tree that starts at the offset and has the symbol: false for none. */
+/* A node sought in a tree: where it starts and its symbol, and a node near it to search from (NULL:
+ * the root). */
+typedef struct { uint32_t offset; ta_grammar_symbol symbol; const ta_syntax_node *near; } ta_node_sought;
+/* The innermost node of the tree that starts at the offset and has the symbol: false for none. From a
+ * near node, only the subtree of its lowest ancestor that starts before the offset and holds it is
+ * searched, which holds every such node: a search costs the depth and width near it, not the root's. */
 bool ta_node_at(const ta_syntax *syntax, ta_node_sought sought, ta_syntax_node *node);
 /* A walk of a node's subtree in document order, trivia included, the node itself first. */
 typedef struct { ta_syntax_node node; uint32_t root_depth; bool started; } ta_node_walk;
@@ -391,6 +494,10 @@ void ta_include_module(ta_program *program, uint32_t source);
  * which a restored emission never takes back (ta_grow_table). The reserve
  * functions make room for count entries; false when the arena is spent. */
 void *ta_grow_table(ta_arena *arena, ta_bytes old, size_t bytes);
+/* Takes back the interned literals whose records lie past data_length (a restored emission's). */
+void ta_drop_literals_after(ta_program *program, size_t data_length);
+/* Makes or grows the literal table before a lowering takes the arena's top (literal.c). */
+void ta_reserve_literals(ta_program *program, uint32_t source_bytes);
 /* bytes from the arena's top, 8-aligned and not cleared, for stacks that write each entry before
  * reading it; NULL when the arena is spent. */
 void *ta_take_top(ta_arena *arena, size_t bytes);
@@ -409,8 +516,20 @@ uint32_t ta_import_path(const ta_module_reader *reader, ta_specifier specifier, 
 bool ta_imports(const ta_module_reader *reader, const ta_syntax_node *statement);
 /* An import() call: its module read with the program, and the import recorded (ta_dynamic_import). */
 bool ta_read_dynamic_import(const ta_module_reader *reader, const ta_syntax_node *node);
-/* Whether the entry's static imports reach source (the start links and evaluates it). */
-bool ta_statically_reached(const ta_program *program, uint32_t entry, uint32_t source);
+/* A direct eval (eval called by its bare name): the code it compiles may run import(), so the program
+ * gets what a computed import() needs (the helper, every module's namespace module, the candidates),
+ * once. Code compiled at run time gets none: its import() calls its caller's importer. */
+bool ta_read_direct_eval(const ta_module_reader *reader, const ta_syntax_node *node);
+/* The decorators helper module, added the first time a decorator is read. */
+bool ta_decorator_helper(const ta_module_reader *reader);
+/* When an import() names a computed specifier: a namespace module for each module read so far that
+ * has none, which the inventory reads with the other namespace modules. */
+bool ta_computed_import_targets(ta_compilation *compilation, ta_program *program);
+/* When an import() names a computed specifier: every module source of the request the program has
+ * not read yet (a host's candidates: the entry's siblings, test262's fixtures), to be read too. */
+void ta_computed_import_candidates(ta_compilation *compilation, ta_program *program);
+/* Whether the start (the entry, the scripts) or their static imports reach source: the start links and evaluates it. */
+bool ta_statically_reached(const ta_program *program, const ta_tinyscript_compile_request *request, uint32_t source);
 /* An export statement: handled is set when it was all of the statement (no declaration follows). */
 bool ta_exports(const ta_module_reader *reader, const ta_syntax_node *statement, bool *handled);
 bool ta_add_export(const ta_module_reader *reader, ta_export_entry entry);
@@ -434,10 +553,6 @@ bool ta_hoist_module_vars(const ta_module_reader *reader, const ta_syntax_node *
 /* binding.c */
 bool ta_inventory(ta_compilation *compilation, ta_program *program,
                          ta_tinyscript_compiler *scanner);
-static inline bool ta_private_identifier(ta_bytes text)
-{
-    return text.length > 1 && text.data[0] == '#';
-}
 bool ta_inventory_closures(ta_compilation *compilation, ta_program *program);
 /* Where a closure is made: the start byte of its node (a method's parameters) in a source, and its
  * owner (UINT32_MAX: any). */
@@ -456,11 +571,6 @@ const ta_class_plan *ta_class_at(const ta_program *program, uint32_t source, uin
 uint32_t ta_callable(const ta_program *program, uint32_t source, ta_bytes name);
 /* lower-protocol.c: fixed sequences the drivers repeat, which the IR declares as fragments too
  * (spec/tinyscript.xml, /tinyscript/ir/fragment; tests/ir.c compares them). */
-typedef struct { uint32_t receiver, method, argument; uint8_t type; } ta_protocol_call;
-void ta_dispatch_one(ta_body *body, ta_protocol_call call);
-void ta_search_method(ta_body *body, uint32_t pattern);
-void ta_value_is_native(ta_body *body, unsigned id);
-void ta_nullish_local(ta_body *body, uint32_t slot);
 
 /* lower-operator.c */
 void ta_index_instruction(ta_writer *writer, uint8_t opcode, uint32_t index);
@@ -469,38 +579,35 @@ void ta_call_intrinsic(ta_body *body, uint32_t intrinsic);
 void ta_call_definition(ta_body *body, uint32_t function);
 /* The same calls without the throw-site mark, which the IR writes from its node (src/ir.c). */
 void ta_intrinsic_call(ta_body *body, uint32_t intrinsic);
-void ta_definition_call(ta_body *body, uint32_t function);
-/* The instruction emitted next is a throw site, at byte offset of the body's source. */
-void ta_mark_token(ta_body *body, uint32_t offset);
-void ta_load(ta_writer *writer, uint8_t opcode);
+/* False when the workspace has no room for the call site: the body's writer is left as it was. */
+bool ta_definition_call(ta_body *body, uint32_t function);
+/* The instruction emitted next is a throw site, at byte offset of the body's source. False when the
+ * workspace has no room for the site. */
+bool ta_mark_token(ta_body *body, uint32_t offset);
+/* Whether the body's code is all written. Only a write that found the code full fails its writer;
+ * the program remembers it (output_full). */
+bool ta_body_written(ta_body *body);
 void ta_box_value(ta_body *body, uint8_t type);
 ta_emission_mark ta_mark_emission(const ta_body *body);
 void ta_restore_emission(ta_body *body, const ta_emission_mark *mark);
-void ta_emit_type_name(ta_writer *writer, unsigned name);
-void ta_number_constant(ta_writer *writer, double value);
-bool ta_throw_error(ta_emitter at, uint32_t kind, ta_bytes message);
 
 
 /* literal.c */
-bool ta_emit_matcher(ta_emitter at, const ta_regex_table *table, bool cli);
 bool ta_intern_string(ta_emitter at, ta_string_request request, uint32_t *offset);
 bool ta_regex_literal(ta_bytes literal, ta_regex_request *request);
 ta_compiled_pattern *ta_pattern_at(const ta_program *program, ta_regex_request request);
 bool ta_collect_regexes(ta_compilation *compilation, ta_program *program);
+bool ta_regex_dfa_fits(ta_arena *scratch, ta_bytes text);
+const ta_resolved_source *ta_tree_resolved(const struct ta_tree_facts *facts);
 bool ta_collect_namespaces(ta_compilation *compilation, ta_program *program);
-bool ta_emit_string(ta_emitter at, ta_literal literal);
-void ta_dynamic_constant(ta_writer *writer, uint8_t kind);
-void ta_await_value(ta_body *body);
 bool ta_plain_parameters(const ta_function *function);
 uint32_t ta_parameter_length(const ta_function *function);
-void ta_generator_completion(ta_body *body);
 uint32_t ta_module_steps(const ta_program *program);
 void ta_empty_block(ta_writer *writer, uint8_t opcode);
 void ta_open_label(ta_body *body, uint8_t opcode);
 void ta_close_label(ta_body *body);
 /* Whether a source is a Script (its top level a global environment), not a module. */
 bool ta_script_source(const ta_program *program, uint32_t source);
-void ta_note_proxy_names(ta_program *p);
 ta_function *ta_generic_entry(ta_program *program, uint32_t parameters);
 bool ta_describe_callable(ta_emitter at, const ta_function *source, ta_function *entry);
 /* A new local of the function's frame, of the given type: its slot, or UINT32_MAX past TA_MAX_LOCALS
@@ -509,13 +616,7 @@ uint32_t ta_frame_local(ta_arena *arena, ta_function *fn, uint8_t type);
 /* Appends a local of the given type to the function; false past TA_MAX_LOCALS or the arena. */
 bool ta_append_local_type(ta_arena *arena, ta_function *fn, uint8_t type);
 /* protocol.c */
-/* A name as the source uses it: after a dot, called, a member of JSON. */
-typedef struct {
-    ta_bytes name;
-    bool after_dot, called, of_json;
-} ta_name_use;
-/* Notes the String and Number globals and the wider visitor's names the program uses. */
-void ta_note_wide_names(ta_program *p, const ta_name_use *use);
+/* A name as the source uses it: after a dot or not. */
 bool ta_build_descriptor_driver(ta_program *program);
 bool ta_build_own_value_driver(ta_program *program);
 bool ta_build_iterable_driver(ta_program *program);
@@ -526,9 +627,6 @@ struct ta_tree_unit;
 bool ta_build_dispatch(ta_compilation *compilation, const struct ta_tree_unit *unit, ta_program *program);
 /* lower-tree.h: compiles the function from its tree when it covers it (also declared there). */
 bool ta_tree_function(const struct ta_tree_unit *unit, ta_place *place, ta_body *body);
-/* The array methods' visitors the program calls, lowered from the library's sources (source_count,
- * reserved), each from its tree through the unit (lower-tree.h). */
-bool ta_build_visitors(const struct ta_tree_unit *unit, ta_program *p);
 
 bool ta_bitwise_operator(uint8_t opcode);
 

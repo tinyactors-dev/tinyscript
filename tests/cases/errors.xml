@@ -86,9 +86,9 @@ console.log(a as Foo &lt; b);
     <command args="compile --out build/ expected.js"><exit>failure</exit><matches stream="stderr" pattern="expected.js:1:22: syntax error: expected .*`\)` here"/></command>
   </case>
   <case id="too-deep">
-    <description>Nesting deeper than the parsers take (20,000 parentheses) is a limit at its position, never a syntax error.</description>
+    <description>Nesting as deep as 20,000 parentheses compiles and runs: the parser's stack and the lowering's frames grow with the workspace, with no depth of their own.</description>
     <file name="too-deep.js">export function main() { return <repeat count="20000">(</repeat>1<repeat count="20000">)</repeat>; }</file>
-    <command args="compile --out build/ too-deep.js"><exit>failure</exit><matches stream="stderr" pattern="too-deep.js:1:[0-9]*: nesting deeper than"/></command>
+    <command args="run too-deep.js"><stdout>1</stdout></command>
   </case>
   <case id="invalid-private-undeclared">
     <description>A private name read that its class does not declare is an early error.</description>
@@ -107,8 +107,8 @@ console.log(a as Foo &lt; b);
   </case>
   <case id="planned-global">
     <description>A planned global is absent to feature detection and refused, by name, where it is used.</description>
-    <file name="planned.js">export function main() { try { DisposableStack.from(1); } catch (error) { return 1; } return 2; }</file>
-    <command args="run planned.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: DisposableStack</contains></command>
+    <file name="planned.js">export function main() { try { WebAssembly.validate(1); } catch (error) { return 1; } return 2; }</file>
+    <command args="run planned.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: WebAssembly</contains></command>
   </case>
   <case id="this-parameter-arrow">
     <description>An arrow function has no 'this' parameter: a syntax error.</description>
@@ -150,50 +150,23 @@ eval("2");
     </file>
     <command args="run direct-eval.js"><exit>failure</exit><contains stream="stderr">direct eval at a module's top level</contains></command>
   </case>
-  <case id="collection-iterable-refusal">
-    <description>A built-in's refusal carries its reason too.</description>
+  <case id="collection-iterable">
+    <description>A collection built from an iterable other than an array, a collection of its kind or a string, which a native refused, runs on the iteration driver.</description>
     <file name="collection.js">export function main() { const Collection = Map; const entries = { [Symbol.iterator]() { return [[1, 2]][Symbol.iterator](); } }; return new Collection(entries).size; }</file>
-    <command args="run collection.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: a collection built from an iterable other than an array, a collection of its kind or a string</contains></command>
-  </case><case id="index-getter-refusals"><description>A built-in that would read an array's index getter from C refuses by name; it never traps or answers without calling the getter: at, includes, and a Set built from the array.</description><file name="at.js">const lines = [10, 20]; Object.defineProperty(lines, "0", { get() { return 15; } }); console.log(lines.at(0));</file><file name="includes.js">const lines = [10, 20]; Object.defineProperty(lines, "0", { get() { return 15; } }); console.log(lines.includes(15));</file><file name="set.js">const lines = [10, 20]; Object.defineProperty(lines, "0", { get() { return 15; } }); console.log(new Set(lines).size);</file><command args="run at.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: a built-in reading an index getter</contains></command><command args="run includes.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: an array search over an index getter</contains></command><command args="run set.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: a collection built from an index getter</contains></command></case>
-  <case id="weakref-property-refusal">
-    <description>A WeakRef holds no own property yet: a write of one is refused by name, never a trap of the engine.</description>
-    <file name="weakref.js">const session = { id: 7 }; const ref = new WeakRef(session); ref.label = "session"; console.log(ref.label);</file>
-    <command args="run --script weakref.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: an own property of a WeakRef</contains></command>
-  </case>
-  <case id="url-search-params-foreach-refusal">
-    <description>URLSearchParams's forEach calls guest code, which a native does not: refused by name until it runs on the native driver (p2-native-builtins).</description>
-    <file name="for-each.js"><![CDATA[const filters = new URLSearchParams("status=open&tag=urgent"); filters.forEach((value, name) => console.log(name, value));]]></file>
-    <command args="run --script for-each.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: URLSearchParams's forEach, which calls guest code</contains></command>
-  </case>
-  <case id="url-search-params-iterator-refusal">
-    <description>URLSearchParams's entries, keys and values are refused by name until its iterators are built (p2-web-platform).</description>
-    <file name="entries.js">const filters = new URLSearchParams("status=open"); console.log(filters.entries());</file>
-    <command args="run --script entries.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: URLSearchParams's iterators</contains></command>
-  </case>
-  <case id="url-search-params-iterable-refusal">
-    <description>A URLSearchParams made from an iterable other than an array or a URLSearchParams (here a Map) is refused by name until the iterable is read on the native driver (p2-web-platform).</description>
-    <file name="iterable.js">const filters = new URLSearchParams(new Map([["status", "open"]])); console.log(filters.toString());</file>
-    <command args="run --script iterable.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: a URLSearchParams made from an iterable other than an array or a URLSearchParams</contains></command>
-  </case>
-  <case id="proxy-for-in">
-    <description>A for-in over a Proxy is refused by name until its traps run in guest code, never a trap of the engine.</description>
-    <file name="proxy-for-in.js">for (const key in new Proxy({ id: 1 }, {})) console.log(key);</file>
-    <command args="run proxy-for-in.js"><exit>failure</exit><contains stream="stderr">unsupported runtime operation: a for-in or a key listing of a Proxy</contains></command>
-  </case>
-  <case id="proxy-for-in-function">
-    <description>A for-in over a Proxy inside a function, whose names come from the proxy's getOwnPropertyNames body through the library image, is refused by name at its enumerability test, never a trap of the engine.</description>
-    <file name="proxy-for-in.js">export function main() { const seen = []; for (const key in new Proxy({ id: 1 }, {})) seen.push(key); return seen.join(); }</file>
-    <command args="run proxy-for-in.js"><exit>failure</exit><contains stream="stderr">unsupported runtime operation: a for-in or a key listing of a Proxy</contains></command>
-  </case>
-  <case id="date-subclass-no-arguments">
-    <description>A Date subclass constructed with no arguments is refused, naming why.</description>
-    <file name="date.js">export function main() { class Day extends Date {} return new Day(5).getTime() === 5 ? new Day().getTime() : 0; }</file>
-    <command args="run date.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: a Date subclass constructed with no arguments</contains></command>
-  </case>
+    <command args="run collection.js"><stdout>1</stdout></command>
+  </case><case id="index-getter-reads"><description>A built-in that reads an array's index getter calls it, in bytecode where the C path cannot: at, includes, and a Set built from the array.</description><file name="at.js">const lines = [10, 20]; Object.defineProperty(lines, "0", { get() { return 15; } }); console.log(lines.at(0));</file><file name="includes.js">const lines = [10, 20]; Object.defineProperty(lines, "0", { get() { return 15; } }); console.log(lines.includes(15));</file><file name="set.js">const lines = [10, 20]; Object.defineProperty(lines, "0", { get() { return 15; } }); console.log(new Set(lines).size);</file><command args="run at.js"><stdout>15</stdout></command><command args="run includes.js"><stdout>true</stdout></command><command args="run set.js"><stdout>2</stdout></command></case>
   <case id="reflect-construct-value">
-    <description>Reflect.construct read as a value is refused, by name: its call needs a construct path of its own.</description>
-    <file name="construct-value.js">export function main() { const make = Reflect.construct; return 0; }</file>
-    <command args="compile --out build/ construct-value.js"><exit>failure</exit><contains stream="output">Reflect.construct as a value waits for the library image (d-effect-natives)</contains></command>
+    <description>Reflect.construct read as a value is the realm's native: called through it, it constructs as new does, with an optional newTarget, a constructor's object result or its receiver, and a native target's own object.</description>
+    <file name="construct-value.js">export function main() {
+  const make = Reflect.construct;
+  class Order { constructor(id) { this.id = id; } }
+  class Paid extends Order {}
+  function Swap() { this.id = 1; return { id: 2 }; }
+  const paid = make(Order, [7], Paid);
+  return [typeof make, make.length, make.name, make === Reflect.construct, make(Order, [42]).id, paid instanceof Paid,
+    paid.id, make(Swap, []).id, make(Map, [[[1, 3]]]).get(1)].join();
+}</file>
+    <command args="run construct-value.js"><exit>success</exit><stdout>"function,2,construct,true,42,true,7,2,3"</stdout></command>
   </case>
   <case id="bigint-cast-0-5">
     <description>BigInt of 0.5 throws after its other arguments ran.</description>
@@ -271,13 +244,13 @@ export function main() { return BigInt("123n", later()); }
     <description>1n / 0n throws, from a compiled image.</description>
     <file name="zero.js">export function main() { return 1n / 0n; }</file>
     <command args="compile --out build/ zero.js"/>
-    <command args="run build/zero.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/zero.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="bigint-remainder-zero">
     <description>1n % 0n throws, from a compiled image.</description>
     <file name="zero.js">export function main() { return 1n % 0n; }</file>
     <command args="compile --out build/ zero.js"/>
-    <command args="run build/zero.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/zero.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="invalid-list-let-twice">
     <description>A declaration list that declares a let twice is refused.</description>
@@ -399,6 +372,85 @@ export function main() { return BigInt("123n", later()); }
     <file name="script-using.js">using c = null;</file>
     <command args="run --script script-using.js"><exit>failure</exit><contains stream="output">syntax error: a using declaration at a script's top level</contains></command>
   </case>
+  <case id="case-using">
+    <description>A using declaration directly in a case or default clause is a syntax error.</description>
+    <file name="case-using.js">export function main() { switch (0) { default: using c = null; } }</file>
+    <command args="run case-using.js"><exit>failure</exit><contains stream="output">syntax error: a using declaration directly in a case or default clause</contains></command>
+  </case>
+  <case id="eval-using">
+    <description>Eval code is a Script: a using declaration at its top level is a SyntaxError its caller can catch, direct or indirect; in a block or a function inside it, one is allowed.</description>
+    <file name="eval-using.js">function direct() { try { eval('using x = null;'); return "ran"; } catch (e) { return e.name; } }
+function indirect() { try { (0, eval)('using y = null;'); return "ran"; } catch (e) { return e.name; } }
+function nested() { return eval('{ using x = null; } function k() { using z = null; return 2; } k()'); }
+console.log(direct(), indirect(), nested());</file>
+    <command args="run eval-using.js"><stdout>SyntaxError SyntaxError 2</stdout></command>
+  </case>
+  <case id="two-defaults">
+    <description>More than one default clause in a switch is a syntax error.</description>
+    <file name="two-defaults.js">export function main(v) { switch (v) { default: break; case 1: default: } }</file>
+    <command args="run two-defaults.js"><exit>failure</exit><contains stream="output">syntax error: more than one default clause in a switch</contains></command>
+  </case>
+  <case id="using-of-of">
+    <description>for (using of of [...]) iterates the name using over of[...] per ECMA-262 14.7.5.</description>
+    <file name="using-of-of.js">export function main() { var using, of = [[9], [8], [7]], r = [];
+for (using of of [0, 1, 2]) r.push(using);
+return r; }</file>
+    <command args="run using-of-of.js"><stdout>[7]</stdout></command>
+  </case>
+  <case id="using-of-of-forms">
+    <description>for (using of of e) is never a using declaration (14.7.5): the name using takes the values of of[e], of(e), or of itself, with a comment between using and of too.</description>
+    <file name="using-of-of-forms.js">export function main() {
+  var using, r = [];
+  var of = [[9], [8], [7]];
+  for (using of of [0, 1, 2]) r.push(using);
+  for (using of of) r.push(using[0]);
+  for (using /* comment */ of of[0]) r.push(using);
+  of = (n) => [n, n + 1];
+  for (using of of(5)) r.push(using);
+  return r;
+}</file>
+    <command args="run using-of-of-forms.js"><stdout>[7,9,8,7,9,5,6]</stdout></command>
+  </case>
+  <case id="using-of-of-syntax">
+    <description>for (using of of ...) reads of[...] or of followed by an expression: a spread, an empty key, or a second name after of is a syntax error, not a using declaration of of.</description>
+    <file name="spread.js">export function main() { var using, of = []; for (using of of [a, ...b]) ; }</file>
+    <file name="empty.js">export function main() { var using, of = []; for (using of of []) ; }</file>
+    <file name="name.js">export function main() { var using, of = [], xs = []; for (using of of xs) ; }</file>
+    <command args="run spread.js"><exit>failure</exit><contains stream="output">spread.js:1:67: syntax error</contains></command>
+    <command args="run empty.js"><exit>failure</exit><contains stream="output">empty.js:1:63: syntax error</contains></command>
+    <command args="run name.js"><exit>failure</exit><contains stream="output">name.js:1:72: syntax error</contains></command>
+  </case>
+  <case id="await-using-of-of">
+    <description>for (await using of of e) declares of with await using: the lookahead that makes using of of no declaration does not apply to it.</description>
+    <file name="await-using-of-of.js">export async function main() {
+  const log = [];
+  const resource = { [Symbol.asyncDispose]() { log.push("disposed"); } };
+  for (await using of of [resource]) { log.push(typeof of); }
+  for (await using of of []) { log.push("never"); }
+  return log;
+}</file>
+    <command args="run await-using-of-of.js"><stdout>["object","disposed"]</stdout></command>
+  </case>
+  <case id="statement-function-start">
+    <description>An expression statement that begins with function is a syntax error.</description>
+    <file name="statement-function-start.js">function(){}();</file>
+    <command args="run --script statement-function-start.js"><exit>failure</exit><contains stream="output">syntax error: an expression statement may not begin with function or class</contains></command>
+  </case>
+  <case id="statement-class-start">
+    <description>An expression statement that begins with class is a syntax error.</description>
+    <file name="statement-class-start.js">class {}.x;</file>
+    <command args="run --script statement-class-start.js"><exit>failure</exit><contains stream="output">syntax error: an expression statement may not begin with function or class</contains></command>
+  </case>
+  <case id="for-async-of">
+    <description>for (async of e) is not a for-of: a syntax error.</description>
+    <file name="for-async-of.js">var async; for (async of [1]) ;</file>
+    <command args="run --script for-async-of.js"><exit>failure</exit><contains stream="output">syntax error: for (async of ...) is not a for-of</contains></command>
+  </case>
+  <case id="top-with">
+    <description>with at a Script's top level is a syntax error: strict code.</description>
+    <file name="top-with.js">with ({}) {}</file>
+    <command args="run --script top-with.js"><exit>failure</exit><contains stream="output">syntax error: Strict mode code may not include a with statement</contains></command>
+  </case>
   <case id="linked-parity-throw-positions">
     <description>What a function compiled at run time throws is at the same line and column as the same function compiled ahead of time, in the file "anonymous".</description>
     <command args="run tests/linked-parity-aot.js"><exit>failure</exit><matches stream="stderr" pattern="at linked-parity-aot.js:3:13$"/></command>
@@ -476,145 +528,145 @@ export function main() { return `${Symbol()}${later()}`; }
     <description>JSON.stringify throws on a cycle or a bigint (const o = {}; o.self = o; return JSON.stringify(o);).</description>
     <file name="json-cycle.js">export function main(){ const o = {}; o.self = o; return JSON.stringify(o); }</file>
     <command args="compile --out build/ json-cycle.js"/>
-    <command args="run build/json-cycle.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/json-cycle.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="json-cycle-2">
     <description>JSON.stringify throws on a cycle or a bigint (return JSON.stringify([1n]);).</description>
     <file name="json-cycle.js">export function main(){ return JSON.stringify([1n]); }</file>
     <command args="compile --out build/ json-cycle.js"/>
-    <command args="run build/json-cycle.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/json-cycle.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="json-parse-error-1">
     <description>JSON.parse refuses 01 with a SyntaxError.</description>
     <file name="json-error.js">export function main(){ return JSON.parse('01'); }</file>
     <command args="compile --out build/ json-error.js"/>
-    <command args="run build/json-error.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/json-error.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="json-parse-error-2">
     <description>JSON.parse refuses +1 with a SyntaxError.</description>
     <file name="json-error.js">export function main(){ return JSON.parse('+1'); }</file>
     <command args="compile --out build/ json-error.js"/>
-    <command args="run build/json-error.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/json-error.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="json-parse-error-3">
     <description>JSON.parse refuses 1. with a SyntaxError.</description>
     <file name="json-error.js">export function main(){ return JSON.parse('1.'); }</file>
     <command args="compile --out build/ json-error.js"/>
-    <command args="run build/json-error.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/json-error.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="json-parse-error-4">
     <description>JSON.parse refuses 1e+ with a SyntaxError.</description>
     <file name="json-error.js">export function main(){ return JSON.parse('1e+'); }</file>
     <command args="compile --out build/ json-error.js"/>
-    <command args="run build/json-error.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/json-error.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="json-parse-error-5">
     <description>JSON.parse refuses TRUE with a SyntaxError.</description>
     <file name="json-error.js">export function main(){ return JSON.parse('TRUE'); }</file>
     <command args="compile --out build/ json-error.js"/>
-    <command args="run build/json-error.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/json-error.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="json-parse-error-6">
     <description>JSON.parse refuses null false with a SyntaxError.</description>
     <file name="json-error.js">export function main(){ return JSON.parse('null false'); }</file>
     <command args="compile --out build/ json-error.js"/>
-    <command args="run build/json-error.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/json-error.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="json-parse-error-7">
     <description>JSON.parse refuses [1,] with a SyntaxError.</description>
     <file name="json-error.js">export function main(){ return JSON.parse('[1,]'); }</file>
     <command args="compile --out build/ json-error.js"/>
-    <command args="run build/json-error.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/json-error.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="json-parse-error-8">
     <description>JSON.parse refuses {"x":1,} with a SyntaxError.</description>
     <file name="json-error.js">export function main(){ return JSON.parse('{"x":1,}'); }</file>
     <command args="compile --out build/ json-error.js"/>
-    <command args="run build/json-error.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/json-error.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="json-parse-error-9">
     <description>JSON.parse refuses {"x" 2} with a SyntaxError.</description>
     <file name="json-error.js">export function main(){ return JSON.parse('{"x" 2}'); }</file>
     <command args="compile --out build/ json-error.js"/>
-    <command args="run build/json-error.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/json-error.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="json-parse-error-10">
     <description>JSON.parse refuses [} with a SyntaxError.</description>
     <file name="json-error.js">export function main(){ return JSON.parse('[}'); }</file>
     <command args="compile --out build/ json-error.js"/>
-    <command args="run build/json-error.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/json-error.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="json-parse-error-11">
     <description>JSON.parse refuses "\\x41" with a SyntaxError.</description>
     <file name="json-error.js">export function main(){ return JSON.parse('"\\x41"'); }</file>
     <command args="compile --out build/ json-error.js"/>
-    <command args="run build/json-error.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/json-error.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="json-parse-error-12">
     <description>JSON.parse refuses "\\u123" with a SyntaxError.</description>
     <file name="json-error.js">export function main(){ return JSON.parse('"\\u123"'); }</file>
     <command args="compile --out build/ json-error.js"/>
-    <command args="run build/json-error.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/json-error.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="json-parse-error-13">
     <description>JSON.parse refuses /*comment*/ 0 with a SyntaxError.</description>
     <file name="json-error.js">export function main(){ return JSON.parse('/*comment*/ 0'); }</file>
     <command args="compile --out build/ json-error.js"/>
-    <command args="run build/json-error.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/json-error.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="invalid-weak-1">
     <description>new WeakMap().set(1,2) throws: the value cannot be held weakly.</description>
     <file name="invalid-weak.js">export function main(){ new WeakMap().set(1,2); return 0; }</file>
     <command args="compile --out build/ invalid-weak.js"/>
-    <command args="run build/invalid-weak.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/invalid-weak.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="invalid-weak-2">
     <description>new WeakSet().add(Symbol.for("registered")) throws: the value cannot be held weakly.</description>
     <file name="invalid-weak.js">export function main(){ new WeakSet().add(Symbol.for("registered")); return 0; }</file>
     <command args="compile --out build/ invalid-weak.js"/>
-    <command args="run build/invalid-weak.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/invalid-weak.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="invalid-weak-3">
     <description>new WeakMap([[null, 1]]) throws: the value cannot be held weakly.</description>
     <file name="invalid-weak.js">export function main(){ new WeakMap([[null, 1]]); return 0; }</file>
     <command args="compile --out build/ invalid-weak.js"/>
-    <command args="run build/invalid-weak.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/invalid-weak.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="invalid-weak-4">
     <description>new WeakSet([undefined]) throws: the value cannot be held weakly.</description>
     <file name="invalid-weak.js">export function main(){ new WeakSet([undefined]); return 0; }</file>
     <command args="compile --out build/ invalid-weak.js"/>
-    <command args="run build/invalid-weak.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/invalid-weak.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="invalid-weak-5">
     <description>new WeakRef() throws: the value cannot be held weakly.</description>
     <file name="invalid-weak.js">export function main(){ new WeakRef(); return 0; }</file>
     <command args="compile --out build/ invalid-weak.js"/>
-    <command args="run build/invalid-weak.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/invalid-weak.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="invalid-weak-6">
     <description>new WeakRef(Symbol.for("registered")) throws: the value cannot be held weakly.</description>
     <file name="invalid-weak.js">export function main(){ new WeakRef(Symbol.for("registered")); return 0; }</file>
     <command args="compile --out build/ invalid-weak.js"/>
-    <command args="run build/invalid-weak.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/invalid-weak.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="tdz-closure-1">
     <description>Capturing a binding is legal before its declaration; () =&gt; x called before it throws.</description>
     <file name="tdz.js">export function main(){ const f = () =&gt; x; f(); let x = 42; return x; }</file>
     <command args="compile --out build/ tdz.js"/>
-    <command args="run build/tdz.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/tdz.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="tdz-closure-2">
     <description>Capturing a binding is legal before its declaration; () =&gt; { x = 1; } called before it throws.</description>
     <file name="tdz.js">export function main(){ const f = () =&gt; { x = 1; }; f(); let x = 42; return x; }</file>
     <command args="compile --out build/ tdz.js"/>
-    <command args="run build/tdz.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/tdz.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="tdz-closure-3">
     <description>Capturing a binding is legal before its declaration; () =&gt; typeof x called before it throws.</description>
     <file name="tdz.js">export function main(){ const f = () =&gt; typeof x; f(); let x = 42; return x; }</file>
     <command args="compile --out build/ tdz.js"/>
-    <command args="run build/tdz.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/tdz.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="duplicate-parameter">
     <description>A let redeclaring a parameter is an early error.</description>
@@ -625,13 +677,13 @@ export function main() { return `${Symbol()}${later()}`; }
     <description>Empty receivers still validate the callback: [,,].reduce((a,b)=&gt;a+b) with no initial accumulator throws.</description>
     <file name="invalid-visitor.js">export function main() { [,,].reduce((a,b)=&gt;a+b); return 0; }</file>
     <command args="compile --out build/ invalid-visitor.js"/>
-    <command args="run build/invalid-visitor.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/invalid-visitor.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="invalid-visitor-2">
     <description>Empty receivers still validate the callback: [].reduceRight((a,b)=&gt;a+b) with no initial accumulator throws.</description>
     <file name="invalid-visitor.js">export function main() { [].reduceRight((a,b)=&gt;a+b); return 0; }</file>
     <command args="compile --out build/ invalid-visitor.js"/>
-    <command args="run build/invalid-visitor.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/invalid-visitor.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="missing-method">
     <description>A call of a missing method throws after evaluating its arguments.</description>
@@ -694,19 +746,19 @@ export function main() { return `${Symbol()}${later()}`; }
     <description>String(Object.create(null)) throws a TypeError: no primitive.</description>
     <file name="invalid-primitive.js">export function main() { String(Object.create(null)); return 0; }</file>
     <command args="compile --out build/ invalid-primitive.js"/>
-    <command args="run build/invalid-primitive.wasm"><exit>failure</exit><contains stream="output">uncaught exception: TypeError</contains></command>
+    <command args="run build/invalid-primitive.tsb"><exit>failure</exit><contains stream="output">uncaught exception: TypeError</contains></command>
   </case>
   <case id="invalid-primitive-2">
     <description>String({toString:0}) throws a TypeError: no primitive.</description>
     <file name="invalid-primitive.js">export function main() { String({toString:0}); return 0; }</file>
     <command args="compile --out build/ invalid-primitive.js"/>
-    <command args="run build/invalid-primitive.wasm"><exit>failure</exit><contains stream="output">uncaught exception: TypeError</contains></command>
+    <command args="run build/invalid-primitive.tsb"><exit>failure</exit><contains stream="output">uncaught exception: TypeError</contains></command>
   </case>
   <case id="invalid-primitive-3">
     <description>String({[Symbol.toPrimitive]:Object.prototype.valueOf}) throws a TypeError: no primitive.</description>
     <file name="invalid-primitive.js">export function main() { String({[Symbol.toPrimitive]:Object.prototype.valueOf}); return 0; }</file>
     <command args="compile --out build/ invalid-primitive.js"/>
-    <command args="run build/invalid-primitive.wasm"><exit>failure</exit><contains stream="output">uncaught exception: TypeError</contains></command>
+    <command args="run build/invalid-primitive.tsb"><exit>failure</exit><contains stream="output">uncaught exception: TypeError</contains></command>
   </case>
   <case id="regexp-test-symbol">
     <description>RegExp.prototype.test of a Symbol throws a TypeError.</description>
@@ -797,43 +849,43 @@ export function main() { return `${Symbol()}${later()}`; }
     <description>Setting an array's length to -1 throws a RangeError.</description>
     <file name="length.js">export function main() { const a = []; a.length = -1; return 0; }</file>
     <command args="compile --out build/ length.js"/>
-    <command args="run build/length.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/length.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="invalid-length-2">
     <description>Setting an array's length to 0.5 throws a RangeError.</description>
     <file name="length.js">export function main() { const a = []; a.length = 0.5; return 0; }</file>
     <command args="compile --out build/ length.js"/>
-    <command args="run build/length.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/length.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="invalid-length-3">
     <description>Setting an array's length to NaN throws a RangeError.</description>
     <file name="length.js">export function main() { const a = []; a.length = NaN; return 0; }</file>
     <command args="compile --out build/ length.js"/>
-    <command args="run build/length.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/length.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="invalid-length-4">
     <description>Setting an array's length to Infinity throws a RangeError.</description>
     <file name="length.js">export function main() { const a = []; a.length = Infinity; return 0; }</file>
     <command args="compile --out build/ length.js"/>
-    <command args="run build/length.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/length.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="invalid-length-5">
     <description>Setting an array's length to 4294967296 throws a RangeError.</description>
     <file name="length.js">export function main() { const a = []; a.length = 4294967296; return 0; }</file>
     <command args="compile --out build/ length.js"/>
-    <command args="run build/length.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/length.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="tdz-typeof-1">
     <description>typeof of a let in its dead zone throws (let name = typeof name;).</description>
     <file name="tdz.js">export function main() { let name = typeof name; return 1; }</file>
     <command args="compile --out build/ tdz.js"/>
-    <command args="run build/tdz.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/tdz.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="tdz-typeof-2">
     <description>typeof of a let in its dead zone throws (let result = typeof (name); let name = 3;).</description>
     <file name="tdz.js">export function main() { let result = typeof (name); let name = 3; return 1; }</file>
     <command args="compile --out build/ tdz.js"/>
-    <command args="run build/tdz.wasm"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
+    <command args="run build/tdz.tsb"><exit>failure</exit><contains stream="output">uncaught exception</contains></command>
   </case>
   <case id="invalid-string-1">
     <description>The string escape \01 is refused.</description>
@@ -1076,17 +1128,6 @@ export function main() { return `${Symbol()}${later()}`; }
     <description>An assignment to [total] (a literal, a call, an optional chain, this or a parenthesized pattern) is a SyntaxError.</description>
     <file name="assignment-invalid.js">function f() { [total] += 2; }</file>
     <command args="run --script assignment-invalid.js"><exit>failure</exit><contains stream="stderr">syntax error</contains></command>
-  </case>
-  <case id="auto-accessor">
-    <description>`accessor x` is an auto-accessor field, refused until it is lowered (p1-grammar-census).</description>
-    <file name="auto-accessor.js">class Order { accessor total = 1; }</file>
-    <command args="run auto-accessor.js"><exit>failure</exit><contains stream="stderr">accessor class fields are not supported</contains></command>
-  </case>
-  <case id="import-defer">
-    <description>An import phase is refused, not imported eagerly (p1-grammar-census).</description>
-    <file name="phases/orders.js">export default 7;</file>
-    <file name="phases/main.js">import defer * as orders from "./orders.js"; console.log(orders.default);</file>
-    <command args="run phases/main.js"><exit>failure</exit><contains stream="stderr">import defer and import source are not supported</contains></command>
   </case>
   <case id="early-class-1">
     <description>Early errors of classes, strict names and delete (p1-lower-functions): class static {}</description>
@@ -1496,16 +1537,80 @@ export function main() { return 1; }</file>
   <command args="compile --out build/ early.js"><exit>failure</exit><contains stream="output">syntax error: invalid assignment target</contains></command>
   </case>
   <case id="leading-zero-number">
-    <description>A legacy octal (07) or a leading-zero decimal (08) is sloppy code's: in strict code, which all of Tinyscript's is, it is a syntax error; a misplaced numeric separator (1__0) is one in any code.</description>
+    <description>A legacy octal (07) or a leading-zero decimal (08) is sloppy code's: in strict code, which all of Tinyscript's is, it is a syntax error; a misplaced numeric separator (1__0), or an identifier or digit right after a numeric literal (3in x), is one in any code.</description>
     <file name="octal.js">console.log(07);</file>
     <file name="decimal.js">console.log(08.5);</file>
     <file name="separator.js">console.log(1__0);</file>
     <command args="run octal.js"><exit>failure</exit><contains stream="stderr">syntax error: a number with a leading zero</contains></command>
     <command args="run decimal.js"><exit>failure</exit><contains stream="stderr">syntax error: a number with a leading zero</contains></command>
     <command args="run separator.js"><exit>failure</exit><contains stream="stderr">syntax error</contains></command>
+    <file name="adjacent.js">console.log(3in [], 3 in [3]);</file>
+    <command args="run adjacent.js"><exit>failure</exit><contains stream="stderr">adjacent.js:1:14: syntax error: an identifier or a digit right after a numeric literal</contains></command>
+  </case>
+  <case id="strict-string-escape">
+    <description>A legacy octal escape (\1, \08) or \8 and \9 are sloppy code's, and a malformed \x or \u is no escape: in strict code, which all of Tinyscript's is, each is a syntax error where the literal stands, even in code that never runs; well-formed escapes still decode.</description>
+    <file name="octal.js">export function main() { if (false) return "\1"; return 1; }</file>
+    <file name="nine.js">console.log("\9");</file>
+    <file name="unicode.js">console.log("\u{110000}");</file>
+    <file name="valid.js">console.log(["\x41\u{1F600}\t", "a\\1", '\'q\''].join("|"));</file>
+    <command args="run octal.js"><exit>failure</exit><contains stream="stderr">syntax error: a string literal with an escape</contains></command>
+    <command args="run nine.js"><exit>failure</exit><contains stream="stderr">syntax error: a string literal with an escape</contains></command>
+    <command args="run unicode.js"><exit>failure</exit><contains stream="stderr">syntax error: a string literal with an escape</contains></command>
+    <command args="run valid.js"><stdout>A😀	|a\1|'q'</stdout></command>
+  </case>
+  <case id="export-default-variable">
+    <description>export default takes a function, a class or an expression; var, let and const after it are a syntax error.</description>
+    <file name="const.js">export default const x = 1;
+export function main() { return 1; }</file>
+    <file name="var.js">export default var x = 1;
+export function main() { return 1; }</file>
+    <command args="run const.js"><exit>failure</exit><contains stream="stderr">const.js:1:16: syntax error: export default of a variable declaration</contains></command>
+    <command args="run var.js"><exit>failure</exit><contains stream="stderr">var.js:1:16: syntax error: export default of a variable declaration</contains></command>
+  </case>
+  <case id="await-outside-async">
+    <description>An await expression belongs to the nearest function, an arrow included, which must be async, or to a module's top level; a method's computed key belongs to the code around the method. In a function that is not async, in a non-async arrow inside an async function, or in a class static block it is a syntax error, even in code that never runs.</description>
+    <file name="block.js">async function f() { class C { static { await 0; } } }
+export function main() { return 1; }</file>
+    <file name="plain.js">0, function () { await 1; };
+export function main() { return 1; }</file>
+    <file name="arrow.js">async function f() { return (() =&gt; await 1)(); }
+export function main() { return 1; }</file>
+    <file name="valid.js">async function f() { return [(() =&gt; 1)(), await 2]; }
+const g = async () =&gt; await 3;
+class K { static async m() { return await 4; } [await 6]() { return 6; } }
+const v = await Promise.resolve(5);
+export async function main() { return [await f(), await g(), await K.m(), v, new K()[6]()]; }</file>
+    <command args="run block.js"><exit>failure</exit><contains stream="stderr">block.js:1:41: syntax error: await outside an async function</contains></command>
+    <command args="run plain.js"><exit>failure</exit><contains stream="stderr">plain.js:1:18: syntax error: await outside an async function</contains></command>
+    <command args="run arrow.js"><exit>failure</exit><contains stream="stderr">arrow.js:1:36: syntax error: await outside an async function</contains></command>
+    <command args="run valid.js"><stdout>[[1,2],3,4,5,6]</stdout></command>
+  </case>
+  <case id="await-in-script">
+    <description>A Script's top level, and the body of an arrow that is not async, read await as a name ([~Await]): there it is bound and divided, also in an arrow inside an async function, whose parameters still read await as an operator. A Module's top level reads it as an operator.</description>
+    <file name="script.js">var await = 12, r = 2, g = 3;
+async function f() { const h = () =&gt; { const await = 42; return await; }; return [h(), (() =&gt; await/r/g)()]; }
+f().then(v =&gt; console.log(JSON.stringify([await/r/g, v])));</file>
+    <file name="parameters.js">async function f() { (a = await/r/g) =&gt; {}; }</file>
+    <file name="module.js">export async function main() { return await/x/g.source; }
+const top = await/y/.source;</file>
+    <command args="run --script script.js"><stdout>[2,[42,2]]</stdout></command>
+    <command args="run --script parameters.js"><exit>failure</exit><contains stream="stderr">syntax error</contains></command>
+    <command args="run module.js"><stdout>"x"</stdout></command>
+  </case>
+  <case id="private-name-misplaced">
+    <description>A private name is no destructuring key and no for-in or for-of target: either is a syntax error, even in a method nothing calls; #x in o still tests.</description>
+    <file name="pattern.js">class Account { #balance = 7; take() { const { #balance: b } = this; return b; } }
+export function main() { return 1; }</file>
+    <file name="loop.js">class Account { #balance = 7; scan() { for (#balance in []) ; } }
+export function main() { return 1; }</file>
+    <file name="valid.js">class Account { #balance = 7; static has(o) { return #balance in o; } }
+export function main() { return [Account.has(new Account()), Account.has({})]; }</file>
+    <command args="run pattern.js"><exit>failure</exit><contains stream="stderr">pattern.js:1:48: syntax error: a private name as a destructuring key</contains></command>
+    <command args="run loop.js"><exit>failure</exit><contains stream="stderr">loop.js:1:45: syntax error: a private name as a destructuring key or a for-in or for-of target</contains></command>
+    <command args="run valid.js"><stdout>[true,false]</stdout></command>
   </case>
   <case id="html-like-comments">
-    <description>HTML-like comments (Annex B.1.1): in a Script, &lt;!-- starts a comment to the line's end and --&gt; at a line's start is one; in a module either is a syntax error, as Node gives. Code compiled at run time is a Script's. Output recorded from Node.</description>
+    <description>HTML-like comments (Annex B.1.1): in a Script, &lt;!-- starts a comment to the line's end and --&gt; at a line's start is one, after white space and comments on its line only; elsewhere --&gt; is a syntax error; in a module either is a syntax error, as Node gives. Code compiled at run time is a Script's. Output recorded from Node.</description>
     <file name="html.js">let c = 0;
 &lt;!-- hidden
 c += 1;
@@ -1515,12 +1620,20 @@ console.log(c, -1 &lt;!--x
 , eval("1 &lt;!-- c\n + 1"));</file>
     <command args="run --script html.js"><stdout>2 -1 2</stdout></command>
     <command args="run html.js"><exit>failure</exit><contains stream="stderr">html.js:2:1: syntax error: an HTML-like comment in a module</contains></command>
+    <file name="close.js">let c = 0;
+/* a */ --&gt; hidden
+c += 1; --&gt; not a comment</file>
+    <command args="run --script close.js"><exit>failure</exit><contains stream="stderr">close.js:3:9: syntax error: an HTML-like comment --&gt; that does not begin its line</contains></command>
   </case>
   <case id="to-primitive-guest-native">
-    <description>A native that converts an object whose Symbol.toPrimitive is a guest function refuses, naming it, as it refuses a guest valueOf or toString, never a trap of the engine.</description>
+    <description>A typed array converts an element whose Symbol.toPrimitive is a guest function: set on the fill driver, Reflect.set in its restartable native. A descriptor whose value is a getter returning such an object is converted in place by Reflect.defineProperty, which refuses, naming it, as it refuses a guest valueOf or toString, never a trap of the engine.</description>
     <file name="to-primitive.js">"use strict";
-console.log(new Uint8Array(4).at({ [Symbol.toPrimitive]: function () { return 0; } }));</file>
-    <command args="run --script to-primitive.js"><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: converting an object whose Symbol.toPrimitive is guest code, where no guest frame runs it</contains></command>
+const target = new Uint8Array(2);
+console.log(target.set([1, { [Symbol.toPrimitive]: function (hint) { return hint === "number" ? 7 : 0; } }]), target.join());
+console.log(Reflect.set(target, 0, { [Symbol.toPrimitive]: function () { return 3; } }), target.join());
+Reflect.defineProperty(target, 1, { get value() { return { [Symbol.toPrimitive]: function () { return 0; } }; } });</file>
+    <command args="run --script to-primitive.js"><stdout>undefined 1,7
+true 3,7</stdout><exit>failure</exit><contains stream="stderr" line="true">tinyscript: unsupported runtime operation: converting an object whose Symbol.toPrimitive is guest code, where no guest frame runs it</contains></command>
   </case>
   <case id="to-primitive-guest-max">
     <description>Math.max converts an object whose Symbol.toPrimitive is a guest function on a guest frame, never a trap of the engine.</description>

@@ -1,14 +1,5 @@
 #include "collection.h"
 
-static uint32_t ta_key_hash(const ta_key *key)
-{
-    uint32_t hash = (2166136261u ^ key->type) * 16777619u;
-    for (unsigned shift = 0; shift < 64; shift += 8)
-        hash = (hash ^ (uint8_t)(key->bits >> shift)) * 16777619u;
-    for (size_t i = 0; i < key->tail.length; ++i) hash = (hash ^ key->tail.data[i]) * 16777619u;
-    return hash;
-}
-
 static uint32_t ta_key_find(const ta_ordered_table *set, const ta_key *key, uint32_t hash)
 {
     if (set->size == 0) return 0;
@@ -16,7 +7,9 @@ static uint32_t ta_key_find(const ta_ordered_table *set, const ta_key *key, uint
     while (slot != 0) {
         const ta_key_entry *entry = &set->entries[slot - 1];
         if (entry->hash == hash && entry->key.type == key->type && entry->key.bits == key->bits &&
-            ta_equal(entry->key.tail, key->tail)) return slot;
+            entry->key.tail.length == key->tail.length &&
+            (entry->key.tail.data == key->tail.data || ta_equal(entry->key.tail, key->tail)))
+            return slot;
         slot = entry->next;
     }
     return 0;
@@ -47,7 +40,9 @@ static bool ta_set_allocate(ta_ordered_table *set, uint32_t capacity, ta_arena *
         return false;
     }
     ta_zero(buckets, (size_t)capacity * sizeof *buckets);
-    *set = (ta_ordered_table){.ordinals = ordinals, .last_ordinal = set->last_ordinal, .entries = entries, .buckets = buckets, .capacity = capacity, .mapped = set->mapped, .weak = set->weak, .values = values};
+    /* The table is laid out again: its own properties' record stays its own. */
+    *set = (ta_ordered_table){.ordinals = ordinals, .last_ordinal = set->last_ordinal, .entries = entries, .buckets = buckets, .capacity = capacity,
+        .mapped = set->mapped, .weak = set->weak, .values = values, .properties = set->properties};
     return true;
 }
 
@@ -113,7 +108,9 @@ static uint32_t ta_key_slot(ta_ordered_table *set, const ta_key *key, ta_arena *
         if (set->last_ordinal == UINT64_MAX) return 0;
         set->ordinals[set->used] = ++set->last_ordinal;
     }
-    ta_link_key(set, (ta_key_entry){.key = *key, .hash = hash});
+    ta_key stored = *key;
+    stored.hash = hash;
+    ta_link_key(set, (ta_key_entry){.key = stored, .hash = hash});
     return set->used;
 }
 
@@ -128,7 +125,7 @@ static uint32_t ta_dense_index(const ta_key *key, uint32_t limit)
 
 static bool ta_materialize(ta_ordered_table *map, ta_arena *arena)
 {
-    ta_ordered_table next = {.mapped = map->mapped};
+    ta_ordered_table next = {.mapped = map->mapped, .properties = map->properties};
     uint32_t capacity = 8;
     while (capacity < map->size) {
         if (capacity > UINT32_MAX / 2) return false;
@@ -209,6 +206,26 @@ static bool ta_dense_append(ta_ordered_table *map, uint64_t value, ta_arena *are
     }
     map->values[map->size++] = value;
     map->used = map->size;
+    return true;
+}
+
+bool ta_map_prepare_indexed(ta_ordered_table *map, ta_indexed_table_spec spec, ta_arena *arena)
+{
+    uint32_t need = spec.indexed;
+    if (spec.extra > UINT32_MAX - need) return false;
+    need += spec.extra;
+    uint32_t capacity = 8;
+    while (capacity < need) {
+        if (capacity > UINT32_MAX / 2) return false;
+        capacity *= 2;
+    }
+    *map = (ta_ordered_table){.mapped = true};
+    if (!ta_set_allocate(map, capacity, arena)) return false;
+    for (uint32_t i = 0; i < spec.indexed; ++i) {
+        ta_key key = {.type = TA_NUMBER, .value = i, .bits = (ta_binary64){.number = i}.bits};
+        ta_link_key(map, (ta_key_entry){.key = key, .hash = ta_key_hash(&key)});
+        map->values[i] = UINT64_C(0x7ff8000000000000);
+    }
     return true;
 }
 
